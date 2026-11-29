@@ -245,7 +245,10 @@ function hookRaw(hook: string, input: Record<string, unknown>) {
 const PENDING_FILE = handoffPendingPath(STATE, 'sess-1');
 const LEGACY_PENDING_FILE = handoffPendingPath(STATE);
 const REVIEW_FILE = path.join(STATE, '.tmp', 'handoff-review-ok.json');
+// 検査の終わりに消す一時フォルダ（2026-11-29: 消していなかったため OS の一時フォルダに 168 個たまっていた）
+const TEMP_DIRS: string[] = [];
 const CLEAN_REPO = fs.mkdtempSync(path.join(os.tmpdir(), 'guard-clean-'));
+TEMP_DIRS.push(CLEAN_REPO);
 execFileSync('git', ['init', '-q'], { cwd: CLEAN_REPO });
 execFileSync('git', ['-c', 'user.name=Hook Test', '-c', 'user.email=hook@example.invalid', 'commit', '--allow-empty', '-qm', 'fixture'], { cwd: CLEAN_REPO });
 const CLEAN_HEAD = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: CLEAN_REPO, encoding: 'utf8' }).trim();
@@ -503,6 +506,7 @@ test('H10: 直前が相手ならレビューを指示する（範囲・件数・
 
 function crossFixture() {
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'guard-cross-'));
+  TEMP_DIRS.push(repo);
   const hooks = path.join(repo, '.claude', 'hooks');
   fs.mkdirSync(hooks, { recursive: true });
   const script = path.join(hooks, 'guard-cross-agent-review.mjs');
@@ -614,4 +618,8 @@ test('.claude/hooks の hook はすべて settings.json に登録されている
   for (const h of hooks) assert.ok(settings.includes(`/.claude/hooks/${h}`), `${h} が settings.json に無い`);
 });
 
-process.on('exit', () => fs.rmSync(STATE, { recursive: true, force: true }));
+process.on('exit', () => {
+  for (const dir of [STATE, ...TEMP_DIRS]) {
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* Windows で git が掴んでいても検査の結果は変えない */ }
+  }
+});
