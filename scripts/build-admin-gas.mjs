@@ -25,6 +25,7 @@ import {
   injectTrainingDatePlaceholders,
   injectTrainingRulesPlaceholders,
   injectMemberTypesPlaceholders,
+  injectDriveFilePlaceholders,
   // 2026-09-27: pruner とコード変形は gas-boundary-utils.mjs に一本化した。
   // 以前は同じ実装がこの 2 つの build と utils の 3 箇所にあり、
   // 「Keep the three in step」と申し送られていたが実際には揃っておらず、
@@ -44,6 +45,7 @@ import { serializeMemberFiscalStatusForGas } from '../src/shared/memberFiscalSta
 import { serializeTrainingDateForGas } from '../src/shared/trainingDate.mjs';
 import { serializeTrainingRulesForGas } from '../src/shared/trainingRules.mjs';
 import { serializeMemberTypesForGas } from '../src/shared/memberTypes.mjs';
+import { serializeDriveFileForGas } from '../src/shared/driveFile.mjs';
 import { readGasSource } from './lib/gas-source.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -81,6 +83,7 @@ function buildAdminCode(source) {
   code = injectTrainingDatePlaceholders(code, serializeTrainingDateForGas());
   code = injectTrainingRulesPlaceholders(code, serializeTrainingRulesForGas());
   code = injectMemberTypesPlaceholders(code, serializeMemberTypesForGas());
+  code = injectDriveFilePlaceholders(code, serializeDriveFileForGas());
   code = code.replace("var APP_SECURITY_BOUNDARY = 'public';", "var APP_SECURITY_BOUNDARY = 'admin';");
   code = replaceObjectLiteral(code, 'PUBLIC_ALLOWED_ACTIONS', '{}');
   code = replaceObjectLiteral(code, 'MEMBER_ALLOWED_ACTIONS', '{}');

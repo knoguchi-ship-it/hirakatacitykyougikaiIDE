@@ -36,7 +36,7 @@ export const DOMAINS = [
   ['規程', ['listRegulations', 'saveRegulation', 'saveRegulationsBatch', 'deleteRegulation']],
   ['データ書出・削除', ['listExportableTables', 'exportTableCsv', 'searchMembersForDelete', 'previewDeleteMember', 'executeDeleteMember', 'getDeleteLogs', 'backupMigrationTargets', 'repairMemberCareManagerDuplicates']],
   ['ファイル・サムネイル', ['getFileThumbnail', 'regenerateThumbnailForTraining']],
-  ['LINE 投稿依頼', ['listLinePostRequests', 'getLinePostRequest', 'saveLinePostRequest', 'uploadLinePostAttachment', 'transitionLinePostRequest', 'deleteLinePostRequest']],
+  ['LINE 投稿依頼', ['listLinePostRequests', 'getLinePostRequest', 'saveLinePostRequest', 'uploadLinePostAttachment', 'setupLinePostAssetsFolder', 'transitionLinePostRequest', 'deleteLinePostRequest']],
 ];
 
 export const BEGIN_MARKER = '<!-- BEGIN GENERATED: feature-inventory -->';

@@ -136,6 +136,19 @@
 | 段 | 状態 | 記録 |
 |---|---|---|
 | P1 | 済（2026-11-29） | TRD API-002・データIF §13・RD UC-004／§6・UI/UX §3.3／§7 を直した。§8 の判断は推奨どおり（J1〜J3 は入れる・J4 は入れない）の前提 |
+| P2 | 済（2026-11-29） | `test:public-asset-folder`（新規 18 件）・`test:training-folder-fail-closed`（2 件追加）。直す前のコードで 18/18・2/7 が落ちることを確かめた |
+| P3 | 済（2026-11-29） | 共通の部品 `gas-src/05_core_drive.gs`（`PUBLIC_ASSET_DRIVE_ID_` を正本 1 か所に・`driveRestGet_`/`driveRestSend_` を保守ツールから移した・`ensurePublicAssetFolder_`・`sharePublicAssetFileOrTrash_`・`assertFolderNotInPublicDrive_`）。研修のボタンを共通の部品に、LINE は新しい管理 action `setupLinePostAssetsFolder`（`admin-settings`・MASTER/ADMIN）と fail-closed。請求添付・一括メールの自動添付は公開ドライブを指したら止める。URL→ID は `src/shared/driveFile.mjs`（GAS へ `extractDriveFileId_` を注入）。ダウンロード 3 か所（`DriveDownloadLink`）。設定画面の表記を「公開用の共有ドライブに保存先を設定する」に |
+| P4 | 一部（`prerelease` まで。`release:staging` は未） | 下の §7.2 |
+
+### 7.2 実装で設計から外れた点・残したこと
+
+- **LINE の ID 手入力欄は足していない**: §3.2 は「今は ID の欄だけ」と書いたが、設定画面に LINE の欄は無かった。今の値（ID）の表示とボタンだけを置いた。手入力の逃げ道が要るなら別に足す（`updateSystemSettings_` に保存キーを足す変更になる）。
+- **LINE のボタンの権限**: 研修の `setupTrainingFileFolder` は今どおり `training-manage`。LINE は「設定画面を使える管理者」の意味で `admin-settings`（MASTER/ADMIN）にした。
+- **ボタンを押すと設定に直接保存する**（以前の研修のボタンも同じく保存していたが「設定を保存」を促していた）。画面は「設定に保存済み」と出し、未保存の印は立てない。
+- **研修のサムネイル・再生成の経路にある正規表現の ID 取り出し 3 か所**（`41_training_files.gs` の `regenerateThumbnailForTraining_`・`processPendingThumbnails`・`regenerateAllThumbnails`）は置き換えていない。受け付ける形が違い（20 文字の下限なし）、定期ジョブの検査の前提が変わるため。次に触るときに `extractDriveFileId_` へ寄せる。
+- 使われていない `src/shared/pdfUtils.ts` の `extractDriveFileId` は残した（削除は operator へ声を掛けてから）。
+- **未確認**: 共有ドライブ上での `setSharing`・`getSharingAccess`・Drive REST の作成、公開ポータルの iframe からのダウンロード（P5 で確かめる）。
+
 
 所要の見込み: P1〜P4 は AI で半日程度。P5 は operator の確認 30 分程度（他の確認と同じ日にまとめる）。
 

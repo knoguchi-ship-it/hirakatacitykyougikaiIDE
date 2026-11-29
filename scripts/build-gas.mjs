@@ -12,6 +12,7 @@ import {
   injectTrainingDatePlaceholders,
   injectTrainingRulesPlaceholders,
   injectMemberTypesPlaceholders,
+  injectDriveFilePlaceholders,
   pruneUnreachableFunctionDeclarations,
   removeDisallowedActionHandlers,
   removeIfBlock,
@@ -27,6 +28,7 @@ import { serializeMemberFiscalStatusForGas } from '../src/shared/memberFiscalSta
 import { serializeTrainingDateForGas } from '../src/shared/trainingDate.mjs';
 import { serializeTrainingRulesForGas } from '../src/shared/trainingRules.mjs';
 import { serializeMemberTypesForGas } from '../src/shared/memberTypes.mjs';
+import { serializeDriveFileForGas } from '../src/shared/driveFile.mjs';
 import { readGasSource } from './lib/gas-source.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -66,6 +68,7 @@ function buildPublicCode(source) {
   code = injectTrainingDatePlaceholders(code, serializeTrainingDateForGas());
   code = injectTrainingRulesPlaceholders(code, serializeTrainingRulesForGas());
   code = injectMemberTypesPlaceholders(code, serializeMemberTypesForGas());
+  code = injectDriveFilePlaceholders(code, serializeDriveFileForGas());
   code = code.replace("var APP_SECURITY_BOUNDARY = 'public';", "var APP_SECURITY_BOUNDARY = 'public';");
   code = replaceScriptRoutesWithPublicOnly(code);
   code = replaceObjectLiteral(code, 'MEMBER_ALLOWED_ACTIONS', '{}');

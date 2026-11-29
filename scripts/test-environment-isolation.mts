@@ -228,7 +228,7 @@ function loadSetup(opts: { production: boolean; props: Record<string, string> })
   };
   const src = [
     `var PRODUCTION_DB_SPREADSHEET_ID_ = '${PROD_DB}';`,
-    "var DRIVE_REORG_TARGET_FOLDER_ID_ = 'CONF'; var DRIVE_REORG_PUBLIC_DRIVE_ID_ = 'PUB';",
+    "var DRIVE_REORG_TARGET_FOLDER_ID_ = 'CONF'; var PUBLIC_ASSET_DRIVE_ID_ = 'PUB';",
     'function isProductionScript_() { return deps.production; }',
     'function driveReorgLayout_() { return []; }',
     'function driveReorgEnsureFolders_() { return deps.ensure(); }',

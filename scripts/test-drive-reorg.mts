@@ -150,5 +150,5 @@ test('配線: 5 つのツールは先頭で MASTER を確かめ、実行は移�
   assert.match(rehearse, /driveReorgRestoreItem_\(/);
   assert.match(rehearse, /setTrashed\(true\)/, '試し用のファイルは最後にゴミ箱へ');
   assert.match(extractFunction('restoreDriveReorg_APPLY'), /driveReorgRestoreItem_\(/);
-  assert.match(gas, /var DRIVE_REORG_PUBLIC_DRIVE_ID_ = '0AAdJXEXqX8ImUk9PVA';/);
+  assert.match(gas, /var PUBLIC_ASSET_DRIVE_ID_ = '0AAdJXEXqX8ImUk9PVA';/);
 });

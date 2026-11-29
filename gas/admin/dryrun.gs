@@ -253,7 +253,7 @@ function inventoryDriveAssets_LOG() {
     linkSharingAllowed: drive && !drive.error ? driveLinkSharingAllowed_(drive.restrictions) : null,
   };
   log('[移動先・機密] ' + JSON.stringify(out.target));
-  var pubDrive = driveRestGet_('drives/' + DRIVE_REORG_PUBLIC_DRIVE_ID_ + '?fields=id,name,restrictions,capabilities(canManageMembers,canAddChildren)');
+  var pubDrive = driveRestGet_('drives/' + PUBLIC_ASSET_DRIVE_ID_ + '?fields=id,name,restrictions,capabilities(canManageMembers,canAddChildren)');
   out.publicTarget = { sharedDrive: pubDrive, linkSharingAllowed: pubDrive.error ? null : driveLinkSharingAllowed_(pubDrive.restrictions) };
   log('[移動先・公開] ' + JSON.stringify(out.publicTarget));
   var driveNames = {};

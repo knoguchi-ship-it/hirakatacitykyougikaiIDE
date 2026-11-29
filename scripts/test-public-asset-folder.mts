@@ -435,7 +435,9 @@ test('8b. ファイル ID の取り出しはサーバーの従来の受け付け
   assert.ok(!injected.includes('/\\/'), '正規表現リテラルを使わない（build pruner の罠）');
   // gas-src は注入マーカーと、呼ばれたら止まる仮の関数だけを持つ（二重に実装しない）
   assert.match(gas, /__DRIVE_FILE_BUILD_INJECT_START__/);
-  assert.ok(!gas.includes('/\\/file\\/d\\/('), 'gas-src に旧い正規表現の実装が残っている');
+  const stub = extractFunction('extractDriveFileId_');
+  assert.match(stub, /is not injected/, 'gas-src の extractDriveFileId_ は仮の関数だけ（旧い正規表現の実装を残さない）');
+  assert.equal(gas.split('function extractDriveFileId_(').length - 1, 1, 'extractDriveFileId_ の定義が 2 つある');
 });
 
 // ── 境界: 設定の action は管理 split だけ。共有ドライブの ID の正本は 1 か所 ─────────────
@@ -463,7 +465,7 @@ test('生成物: 管理 split に部品が入り、公開・会員 split には�
   for (const p of ['backend/Code.gs', 'gas/member/Code.gs']) {
     const code = read(p);
     assert.ok(!code.includes('function ensurePublicAssetFolder_('), `${p} に保存先を設定する部品がある`);
-    assert.ok(!code.includes('driveRestSend_'), `${p} に Drive へ書く部品がある`);
+    assert.ok(!code.includes('function driveRestSend_('),`${p} に Drive へ書く部品がある`);
     assert.ok(code.includes('function extractDriveFileId_('), `${p} に extractDriveFileId_ が注入されていない`);
     assert.ok(!code.includes('extractDriveFileId_ is not injected'), `${p} に仮の関数が残っている`);
   }

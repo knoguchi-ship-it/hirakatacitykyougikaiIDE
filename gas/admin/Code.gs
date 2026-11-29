@@ -1,4 +1,4 @@
-// BUILD_INPUT_SHA256: bddba3432789e109197ea46a60e374da6de10be486a510d97948dc550941c71d
+// BUILD_INPUT_SHA256: 9f930972caa9f7e4f0bae5daa61c2410e847a74c54090ddd77339cba74e6d9e9
 // gas-src/00_core_env.gs — 環境（本番かどうか）・DB の ID・設定のキー。
 // build はこのフォルダの .gs を名前順につなげてから 3 つの split を作る（scripts/lib/gas-source.mjs）。
 
@@ -1364,14 +1364,14 @@ function ensureSystemSettingsRows_(ss) {
     }
   });
 
-  // 研修ファイル保存先フォルダID（未設定時は uploadTrainingFile_ で自動作成）
+  // 研修ファイル保存先フォルダID（未設定ならアップロードを止める。設定は設定画面のボタン・docs/337）
   if (!byKey['TRAINING_FILE_FOLDER_ID']) {
     // Script Properties に保存済みの場合は引き継ぐ
     var existingFolderId = PropertiesService.getScriptProperties().getProperty('TRAINING_FILE_FOLDER_ID') || '';
     appendRowsByHeaders_(ss, 'T_システム設定', [{
       設定キー: 'TRAINING_FILE_FOLDER_ID',
       設定値: existingFolderId,
-      説明: '研修ファイル保存先 Google Drive フォルダ ID（空の場合は初回アップロード時に自動作成）',
+      説明: '研修ファイル保存先 Google Drive フォルダ ID（公開用の共有ドライブ。空・開けないときはアップロードを止める。設定画面のボタンで設定）',
       更新日時: now,
     }]);
   }
@@ -2847,6 +2847,8 @@ function getSystemSettings_() {
     withdrawalConfirmationItems: withdrawalConfirmationItems,
     trainingFileFolderId: String(m['TRAINING_FILE_FOLDER_ID'] || '').trim(),
     claimAttachmentFolderId: String(m['CLAIM_ATTACHMENT_FOLDER_ID'] || '').trim(),
+    // 2026-11-29 docs/337: 表示だけ（保存は設定画面のボタン setupLinePostAssetsFolder だけ・updateSystemSettings_ では書かない）
+    linePostAssetsFolderId: String(m['LINE_POST_ASSETS_FOLDER_ID'] || '').trim(),
     // v265: 個人・賛助会員 入会時メール ON/OFF
     indSuppEmailEnabled: (function(){ var v = m['IND_SUPP_EMAIL_ENABLED']; return (v===''||v===null||v===undefined)?true:String(v)!=='false'; })(),
     // v265: 事業所入会・職員追加メール設定
@@ -3437,28 +3439,6 @@ function batchUpsertSystemSettings_(ss, updates) {
   invalidateSettingsCache_(); // docs/330 §4.2: 書いた後に設定のキャッシュを捨てる
 }
 
-function upsertSystemSetting_(ss, key, value, description) {
-  var sheet = ss.getSheetByName('T_システム設定');
-  if (!sheet) return;
-  var found = findRowByColumnValue_(sheet, '設定キー', key);
-  var now = new Date().toISOString();
-  if (!found) {
-    appendRowsByHeaders_(ss, 'T_システム設定', [{
-      設定キー: key,
-      設定値: value,
-      説明: description || '',
-      更新日時: now,
-    }]);
-    invalidateSettingsCache_(); // docs/330 §4.2: 書いた後に設定のキャッシュを捨てる
-    return;
-  }
-  var row = found.row.slice();
-  if (found.columns['設定値'] != null) row[found.columns['設定値']] = value;
-  if (found.columns['説明'] != null) row[found.columns['説明']] = description || '';
-  if (found.columns['更新日時'] != null) row[found.columns['更新日時']] = now;
-  sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
-  invalidateSettingsCache_(); // docs/330 §4.2: 書いた後に設定のキャッシュを捨てる
-}
 
 // シート由来の設定値は文字列だけでなく Boolean になる場合がある。
 // Boolean false を `|| true` で既定値へすり替えないよう、未設定だけを既定値にする。
@@ -3624,6 +3604,155 @@ function readMemberTypeMaster_(ss) {
 
 function getActiveMemberTypeCodes_(ss) {
   return readMemberTypeMaster_(ss).map(function(t) { return t.code; });
+}
+// gas-src/05_core_drive.gs — Drive の共通部品（REST・公開用の共有ドライブ・機密側の確かめ）。
+// build はこのフォルダの .gs を名前順につなげてから 3 つの split を作る（scripts/lib/gas-source.mjs）。
+//
+// 2026-11-29 docs/337: 公開ポータルに出すファイル（研修案内 PDF とサムネイル・公式 LINE 投稿の添付）は、
+// 公開リンクを許す共有ドライブ「【システム】公開データ」の決まった場所に置く（docs/334 §9.1・案 A）。
+// 個人のマイドライブには置かない（持ち主が抜けると消える・権限の意味があいまいになる）。
+
+// 公開用の共有ドライブの ID（秘密ではない固定値）。正本はここ 1 か所で、保守ツール（90_ops_maintenance）も使う
+var PUBLIC_ASSET_DRIVE_ID_ = '0AAdJXEXqX8ImUk9PVA';
+var PUBLIC_ASSET_DRIVE_LABEL_ = '【システム】公開データ';
+var PUBLIC_ASSET_SYSTEM_FOLDER_ = '協議会基幹システム';
+var DRIVE_FOLDER_MIME_ = 'application/vnd.google-apps.folder';
+
+// 公開用の共有ドライブに置いてよい用途（許可リスト）。キーはフォルダ名
+var PUBLIC_ASSET_USES_ = {
+  '研修案内状': { settingKey: 'TRAINING_FILE_FOLDER_ID', description: '研修ファイル保存先 Drive フォルダ ID（公開用の共有ドライブ）' },
+  'LINE投稿資材': { settingKey: 'LINE_POST_ASSETS_FOLDER_ID', description: '公式LINE投稿の添付ファイル保存先 Drive フォルダ ID（公開用の共有ドライブ）' },
+};
+
+function driveRestGet_(pathAndQuery) {
+  try {
+    var res = UrlFetchApp.fetch('https://www.googleapis.com/drive/v3/' + pathAndQuery, {
+      headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() }, muteHttpExceptions: true,
+    });
+    var code = res.getResponseCode();
+    if (code !== 200) return { error: 'HTTP ' + code + ' ' + String(res.getContentText()).slice(0, 200) };
+    return JSON.parse(res.getContentText());
+  } catch (e) {
+    return { error: String(e && e.message ? e.message : e) };
+  }
+}
+
+function driveRestSend_(method, pathAndQuery, body) {
+  try {
+    var opts = { method: method, headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() }, muteHttpExceptions: true };
+    if (body) { opts.contentType = 'application/json'; opts.payload = JSON.stringify(body); }
+    var res = UrlFetchApp.fetch('https://www.googleapis.com/drive/v3/' + pathAndQuery, opts);
+    var code = res.getResponseCode();
+    if (code !== 200) return { error: 'HTTP ' + code + ' ' + String(res.getContentText()).slice(0, 300) };
+    return JSON.parse(res.getContentText() || '{}');
+  } catch (e) {
+    return { error: String(e && e.message ? e.message : e) };
+  }
+}
+
+// 公開用の共有ドライブの中の場所（上から順の名前）。本番かステージングかはスクリプト ID で決める（TRD §1.8）
+function publicAssetFolderNames_(use, production) {
+  return [PUBLIC_ASSET_SYSTEM_FOLDER_, production ? '本番' : 'ステージング', use];
+}
+
+/**
+ * 公開用の共有ドライブの標準の場所（協議会基幹システム/<本番|ステージング>/<use>）を探し、無い段は作って、
+ * 設定（TRAINING_FILE_FOLDER_ID か LINE_POST_ASSETS_FOLDER_ID）へ保存する。設定画面のボタンから呼ぶ。
+ * 確かめられないとき（探せない・同じ名前が 2 つ・公開ドライブの中に無い・監査ログに残せない）は止める（fail-closed）。
+ * 共有ドライブのフォルダには setSharing を呼ばない（メンバーの権限を引き継ぐ）。
+ */
+function ensurePublicAssetFolder_(use, operatorLoginId) {
+  var useKey = typeof use === 'string' ? use : '';
+  if (!useKey || !Object.prototype.hasOwnProperty.call(PUBLIC_ASSET_USES_, useKey)) {
+    throw new Error('保存先の用途が不正です。');
+  }
+  var spec = PUBLIC_ASSET_USES_[useKey];
+  var names = publicAssetFolderNames_(useKey, isProductionScript_());
+  var location = [PUBLIC_ASSET_DRIVE_LABEL_].concat(names).join(' / ');
+  var parentId = PUBLIC_ASSET_DRIVE_ID_;
+  var created = [];
+  for (var i = 0; i < names.length; i += 1) {
+    var name = names[i];
+    var q = "'" + parentId + "' in parents and trashed = false and mimeType = '" + DRIVE_FOLDER_MIME_
+      + "' and name = '" + String(name).split("'").join("\\'") + "'";
+    var found = driveRestGet_('files?q=' + encodeURIComponent(q) + '&fields=files(id,name)&pageSize=10'
+      + '&supportsAllDrives=true&includeItemsFromAllDrives=true&corpora=drive&driveId=' + encodeURIComponent(PUBLIC_ASSET_DRIVE_ID_));
+    if (found.error) throw new Error('公開用の共有ドライブのフォルダを確かめられません（' + name + '）: ' + found.error);
+    var hits = found.files || [];
+    if (hits.length > 1) {
+      throw new Error('同じ名前のフォルダが 2 つ以上あります（' + location + ' の「' + name + '」）。どちらかを整理してから押し直してください。');
+    }
+    if (hits.length === 1) {
+      parentId = hits[0].id;
+      continue;
+    }
+    var made = driveRestSend_('post', 'files?supportsAllDrives=true&fields=id', { name: name, mimeType: DRIVE_FOLDER_MIME_, parents: [parentId] });
+    if (made.error || !made.id) throw new Error('公開用の共有ドライブにフォルダを作れません（' + name + '）: ' + (made.error || 'id なし'));
+    parentId = made.id;
+    created.push(name);
+  }
+  var folderId = String(parentId);
+
+  // 見つけた（作った）フォルダが公開用の共有ドライブの中のフォルダであることを読み直して確かめる
+  var meta = driveRestGet_('files/' + encodeURIComponent(folderId) + '?fields=id,driveId,mimeType,trashed&supportsAllDrives=true');
+  if (meta.error) throw new Error('保存先のフォルダを確かめられません（' + folderId + '）: ' + meta.error);
+  if (meta.driveId !== PUBLIC_ASSET_DRIVE_ID_ || meta.mimeType !== DRIVE_FOLDER_MIME_ || meta.trashed === true) {
+    throw new Error('保存先が公開用の共有ドライブの中のフォルダではありません（' + folderId + '）。設定を変えずに止めました。');
+  }
+
+  var ss = getOrCreateDatabase_();
+  var previous = String(getSystemSettingValue_(ss, spec.settingKey) || '').trim();
+  var result = {
+    folderId: folderId,
+    folderUrl: 'https://drive.google.com/drive/folders/' + folderId,
+    location: location,
+    previousFolderId: previous,
+    unchanged: previous === folderId,
+    created: created,
+  };
+  if (result.unchanged) return result;
+
+  // 戻すときに使うので、前の値を監査ログに残してから保存する。残せなければ保存しない
+  var logged = appendAuditLogEntries_([{ operatorEmail: String(operatorLoginId || ''), operation: 'PUBLIC_ASSET_FOLDER_SET',
+    tableName: 'T_システム設定', recordId: spec.settingKey, fieldName: '設定値', oldValue: previous, newValue: folderId }]);
+  if (!logged) throw new Error('監査ログに前の値を残せないため、保存先を変えずに止めました。');
+  batchUpsertSystemSettings_(ss, [{ key: spec.settingKey, value: folderId, description: spec.description }]);
+  return result;
+}
+
+/**
+ * 公開ポータルに出すファイルを「リンクを知っている全員・閲覧」にする。読み直して公開になっていなければ、
+ * 作ったファイルをゴミ箱へ移して止める（公開されないファイルが残り、公開ポータルで壊れて見えるのを防ぐ）。
+ */
+function sharePublicAssetFileOrTrash_(file) {
+  var reason = '';
+  try {
+    file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+    if (String(file.getSharingAccess()) !== String(DriveApp.Access.ANYONE_WITH_LINK)) reason = '設定後も公開になっていません';
+  } catch (e) {
+    reason = String(e && e.message ? e.message : e);
+  }
+  if (!reason) return file;
+  try {
+    file.setTrashed(true);
+  } catch (trashErr) {
+    Logger.log('sharePublicAssetFileOrTrash_: ゴミ箱へ移せません id=' + file.getId() + ' ' + (trashErr && trashErr.message ? trashErr.message : trashErr));
+  }
+  throw new Error('ファイルを公開リンクにできなかったため、アップロードを取り消しました（' + reason + '）。保存先が公開用の共有ドライブか確かめてください。');
+}
+
+/**
+ * 機密側の保存先（請求添付・一括メールの自動添付）が公開用の共有ドライブの中を指していないことを確かめる。
+ * 指していれば止める。確かめられないときも止める（fail-closed・逆向きの取り違えを防ぐ）。
+ */
+function assertFolderNotInPublicDrive_(folderId, label) {
+  var id = String(folderId || '').trim();
+  if (!id) throw new Error(label + 'の保存先フォルダが空です。');
+  var meta = driveRestGet_('files/' + encodeURIComponent(id) + '?fields=id,driveId&supportsAllDrives=true');
+  if (meta.error) throw new Error(label + 'の保存先フォルダがどこにあるか確かめられません（' + id + '）: ' + meta.error);
+  if (meta.driveId === PUBLIC_ASSET_DRIVE_ID_) {
+    throw new Error(label + 'の保存先が公開用の共有ドライブを指しています（' + id + '）。個人情報を含むため、機密側のフォルダに設定し直してください。');
+  }
 }
 // gas-src/10_api_entry.gs — 入口（doGet・processApiRequest）・境界・メニュー権限。
 // build はこのフォルダの .gs を名前順につなげてから 3 つの split を作る（scripts/lib/gas-source.mjs）。
@@ -3912,6 +4041,7 @@ var ACTION_TO_MENU = {
   "uploadTrainingFile": "training-manage",
   "regenerateThumbnailForTraining": "training-manage",
   "setupTrainingFileFolder": "training-manage",
+  "setupLinePostAssetsFolder": "admin-settings",
   "getTrainingManagementData": "training-manage",
   "getTrainingApplicants": "training-manage",
   "sendTrainingReminder": "training-manage",
@@ -4186,6 +4316,8 @@ var ADMIN_ACTION_PERMISSIONS = {
   // v350: 失敗時の手動サムネイル再生成
   'regenerateThumbnailForTraining': ['MASTER','ADMIN','TRAINING_MANAGER','TRAINING_REGISTRAR'],
   'setupTrainingFileFolder': ['MASTER','ADMIN'],
+  // 2026-11-29 docs/337: 公式LINE投稿の添付の保存先（設定画面）
+  'setupLinePostAssetsFolder': ['MASTER','ADMIN'],
   'getTrainingManagementData': ['MASTER','ADMIN','TRAINING_MANAGER','TRAINING_REGISTRAR'],
   'getTrainingApplicants': ['MASTER','ADMIN','TRAINING_MANAGER','TRAINING_REGISTRAR'],
   'sendTrainingReminder': ['MASTER','ADMIN','TRAINING_MANAGER'],
@@ -4739,6 +4871,10 @@ function processApiRequest(action, payload) {
 
     if (action === 'setupTrainingFileFolder') {
       return JSON.stringify({ success: true, data: setupTrainingFileFolder_(parsedPayload) });
+    }
+
+    if (action === 'setupLinePostAssetsFolder') {
+      return JSON.stringify({ success: true, data: setupLinePostAssetsFolder_(parsedPayload) });
     }
 
 
@@ -14300,47 +14436,30 @@ function getTrainingStats_(payload) {
  * 2026-11-12 docs/324 ②（operator 指示「作らない様にして」）: **開けない・未設定のときは作らずに止める**（fail-closed）。
  *   以前は開けないと黙ってマイドライブ直下に「研修案内状」を作り、ID をスクリプトプロパティにだけ控えていた。
  *   設定へ書き戻さないので 10 分ごとの processPendingThumbnails が毎回作り、2026-11 に空フォルダが大量にできた。
- *   作り直しの入口は設定画面の「フォルダを作成・設定する」（setupTrainingFileFolder_）だけ。
+ * 2026-11-29 docs/337: 保存先は公開用の共有ドライブの標準の場所。設定の入口は設定画面の
+ *   「公開用の共有ドライブに保存先を設定する」（setupTrainingFileFolder_ → ensurePublicAssetFolder_）だけで、
+ *   マイドライブには作らない。
  * getFoldersByName() は Drive 全体検索を行うため失敗リスクが高く使用しない。
  */
 function getTrainingFolder_(ss) {
-  return resolveTrainingFolder_(ss, false);
-}
-
-function resolveTrainingFolder_(ss, allowCreate) {
   var storedId = String((ss ? getSystemSettingValue_(ss, 'TRAINING_FILE_FOLDER_ID') : '') || '').trim();
-  if (storedId) {
-    try {
-      return DriveApp.getFolderById(storedId);
-    } catch (e) {
-      if (!allowCreate) {
-        throw new Error('研修ファイルの保存先フォルダを開けません（' + storedId + '）。設定画面の「フォルダを作成・設定する」で設定し直してください。');
-      }
-    }
-  } else if (!allowCreate) {
-    throw new Error('研修ファイルの保存先フォルダが設定されていません。設定画面の「フォルダを作成・設定する」で設定してください。');
+  if (!storedId) {
+    throw new Error('研修ファイルの保存先フォルダが設定されていません。設定画面の「公開用の共有ドライブに保存先を設定する」を押してください。');
   }
-  var newFolder = DriveApp.getRootFolder().createFolder('研修案内状');
-  newFolder.setSharing(DriveApp.Access.PRIVATE, DriveApp.Permission.NONE);
-  return newFolder;
+  try {
+    return DriveApp.getFolderById(storedId);
+  } catch (e) {
+    throw new Error('研修ファイルの保存先フォルダを開けません（' + storedId + '）。設定画面の「公開用の共有ドライブに保存先を設定する」で設定し直してください。');
+  }
 }
 
 /**
- * 研修ファイル用フォルダIDを返す管理者 API。
- * 設定画面の「フォルダを作成・設定する」ボタンから呼び出す。
- * 開けない・未設定のときに新しく作るのはここだけ（明示の操作）。作ったら必ず T_システム設定へ保存する。
+ * 設定画面の「公開用の共有ドライブに保存先を設定する」（研修案内状）。管理 action setupTrainingFileFolder。
+ * 公開用の共有ドライブの 協議会基幹システム/<本番|ステージング>/研修案内状 を探し（無い段は作り）、設定へ保存する。
  */
 function setupTrainingFileFolder_(payload) {
-  var ss = getOrCreateDatabase_();
-  var folder = resolveTrainingFolder_(ss, true);
-  var folderId = folder.getId();
-  var folderUrl = 'https://drive.google.com/drive/folders/' + folderId;
-
-  // T_システム設定に保存
-  var updates = [{ key: 'TRAINING_FILE_FOLDER_ID', value: folderId, description: '研修ファイル保存先Driveフォルダ ID' }];
-  batchUpsertSystemSettings_(ss, updates);
-
-  return { folderId: folderId, folderUrl: folderUrl };
+  var session = (payload && payload.__adminSession) || {};
+  return ensurePublicAssetFolder_('研修案内状', session.loginId);
 }
 
 function uploadTrainingFile_(payload) {
@@ -14355,7 +14474,8 @@ function uploadTrainingFile_(payload) {
   var folder = getTrainingFolder_(ss);
 
   var file = folder.createFile(blob);
-  file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+  // 公開リンクにできなければ、作ったファイルをゴミ箱へ移して止める（docs/337 §3.4）
+  sharePublicAssetFileOrTrash_(file);
 
   var pdfFileId = file.getId();
   var pdfFileUrl = file.getUrl();
@@ -14374,7 +14494,7 @@ function uploadTrainingFile_(payload) {
       var clientPngBlob = Utilities.newBlob(clientPngBytes, 'image/png',
         'thumb_' + pdfFileId + '_' + Date.now() + '_client.png');
       var clientPngFile = folder.createFile(clientPngBlob);
-      clientPngFile.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+      sharePublicAssetFileOrTrash_(clientPngFile);
       thumbnailUrl = clientPngFile.getUrl();
       thumbnailGenerationStatus = 'client-generated';
     } catch (e) {
@@ -14540,7 +14660,7 @@ function generateAndSaveThumbnailForPdf_(pdfFileId, folder) {
   pngBlob.setName('thumb_' + pdfFileId + '_' + Date.now() + '.png');
 
   var pngFile = folder.createFile(pngBlob);
-  pngFile.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+  sharePublicAssetFileOrTrash_(pngFile);
   return pngFile.getUrl();
 }
 
@@ -14713,32 +14833,43 @@ function getFileThumbnail_(payload) {
   }
 }
 
-/**
- * v358: 各種 Drive URL から fileId を堅牢に抽出する共通ヘルパー。
- * 対応形式:
- *   - https://drive.google.com/file/d/<id>/view (or /preview or /edit)
- *   - https://drive.google.com/open?id=<id>
- *   - https://drive.google.com/uc?export=download&id=<id>
- *   - https://drive.google.com/d/<id>
- *   - 単体 fileId 文字列 (28〜44 文字の英数 + - _)
- *   - URL encode された上記
- */
+// Drive の URL からファイル ID を取り出す処理の単一情報源 src/shared/driveFile.mjs::extractDriveFileId を
+// build（injectDriveFilePlaceholders）が下記マーカー間へ extractDriveFileId_ として注入する（2026-11-29 docs/337 §3.5）。
+// 受け付ける形は v358 のこの場所の実装と同じ（/file/d/<id>・/d/<id>・?id=・&id=・ID だけ・URL エンコード）。
+// __DRIVE_FILE_BUILD_INJECT_START__
 function extractDriveFileId_(url) {
-  if (!url) return null;
+  if (url === null || url === undefined || url === '') return null;
   var decoded;
   try { decoded = decodeURIComponent(String(url)); } catch (e) { decoded = String(url); }
-  var patterns = [
-    /\/file\/d\/([a-zA-Z0-9_-]{20,})/,
-    /\/d\/([a-zA-Z0-9_-]{20,})/,
-    /[?&]id=([a-zA-Z0-9_-]{20,})/,
-    /^([a-zA-Z0-9_-]{28,44})$/,
-  ];
-  for (var i = 0; i < patterns.length; i += 1) {
-    var m = decoded.match(patterns[i]);
-    if (m && m[1]) return m[1];
+
+  function isIdChar(c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c === '-' || c === '_';
   }
+  function idAt(from) {
+    var end = from;
+    while (end < decoded.length && isIdChar(decoded.charAt(end))) end += 1;
+    return decoded.slice(from, end);
+  }
+  // marker の後ろに 20 文字以上の ID が続く最初の位置。queryOnly なら直前が ? か & のときだけ（?id= ／ &id=）
+  function afterMarker(marker, queryOnly) {
+    var at = decoded.indexOf(marker);
+    while (at !== -1) {
+      var before = at > 0 ? decoded.charAt(at - 1) : '';
+      if (!queryOnly || before === '?' || before === '&') {
+        var id = idAt(at + marker.length);
+        if (id.length >= 20) return id;
+      }
+      at = decoded.indexOf(marker, at + 1);
+    }
+    return null;
+  }
+
+  var found = afterMarker('/file/d/', false) || afterMarker('/d/', false) || afterMarker('id=', true);
+  if (found) return found;
+  if (decoded.length >= 28 && decoded.length <= 44 && idAt(0).length === decoded.length) return decoded;
   return null;
 }
+// __DRIVE_FILE_BUILD_INJECT_END__
 
 /**
  * Drive proxy の公開面を T_研修 に登録済みの案内 PDF / 生成済みサムネイルだけへ制限する。
@@ -17564,6 +17695,8 @@ function sendBulkMemberMail_(payload) {
     var settingsSs = SpreadsheetApp.openById(DB_SPREADSHEET_ID_FIXED);
     folderId = String(getSystemSettingValue_(settingsSs, 'BULK_MAIL_AUTO_ATTACH_FOLDER_ID') || '').trim();
     if (folderId) {
+      // 2026-11-29 docs/337 §3.6: 個人ごとの添付（個人情報）なので、公開用の共有ドライブを指していたら送らずに止める
+      assertFolderNotInPublicDrive_(folderId, '一括メールの自動添付');
       try {
         var folder = DriveApp.getFolderById(folderId);
         var fileIter = folder.getFiles();
@@ -17758,16 +17891,27 @@ function ensureLinePostRequestSheet_(ss) {
   return sheet;
 }
 
+// 2026-11-29 docs/337 J2: 開けない・未設定なら作らずに止める（研修と同じ fail-closed）。
+// 以前は開けないと黙ってマイドライブ直下に「LINE投稿資材」を作り直し、公開ファイルが個人のドライブへ散った（docs/324 §2 と同じ型）。
 function getLinePostAssetsFolder_() {
   var ss = getOrCreateDatabase_();
   var folderId = String(getSystemSettingValue_(ss, 'LINE_POST_ASSETS_FOLDER_ID') || '').trim();
-  if (folderId) {
-    try { return DriveApp.getFolderById(folderId); } catch (e) { /* fall through to create */ }
+  if (!folderId) {
+    throw new Error('公式LINE投稿の添付ファイルの保存先フォルダが設定されていません。設定画面の「公開用の共有ドライブに保存先を設定する」を押してください。');
   }
-  var folder = DriveApp.createFolder('LINE投稿資材');
-  upsertSystemSetting_(ss, 'LINE_POST_ASSETS_FOLDER_ID', folder.getId(),
-    '公式LINE投稿の添付ファイル保存先 Drive フォルダID');
-  return folder;
+  try {
+    return DriveApp.getFolderById(folderId);
+  } catch (e) {
+    throw new Error('公式LINE投稿の添付ファイルの保存先フォルダを開けません（' + folderId + '）。設定画面の「公開用の共有ドライブに保存先を設定する」で設定し直してください。');
+  }
+}
+
+/**
+ * 設定画面の「公開用の共有ドライブに保存先を設定する」（LINE投稿資材）。管理 action setupLinePostAssetsFolder。
+ */
+function setupLinePostAssetsFolder_(payload) {
+  var session = (payload && payload.__adminSession) || {};
+  return ensurePublicAssetFolder_('LINE投稿資材', session.loginId);
 }
 
 function rowToLinePostRequest_(row) {
@@ -17992,7 +18136,8 @@ function uploadLinePostAttachment_(payload) {
   var blob = Utilities.newBlob(bytes, mimeType, fileName);
   var folder = getLinePostAssetsFolder_();
   var file = folder.createFile(blob);
-  file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+  // 公開リンクにできなければ、作ったファイルをゴミ箱へ移して止める（docs/337 §3.4）
+  sharePublicAssetFileOrTrash_(file);
   return {
     url: file.getUrl(),
     fileId: file.getId(),
@@ -22547,18 +22692,7 @@ function collectDriveAssetRefs_(props, settingOf, dbId, scriptId) {
   return refs;
 }
 
-function driveRestGet_(pathAndQuery) {
-  try {
-    var res = UrlFetchApp.fetch('https://www.googleapis.com/drive/v3/' + pathAndQuery, {
-      headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() }, muteHttpExceptions: true,
-    });
-    var code = res.getResponseCode();
-    if (code !== 200) return { error: 'HTTP ' + code + ' ' + String(res.getContentText()).slice(0, 200) };
-    return JSON.parse(res.getContentText());
-  } catch (e) {
-    return { error: String(e && e.message ? e.message : e) };
-  }
-}
+// Drive REST の部品 driveRestGet_ / driveRestSend_ は gas-src/05_core_drive.gs（2026-11-29 docs/337・通常の管理 API と共有）
 
 // q に当たるファイル数（上限で打ち切り）。マイドライブ・共有ドライブの両方を数える
 function driveCountQuery_(q) {
@@ -22578,8 +22712,7 @@ function driveCountQuery_(q) {
 // ─── 2026-11-15 docs/334 §9: D2 構成と D3 移動（記録 → 移動 → 戻し）────────────────────────────
 // 機密（外部共有禁止）と公開（公開リンク可）の 2 つの共有ドライブに、「システム → 本番/ステージング → 用途」でそろえる。
 // 移す前に元の親と共有設定を記録し、記録から戻せるようにする（operator 指示「元に戻す方法を必ず準備」）。
-var DRIVE_REORG_PUBLIC_DRIVE_ID_ = '0AAdJXEXqX8ImUk9PVA';
-var DRIVE_FOLDER_MIME_ = 'application/vnd.google-apps.folder';
+// 公開用の共有ドライブの ID とフォルダの MIME は gas-src/05_core_drive.gs（PUBLIC_ASSET_DRIVE_ID_・DRIVE_FOLDER_MIME_）が正本
 
 // 作るフォルダ（親を子より先に）。既存のフォルダを移す先（公開 本番/LINE投稿資材）は作らない（入れ子にしない）
 function driveReorgLayout_(confRootId, pubDriveId) {
@@ -22643,19 +22776,6 @@ function driveReorgRestoreOps_(batch) {
   return ((batch && batch.items) || []).filter(function(it) { return it.status === 'moved'; }).map(function(it) {
     return { id: it.id, name: it.name, kind: it.kind, addParents: (it.fromParents || []).join(','), removeParents: it.toParentId, sharing: it.sharing };
   });
-}
-
-function driveRestSend_(method, pathAndQuery, body) {
-  try {
-    var opts = { method: method, headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() }, muteHttpExceptions: true };
-    if (body) { opts.contentType = 'application/json'; opts.payload = JSON.stringify(body); }
-    var res = UrlFetchApp.fetch('https://www.googleapis.com/drive/v3/' + pathAndQuery, opts);
-    var code = res.getResponseCode();
-    if (code !== 200) return { error: 'HTTP ' + code + ' ' + String(res.getContentText()).slice(0, 300) };
-    return JSON.parse(res.getContentText() || '{}');
-  } catch (e) {
-    return { error: String(e && e.message ? e.message : e) };
-  }
 }
 
 // フォルダを確かめる（apply なら無いものを作る）。同名が 2 つ以上あれば止める（どちらへ入れるか決められない）
@@ -22747,7 +22867,7 @@ function driveReorgRestoreItem_(op) {
 }
 
 function driveReorgPlan_(apply) {
-  var layout = driveReorgLayout_(DRIVE_REORG_TARGET_FOLDER_ID_, DRIVE_REORG_PUBLIC_DRIVE_ID_);
+  var layout = driveReorgLayout_(DRIVE_REORG_TARGET_FOLDER_ID_, PUBLIC_ASSET_DRIVE_ID_);
   var folders = driveReorgEnsureFolders_(layout, apply);
   var g = driveReorgGather_();
   var items = driveReorgPlanItems_(g.rootFiles, g.logMeta, g.lineMeta, folders.ids);

@@ -322,6 +322,8 @@ var ADMIN_ACTION_PERMISSIONS = {
   // v350: 失敗時の手動サムネイル再生成
   'regenerateThumbnailForTraining': ['MASTER','ADMIN','TRAINING_MANAGER','TRAINING_REGISTRAR'],
   'setupTrainingFileFolder': ['MASTER','ADMIN'],
+  // 2026-11-29 docs/337: 公式LINE投稿の添付の保存先（設定画面）
+  'setupLinePostAssetsFolder': ['MASTER','ADMIN'],
   'getTrainingManagementData': ['MASTER','ADMIN','TRAINING_MANAGER','TRAINING_REGISTRAR'],
   'getTrainingApplicants': ['MASTER','ADMIN','TRAINING_MANAGER','TRAINING_REGISTRAR'],
   'sendTrainingReminder': ['MASTER','ADMIN','TRAINING_MANAGER'],
@@ -940,6 +942,10 @@ function processApiRequest(action, payload) {
 
     if (action === 'setupTrainingFileFolder') {
       return JSON.stringify({ success: true, data: setupTrainingFileFolder_(parsedPayload) });
+    }
+
+    if (action === 'setupLinePostAssetsFolder') {
+      return JSON.stringify({ success: true, data: setupLinePostAssetsFolder_(parsedPayload) });
     }
 
     if (action === 'applyTraining') {

@@ -420,7 +420,7 @@ function insertSystemSettingKeysForV194() {
     // のスキーマ初期化エントリ撤去。既存環境では行データを残置（rollback 容易・データ保全）
     { key: 'BULK_MAIL_AUTO_ATTACH_FOLDER_ID', value: '', desc: '一括メール個別自動添付DriveフォルダID' },
     // v374.1: 公式LINE投稿依頼
-    { key: 'LINE_POST_ASSETS_FOLDER_ID', value: '', desc: '公式LINE投稿の添付ファイル保存先 Drive フォルダID（空なら初回アップロード時に自動作成）' },
+    { key: 'LINE_POST_ASSETS_FOLDER_ID', value: '', desc: '公式LINE投稿の添付ファイル保存先 Drive フォルダID（公開用の共有ドライブ。空・開けないときはアップロードを止める。設定画面のボタンで設定）' },
     { key: 'LINE_POST_NOTIFY_EMAIL', value: '', desc: '公式LINE投稿依頼が REQUESTED 状態になった際の通知先メールアドレス（空ならメール送信スキップ）' },
     { key: 'EMAIL_LOG_VIEWER_ROLE', value: 'MASTER', desc: 'メール送信ログ閲覧権限（MASTER / MASTER,ADMIN）' },
   ];
@@ -3365,18 +3365,7 @@ function collectDriveAssetRefs_(props, settingOf, dbId, scriptId) {
   return refs;
 }
 
-function driveRestGet_(pathAndQuery) {
-  try {
-    var res = UrlFetchApp.fetch('https://www.googleapis.com/drive/v3/' + pathAndQuery, {
-      headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() }, muteHttpExceptions: true,
-    });
-    var code = res.getResponseCode();
-    if (code !== 200) return { error: 'HTTP ' + code + ' ' + String(res.getContentText()).slice(0, 200) };
-    return JSON.parse(res.getContentText());
-  } catch (e) {
-    return { error: String(e && e.message ? e.message : e) };
-  }
-}
+// Drive REST の部品 driveRestGet_ / driveRestSend_ は gas-src/05_core_drive.gs（2026-11-29 docs/337・通常の管理 API と共有）
 
 // q に当たるファイル数（上限で打ち切り）。マイドライブ・共有ドライブの両方を数える
 function driveCountQuery_(q) {
@@ -3406,7 +3395,7 @@ function inventoryDriveAssets_LOG() {
     linkSharingAllowed: drive && !drive.error ? driveLinkSharingAllowed_(drive.restrictions) : null,
   };
   log('[移動先・機密] ' + JSON.stringify(out.target));
-  var pubDrive = driveRestGet_('drives/' + DRIVE_REORG_PUBLIC_DRIVE_ID_ + '?fields=id,name,restrictions,capabilities(canManageMembers,canAddChildren)');
+  var pubDrive = driveRestGet_('drives/' + PUBLIC_ASSET_DRIVE_ID_ + '?fields=id,name,restrictions,capabilities(canManageMembers,canAddChildren)');
   out.publicTarget = { sharedDrive: pubDrive, linkSharingAllowed: pubDrive.error ? null : driveLinkSharingAllowed_(pubDrive.restrictions) };
   log('[移動先・公開] ' + JSON.stringify(out.publicTarget));
   var driveNames = {};
@@ -3469,8 +3458,7 @@ function inventoryDriveAssets_LOG() {
 // ─── 2026-11-15 docs/334 §9: D2 構成と D3 移動（記録 → 移動 → 戻し）────────────────────────────
 // 機密（外部共有禁止）と公開（公開リンク可）の 2 つの共有ドライブに、「システム → 本番/ステージング → 用途」でそろえる。
 // 移す前に元の親と共有設定を記録し、記録から戻せるようにする（operator 指示「元に戻す方法を必ず準備」）。
-var DRIVE_REORG_PUBLIC_DRIVE_ID_ = '0AAdJXEXqX8ImUk9PVA';
-var DRIVE_FOLDER_MIME_ = 'application/vnd.google-apps.folder';
+// 公開用の共有ドライブの ID とフォルダの MIME は gas-src/05_core_drive.gs（PUBLIC_ASSET_DRIVE_ID_・DRIVE_FOLDER_MIME_）が正本
 
 // 作るフォルダ（親を子より先に）。既存のフォルダを移す先（公開 本番/LINE投稿資材）は作らない（入れ子にしない）
 function driveReorgLayout_(confRootId, pubDriveId) {
@@ -3534,19 +3522,6 @@ function driveReorgRestoreOps_(batch) {
   return ((batch && batch.items) || []).filter(function(it) { return it.status === 'moved'; }).map(function(it) {
     return { id: it.id, name: it.name, kind: it.kind, addParents: (it.fromParents || []).join(','), removeParents: it.toParentId, sharing: it.sharing };
   });
-}
-
-function driveRestSend_(method, pathAndQuery, body) {
-  try {
-    var opts = { method: method, headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() }, muteHttpExceptions: true };
-    if (body) { opts.contentType = 'application/json'; opts.payload = JSON.stringify(body); }
-    var res = UrlFetchApp.fetch('https://www.googleapis.com/drive/v3/' + pathAndQuery, opts);
-    var code = res.getResponseCode();
-    if (code !== 200) return { error: 'HTTP ' + code + ' ' + String(res.getContentText()).slice(0, 300) };
-    return JSON.parse(res.getContentText() || '{}');
-  } catch (e) {
-    return { error: String(e && e.message ? e.message : e) };
-  }
 }
 
 // フォルダを確かめる（apply なら無いものを作る）。同名が 2 つ以上あれば止める（どちらへ入れるか決められない）
@@ -3638,7 +3613,7 @@ function driveReorgRestoreItem_(op) {
 }
 
 function driveReorgPlan_(apply) {
-  var layout = driveReorgLayout_(DRIVE_REORG_TARGET_FOLDER_ID_, DRIVE_REORG_PUBLIC_DRIVE_ID_);
+  var layout = driveReorgLayout_(DRIVE_REORG_TARGET_FOLDER_ID_, PUBLIC_ASSET_DRIVE_ID_);
   var folders = driveReorgEnsureFolders_(layout, apply);
   var g = driveReorgGather_();
   var items = driveReorgPlanItems_(g.rootFiles, g.logMeta, g.lineMeta, folders.ids);
@@ -3743,7 +3718,7 @@ function rehearseDriveReorgRoundTrip_APPLY() {
     steps.push({ step: name, ok: !!ok, detail: detail || '' });
     console.log('[試し] ' + (ok ? 'OK ' : 'NG ') + name + (detail ? ' ' + JSON.stringify(detail) : ''));
   };
-  var layout = driveReorgLayout_(DRIVE_REORG_TARGET_FOLDER_ID_, DRIVE_REORG_PUBLIC_DRIVE_ID_);
+  var layout = driveReorgLayout_(DRIVE_REORG_TARGET_FOLDER_ID_, PUBLIC_ASSET_DRIVE_ID_);
   var folders = driveReorgEnsureFolders_(layout, true);
   step('フォルダの構成', true, { created: folders.created });
   var stamp = Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyyyMMdd_HHmmss');
@@ -3807,7 +3782,7 @@ function assertStagingOwnerOperator_(toolName) {
 function setupStagingStores_APPLY() {
   assertStagingOwnerOperator_('setupStagingStores_APPLY');
   var props = PropertiesService.getScriptProperties();
-  var folders = driveReorgEnsureFolders_(driveReorgLayout_(DRIVE_REORG_TARGET_FOLDER_ID_, DRIVE_REORG_PUBLIC_DRIVE_ID_), false);
+  var folders = driveReorgEnsureFolders_(driveReorgLayout_(DRIVE_REORG_TARGET_FOLDER_ID_, PUBLIC_ASSET_DRIVE_ID_), false);
   var dbFolder = folders.ids['conf/ステージング/DB'];
   var logFolder = folders.ids['conf/ステージング/ログ'];
   if (!dbFolder || !logFolder) {

@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { PublicTraining } from '../../shared/types';
 import PdfThumbnail from '../../components/PdfThumbnail';
 import PdfPreviewModal from '../../components/PdfPreviewModal';
+import DriveDownloadLink from '../../components/DriveDownloadLink';
 import { callApi } from '../../shared/api-base';
 import { isTrainingFieldEnabled, resolveApplyCta } from '../../shared/trainingOptions';
 import { formatTrainingDateJa } from '../../shared/trainingDate.mjs';
@@ -128,6 +129,13 @@ const PublicTrainingList: React.FC<Props> = ({ trainings, onApply }) => {
                     案内PDFを全ページ開く
                   </a>
                 )}
+                <DriveDownloadLink
+                  url={t.fileUrl}
+                  ariaLabel={`${t.name} の案内PDFをダウンロード`}
+                  className="inline-flex min-h-[44px] items-center justify-center gap-1 w-full px-2 text-xs font-medium text-primary-700 hover:bg-primary-50 hover:underline rounded-md"
+                >
+                  案内PDFをダウンロード
+                </DriveDownloadLink>
               </div>
               )}
 

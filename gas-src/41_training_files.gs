@@ -11,47 +11,30 @@
  * 2026-11-12 docs/324 ②（operator 指示「作らない様にして」）: **開けない・未設定のときは作らずに止める**（fail-closed）。
  *   以前は開けないと黙ってマイドライブ直下に「研修案内状」を作り、ID をスクリプトプロパティにだけ控えていた。
  *   設定へ書き戻さないので 10 分ごとの processPendingThumbnails が毎回作り、2026-11 に空フォルダが大量にできた。
- *   作り直しの入口は設定画面の「フォルダを作成・設定する」（setupTrainingFileFolder_）だけ。
+ * 2026-11-29 docs/337: 保存先は公開用の共有ドライブの標準の場所。設定の入口は設定画面の
+ *   「公開用の共有ドライブに保存先を設定する」（setupTrainingFileFolder_ → ensurePublicAssetFolder_）だけで、
+ *   マイドライブには作らない。
  * getFoldersByName() は Drive 全体検索を行うため失敗リスクが高く使用しない。
  */
 function getTrainingFolder_(ss) {
-  return resolveTrainingFolder_(ss, false);
-}
-
-function resolveTrainingFolder_(ss, allowCreate) {
   var storedId = String((ss ? getSystemSettingValue_(ss, 'TRAINING_FILE_FOLDER_ID') : '') || '').trim();
-  if (storedId) {
-    try {
-      return DriveApp.getFolderById(storedId);
-    } catch (e) {
-      if (!allowCreate) {
-        throw new Error('研修ファイルの保存先フォルダを開けません（' + storedId + '）。設定画面の「フォルダを作成・設定する」で設定し直してください。');
-      }
-    }
-  } else if (!allowCreate) {
-    throw new Error('研修ファイルの保存先フォルダが設定されていません。設定画面の「フォルダを作成・設定する」で設定してください。');
+  if (!storedId) {
+    throw new Error('研修ファイルの保存先フォルダが設定されていません。設定画面の「公開用の共有ドライブに保存先を設定する」を押してください。');
   }
-  var newFolder = DriveApp.getRootFolder().createFolder('研修案内状');
-  newFolder.setSharing(DriveApp.Access.PRIVATE, DriveApp.Permission.NONE);
-  return newFolder;
+  try {
+    return DriveApp.getFolderById(storedId);
+  } catch (e) {
+    throw new Error('研修ファイルの保存先フォルダを開けません（' + storedId + '）。設定画面の「公開用の共有ドライブに保存先を設定する」で設定し直してください。');
+  }
 }
 
 /**
- * 研修ファイル用フォルダIDを返す管理者 API。
- * 設定画面の「フォルダを作成・設定する」ボタンから呼び出す。
- * 開けない・未設定のときに新しく作るのはここだけ（明示の操作）。作ったら必ず T_システム設定へ保存する。
+ * 設定画面の「公開用の共有ドライブに保存先を設定する」（研修案内状）。管理 action setupTrainingFileFolder。
+ * 公開用の共有ドライブの 協議会基幹システム/<本番|ステージング>/研修案内状 を探し（無い段は作り）、設定へ保存する。
  */
 function setupTrainingFileFolder_(payload) {
-  var ss = getOrCreateDatabase_();
-  var folder = resolveTrainingFolder_(ss, true);
-  var folderId = folder.getId();
-  var folderUrl = 'https://drive.google.com/drive/folders/' + folderId;
-
-  // T_システム設定に保存
-  var updates = [{ key: 'TRAINING_FILE_FOLDER_ID', value: folderId, description: '研修ファイル保存先Driveフォルダ ID' }];
-  batchUpsertSystemSettings_(ss, updates);
-
-  return { folderId: folderId, folderUrl: folderUrl };
+  var session = (payload && payload.__adminSession) || {};
+  return ensurePublicAssetFolder_('研修案内状', session.loginId);
 }
 
 function uploadTrainingFile_(payload) {
@@ -66,7 +49,8 @@ function uploadTrainingFile_(payload) {
   var folder = getTrainingFolder_(ss);
 
   var file = folder.createFile(blob);
-  file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+  // 公開リンクにできなければ、作ったファイルをゴミ箱へ移して止める（docs/337 §3.4）
+  sharePublicAssetFileOrTrash_(file);
 
   var pdfFileId = file.getId();
   var pdfFileUrl = file.getUrl();
@@ -85,7 +69,7 @@ function uploadTrainingFile_(payload) {
       var clientPngBlob = Utilities.newBlob(clientPngBytes, 'image/png',
         'thumb_' + pdfFileId + '_' + Date.now() + '_client.png');
       var clientPngFile = folder.createFile(clientPngBlob);
-      clientPngFile.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+      sharePublicAssetFileOrTrash_(clientPngFile);
       thumbnailUrl = clientPngFile.getUrl();
       thumbnailGenerationStatus = 'client-generated';
     } catch (e) {
@@ -308,7 +292,7 @@ function generateAndSaveThumbnailForPdf_(pdfFileId, folder) {
   pngBlob.setName('thumb_' + pdfFileId + '_' + Date.now() + '.png');
 
   var pngFile = folder.createFile(pngBlob);
-  pngFile.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+  sharePublicAssetFileOrTrash_(pngFile);
   return pngFile.getUrl();
 }
 
@@ -552,32 +536,14 @@ function getFileThumbnail_(payload) {
   }
 }
 
-/**
- * v358: 各種 Drive URL から fileId を堅牢に抽出する共通ヘルパー。
- * 対応形式:
- *   - https://drive.google.com/file/d/<id>/view (or /preview or /edit)
- *   - https://drive.google.com/open?id=<id>
- *   - https://drive.google.com/uc?export=download&id=<id>
- *   - https://drive.google.com/d/<id>
- *   - 単体 fileId 文字列 (28〜44 文字の英数 + - _)
- *   - URL encode された上記
- */
+// Drive の URL からファイル ID を取り出す処理の単一情報源 src/shared/driveFile.mjs::extractDriveFileId を
+// build（injectDriveFilePlaceholders）が下記マーカー間へ extractDriveFileId_ として注入する（2026-11-29 docs/337 §3.5）。
+// 受け付ける形は v358 のこの場所の実装と同じ（/file/d/<id>・/d/<id>・?id=・&id=・ID だけ・URL エンコード）。
+// __DRIVE_FILE_BUILD_INJECT_START__
 function extractDriveFileId_(url) {
-  if (!url) return null;
-  var decoded;
-  try { decoded = decodeURIComponent(String(url)); } catch (e) { decoded = String(url); }
-  var patterns = [
-    /\/file\/d\/([a-zA-Z0-9_-]{20,})/,
-    /\/d\/([a-zA-Z0-9_-]{20,})/,
-    /[?&]id=([a-zA-Z0-9_-]{20,})/,
-    /^([a-zA-Z0-9_-]{28,44})$/,
-  ];
-  for (var i = 0; i < patterns.length; i += 1) {
-    var m = decoded.match(patterns[i]);
-    if (m && m[1]) return m[1];
-  }
-  return null;
+  throw new Error('extractDriveFileId_ is not injected — run build:gas (injectDriveFilePlaceholders)');
 }
+// __DRIVE_FILE_BUILD_INJECT_END__
 
 /**
  * Drive proxy の公開面を T_研修 に登録済みの案内 PDF / 生成済みサムネイルだけへ制限する。

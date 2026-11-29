@@ -9,6 +9,7 @@ import {
   LinePostTargetType,
 } from '../shared/types';
 import LinePostEditorModal, { LinePreview, LinePostEditorForm } from './LinePostEditorModal';
+import DriveDownloadLink from './DriveDownloadLink';
 
 // v374.1: 公式LINE投稿依頼コンソール（管理者ポータル）
 // LINE 担当者向け依頼データ集約所。手動投稿前提（自動投稿せず）。
@@ -323,6 +324,19 @@ const LinePostConsole: React.FC<LinePostConsoleProps> = ({ api, trainings, canMa
                 )}
               </div>
               <LinePreview text={detailItem.text} trainingApplyUrl={detailItem.trainingApplyUrl} attachmentUrl={detailItem.attachmentUrl} attachmentKind={detailItem.attachmentKind} attachmentName={detailItem.attachmentName} />
+              {detailItem.attachmentUrl && (
+                <div className="flex flex-wrap items-center gap-3 text-sm">
+                  <span className="text-slate-700 break-all">{detailItem.attachmentKind === 'IMAGE' ? '🖼' : '📄'} {detailItem.attachmentName}</span>
+                  <a href={detailItem.attachmentUrl} target="_blank" rel="noopener noreferrer" className="inline-flex min-h-[44px] items-center text-sky-700 underline">開く</a>
+                  <DriveDownloadLink
+                    url={detailItem.attachmentUrl}
+                    ariaLabel={`${detailItem.attachmentName || '添付ファイル'} をダウンロード`}
+                    className="inline-flex min-h-[44px] items-center gap-1 text-sky-700 underline"
+                  >
+                    添付をダウンロード
+                  </DriveDownloadLink>
+                </div>
+              )}
               <dl className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs text-slate-600">
                 <div><dt className="font-semibold">依頼者</dt><dd>{detailItem.createdByName || detailItem.createdByEmail || '—'}{detailItem.createdByName && detailItem.createdByEmail ? `（${detailItem.createdByEmail}）` : ''}</dd></div>
                 <div><dt className="font-semibold">作成日時</dt><dd>{formatDate(detailItem.createdAt)}</dd></div>

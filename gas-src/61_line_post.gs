@@ -30,16 +30,27 @@ function ensureLinePostRequestSheet_(ss) {
   return sheet;
 }
 
+// 2026-11-29 docs/337 J2: 開けない・未設定なら作らずに止める（研修と同じ fail-closed）。
+// 以前は開けないと黙ってマイドライブ直下に「LINE投稿資材」を作り直し、公開ファイルが個人のドライブへ散った（docs/324 §2 と同じ型）。
 function getLinePostAssetsFolder_() {
   var ss = getOrCreateDatabase_();
   var folderId = String(getSystemSettingValue_(ss, 'LINE_POST_ASSETS_FOLDER_ID') || '').trim();
-  if (folderId) {
-    try { return DriveApp.getFolderById(folderId); } catch (e) { /* fall through to create */ }
+  if (!folderId) {
+    throw new Error('公式LINE投稿の添付ファイルの保存先フォルダが設定されていません。設定画面の「公開用の共有ドライブに保存先を設定する」を押してください。');
   }
-  var folder = DriveApp.createFolder('LINE投稿資材');
-  upsertSystemSetting_(ss, 'LINE_POST_ASSETS_FOLDER_ID', folder.getId(),
-    '公式LINE投稿の添付ファイル保存先 Drive フォルダID');
-  return folder;
+  try {
+    return DriveApp.getFolderById(folderId);
+  } catch (e) {
+    throw new Error('公式LINE投稿の添付ファイルの保存先フォルダを開けません（' + folderId + '）。設定画面の「公開用の共有ドライブに保存先を設定する」で設定し直してください。');
+  }
+}
+
+/**
+ * 設定画面の「公開用の共有ドライブに保存先を設定する」（LINE投稿資材）。管理 action setupLinePostAssetsFolder。
+ */
+function setupLinePostAssetsFolder_(payload) {
+  var session = (payload && payload.__adminSession) || {};
+  return ensurePublicAssetFolder_('LINE投稿資材', session.loginId);
 }
 
 function rowToLinePostRequest_(row) {
@@ -264,7 +275,8 @@ function uploadLinePostAttachment_(payload) {
   var blob = Utilities.newBlob(bytes, mimeType, fileName);
   var folder = getLinePostAssetsFolder_();
   var file = folder.createFile(blob);
-  file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+  // 公開リンクにできなければ、作ったファイルをゴミ箱へ移して止める（docs/337 §3.4）
+  sharePublicAssetFileOrTrash_(file);
   return {
     url: file.getUrl(),
     fileId: file.getId(),
