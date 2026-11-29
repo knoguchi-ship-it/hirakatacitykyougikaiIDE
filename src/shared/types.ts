@@ -187,6 +187,9 @@ export interface MailingListExcelResult {
   counts: {
     byType: Record<string, number>;
     invalid: number;
+    // docs/307 S26: 選んだ数（重複を除く）と、今の発送条件から外れて出力しなかった数
+    requested?: number;
+    excluded?: number;
   };
 }
 
