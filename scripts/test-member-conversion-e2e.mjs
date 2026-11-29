@@ -72,7 +72,7 @@ function globalsSource(src) {
   let m;
   while ((m = addRe.exec(src))) parts.push(statement(src.slice(m.index), m[0]));
   for (const head of ['var TEXT_FORMAT_COLUMNS_ = ', 'var MEMBER_CONVERSION_REQUIRED_COLUMNS_ = ', 'var OFFICER_PERSON_TABLES_ = ',
-    'var MEMBER_CONVERSION_E2E_TABLES_ = ', 'var MEMBER_CONVERSION_E2E_REF_ID_HEADERS_ = ']) parts.push(statement(src, head));
+    'var MEMBER_CONVERSION_E2E_TABLES_ = ', 'var MEMBER_CONVERSION_E2E_REF_ID_HEADERS_ = ', 'var マスタ初期値 = ']) parts.push(statement(src, head));
   for (const line of ["var SHEETS_PROBE_FILE_PREFIX_ = ", "var MEMBER_CONVERSION_E2E_PENDING_KEY_ = "]) {
     const i = src.indexOf(line);
     assert.ok(i >= 0, line);

@@ -36,9 +36,11 @@ function e2eMemberConversionIsolated_APPLY() {
   var keepForPhase2 = false;
   // 一括更新の呼び出しを数え、シナリオが指定したときだけ失敗を混ぜる・応答を捨てる（本体には試験用の分岐を入れない）
   sheetsApiBatchUpdate_ = function(spreadsheetId, requests) { return memberConversionE2eBatch_(ctx, realBatch, spreadsheetId, requests); };
-  // 移行が読むマスタ（M_職員権限）は、この実行の中だけ固定値にする。
-  // 一時ファイルの空のマスタを読んで、本番と共有のスクリプトキャッシュへ入れないため。
-  MASTER_OPTIONS_MEMO_ = { M_職員権限: [{ code: 'STAFF', label: '一般' }, { code: 'ADMIN', label: '管理者' }, { code: 'REPRESENTATIVE', label: '代表者' }] };
+  // 移行が読むマスタ（M_職員権限）は、この実行の中だけマスタの初期値（一時ファイルを作るときと同じ値）にする。
+  // 一時ファイルの空のマスタを読んで、本番と共有のスクリプトキャッシュへ入れないため。値は直書きしない（docs/309）
+  MASTER_OPTIONS_MEMO_ = { M_職員権限: マスタ初期値['M_職員権限'].map(function(r) {
+    return { code: String(r[0]), label: String(r[1]), order: Number(r[2]) || 0, attrs: {} };
+  }) };
   try {
     if (pendingRaw) {
       props.deleteProperty(MEMBER_CONVERSION_E2E_PENDING_KEY_); // 2 回目が途中で止まっても、次の実行は 1 回目からやり直す

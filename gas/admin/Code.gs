@@ -1,4 +1,4 @@
-// BUILD_INPUT_SHA256: 6006db6d331b4859242079de101bc5414246a20d87b15d98d75f2388c5b0bd82
+// BUILD_INPUT_SHA256: bddba3432789e109197ea46a60e374da6de10be486a510d97948dc550941c71d
 // gas-src/00_core_env.gs — 環境（本番かどうか）・DB の ID・設定のキー。
 // build はこのフォルダの .gs を名前順につなげてから 3 つの split を作る（scripts/lib/gas-source.mjs）。
 
@@ -21453,8 +21453,11 @@ function runSheetsBatchUpdateProbes_(temp, report) {
   appendRowsByHeaders_(temp, 'T_会員', [member('M1', 'INDIVIDUAL', '01234567'), member('M2', 'INDIVIDUAL', '02345678'), member('B1', 'BUSINESS', '')]);
   appendRowsByHeaders_(temp, 'T_事業所職員', [staffRow('S1'), staffRow('S2', { 職員権限コード: 'REPRESENTATIVE', 介護支援専門員番号: '04567890' }), staffRow('S8', sample)]);
   var statusCol = probeCell_(memberSheet, 2, '会員状態コード').col;
+  // 一時ファイルには本番のマスタが無いので、コードの一覧はマスタの初期値から作る（値を直書きしない・docs/309）。
+  // 確かめたいのは「一括更新の後も入力規則が残るか」（P6）で、一覧の中身は判定に使わない
+  var statusCodes = マスタ初期値['M_会員状態'].map(function(r) { return String(r[0]); });
   memberSheet.getRange(2, statusCol, 3, 1).setDataValidation(
-    SpreadsheetApp.newDataValidation().requireValueInList(['ACTIVE', 'WITHDRAWN', 'TRANSFERRED'], true).build());
+    SpreadsheetApp.newDataValidation().requireValueInList(statusCodes, true).build());
   var formulaCell = probeCell_(memberSheet, 2, 'メイ');
   memberSheet.getRange(formulaCell.row, formulaCell.col).setFormula('="★"&"式"');
   // P8 の規模（本番の約 8 倍）。番号の行（2〜4 行目・2〜4 行目）より後ろに置く

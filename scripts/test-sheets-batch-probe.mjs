@@ -174,6 +174,7 @@ function runProbe(apiOptions) {
     ${block('var テーブル定義 = ')}
     ${block("テーブル定義['T_人物統合ログ'] = ")}
     ${block('var TEXT_FORMAT_COLUMNS_ = ')}
+    ${block('var マスタ初期値 = ')}
     var SpreadsheetApp = { flush: function() {}, newDataValidation: function() { return { requireValueInList: function() { return this; }, build: function() { return { rule: 'list' }; } }; } };
     ${helpers.map(extract).join('\n')}
     ${['sheetsApiCellValue_', 'sheetsApiUpdateCellRequest_', 'sheetsApiAppendRowRequest_', 'probeCell_', 'probeChangedCells_',
