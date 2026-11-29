@@ -357,7 +357,7 @@ test('読むときに既定の文面で補わない・旧い本文のキーを�
     'memberUpdateCtaLabel', 'withdrawalBadgeLabel', 'withdrawalTitle', 'withdrawalDescription', 'withdrawalCtaLabel',
     'completionGuidanceBodyWhenCredentialSent', 'completionGuidanceBodyWhenCredentialNotSent', 'completionLoginInfoBodyWhenCredentialSent',
     'completionLoginInfoBodyWhenCredentialNotSent', 'completionNoCredentialNotice', 'completionCredentialNotice'];
-  for (const [name, src, fn] of [['admin', admin, 'function getSystemSettings_('], ['public', publicGas, 'function getPublicPortalSettings_(']] as const) {
+  for (const [name, src, fn] of [['admin', admin, 'function getSystemSettings_('], ['public', publicGas, 'function buildPublicPortalSettingsData_(']] as const) {
     const body = block(src, fn);
     for (const key of textDefaults) assert.ok(!new RegExp(`PUBLIC_PORTAL_DEFAULTS\\.${key}\\b`).test(body), `${name} ${fn}: ${key} で補っている`);
     assert.match(body, /resolveScreenTextTemplates_\(/, `${name}: 案内文は定型文から引く`);

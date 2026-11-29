@@ -143,6 +143,11 @@ for (const action of forbiddenActions) {
 if (!/if \(requiredPerms\) \{/.test(code) || !/checkAdminBySession_\(\)/.test(code)) {
   fail('admin permission actions must enforce checkAdminBySession_');
 }
+// 2026-11-29 docs/332 §14・docs/338 J4: 公開ポータルの埋め込み（doGet）・取り直し・サムネイルのまとめ取りは公開 split だけ
+const forbiddenPublicBootTokens = ['buildPublicBootPayload_', '__PUBLIC_BOOT__', 'refreshPublicBoot', 'getPublicTrainingThumbnails'];
+for (const token of forbiddenPublicBootTokens) {
+  if (code.includes(token)) fail(`public boot token appears in gas/admin: ${token}`);
+}
 for (const token of forbiddenHtmlTokens) {
   if (html.includes(token)) {
     fail(`forbidden token appears in gas/admin/index.html: ${token}`);

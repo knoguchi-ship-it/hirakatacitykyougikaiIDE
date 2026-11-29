@@ -3,13 +3,16 @@ import { PublicTraining } from '../../shared/types';
 import PdfThumbnail from '../../components/PdfThumbnail';
 import PdfPreviewModal from '../../components/PdfPreviewModal';
 import { callApi } from '../../shared/api-base';
+import { createThumbnailBatchLoader, type ThumbnailBatchResponse } from '../thumbnailBatch';
 import { isTrainingFieldEnabled, resolveApplyCta } from '../../shared/trainingOptions';
 import { formatTrainingDateJa } from '../../shared/trainingDate.mjs';
 
-const fetchPublicThumbnail = (fileUrl: string): Promise<string | null> =>
-  callApi<{ thumbnail: string | null }>('getFileThumbnail', { fileUrl })
-    .then((res) => res.thumbnail)
-    .catch(() => null);
+// 2026-11-29 docs/338 J4: 一覧のサムネイルは 1 回でまとめて取る（研修の件数分の API を呼ばない）。
+// 応答に無い URL とまとめ取りの失敗のときだけ 1 枚ずつ（getFileThumbnail）。ページを開いている間は 1 回だけ。
+const fetchPublicThumbnail = createThumbnailBatchLoader(
+  () => callApi<ThumbnailBatchResponse>('getPublicTrainingThumbnails'),
+  (fileUrl: string) => callApi<{ thumbnail: string | null }>('getFileThumbnail', { fileUrl }).then((res) => res.thumbnail),
+);
 
 const fetchPublicHighResImage = (fileUrl: string): Promise<string | null> =>
   callApi<{ thumbnail: string | null }>('getFileThumbnail', { fileUrl, size: 2000 })

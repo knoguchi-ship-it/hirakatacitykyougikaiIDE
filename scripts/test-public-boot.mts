@@ -644,6 +644,9 @@ test('配線: 描画の前に取り出して PublicApp に渡し、表示の後�
   const app = read('src/public-portal/App.tsx');
   assert.match(app, /callApi<[^>]*>\('refreshPublicBoot', \{ knownSettingsVersion: [^,]+, knownTrainingsVersion: [^,]+, renderedMs \}\)/);
   assert.match(app, /refreshStartedRef/);
+  // 冷えた状態の取り直しは作り直しを含み 15 秒を超えうる。自動再試行で同じ取り直しを重ねない（docs/332 §10.6 F4・2026-11-29 実測で冷えた API 待ち 25 秒）
+  assert.doesNotMatch(app, /callWithConnectionRetry\(\(\) => callApi<[^>]*>\('refreshPublicBoot'/, '取り直しは自動再試行を通さず 1 回だけ');
+  assert.equal(app.split("'refreshPublicBoot'").length - 1, 1, '取り直しを呼ぶ所は 1 か所');
   assert.match(app, /toPortalContentSettings\(/);
   // 埋め込みが無いときの今の経路は残す
   assert.match(app, /callWithConnectionRetry\(\(\) => callApi<PublicTraining\[\]>\('getPublicTrainings'\)\)/);

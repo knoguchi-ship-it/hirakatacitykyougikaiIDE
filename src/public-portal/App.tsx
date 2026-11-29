@@ -12,60 +12,14 @@ import CancelForm from './components/CancelForm';
 import MemberUpdateForm from './components/MemberUpdateForm';
 import WithdrawalRequestForm from './components/WithdrawalRequestForm';
 import { readDeepLink, consumeDeepLink } from '../utils/deepLink';
-import { resolveApplyCta } from '../shared/trainingOptions';
-import { DEFAULT_WITHDRAWAL_CONFIRMATION_ITEMS, normalizeWithdrawalConfirmationItems, type WithdrawalConfirmationItem } from '../shared/withdrawalConfirmation';
-
-type PublicPortalContentSettings = {
-  regulations: import('../types').Regulation[];
-  membershipFeeVisible: boolean;
-  membershipFeeNote: string;
-  /** プライバシーポリシーの掲載先。空ならリンクを出さない。 */
-  privacyPolicyUrl: string;
-  heroBadgeEnabled: boolean;
-  heroBadgeLabel: string;
-  heroTitle: string;
-  heroDescriptionEnabled: boolean;
-  heroDescription: string;
-  membershipBadgeEnabled: boolean;
-  membershipBadgeLabel: string;
-  membershipTitleEnabled: boolean;
-  membershipTitle: string;
-  membershipDescriptionEnabled: boolean;
-  membershipDescription: string;
-  membershipCtaLabel: string;
-  completionGuidanceVisible: boolean;
-  completionGuidanceBodyWhenCredentialSent: string;
-  completionGuidanceBodyWhenCredentialNotSent: string;
-  completionLoginInfoBlockVisible: boolean;
-  completionLoginInfoVisible: boolean;
-  completionLoginInfoBodyWhenCredentialSent: string;
-  completionLoginInfoBodyWhenCredentialNotSent: string;
-  credentialEmailEnabled: boolean;
-  trainingBadgeEnabled: boolean;
-  trainingBadgeLabel: string;
-  trainingTitleEnabled: boolean;
-  trainingTitle: string;
-  trainingDescriptionEnabled: boolean;
-  trainingDescription: string;
-  trainingCtaLabel: string;
-  memberUpdateMenuEnabled: boolean;
-  memberUpdateBadgeEnabled: boolean;
-  memberUpdateBadgeLabel: string;
-  memberUpdateTitleEnabled: boolean;
-  memberUpdateTitle: string;
-  memberUpdateDescriptionEnabled: boolean;
-  memberUpdateDescription: string;
-  memberUpdateCtaLabel: string;
-  withdrawalMenuEnabled: boolean;
-  withdrawalBadgeEnabled: boolean;
-  withdrawalBadgeLabel: string;
-  withdrawalTitleEnabled: boolean;
-  withdrawalTitle: string;
-  withdrawalDescriptionEnabled: boolean;
-  withdrawalDescription: string;
-  withdrawalCtaLabel: string;
-  withdrawalConfirmationItems: WithdrawalConfirmationItem[];
-};
+import type { PublicBoot } from '../utils/publicBoot';
+import { resolveTrainingDeepLink, type PublicRefreshState } from './deepLinkResolve';
+import {
+  DEFAULT_PUBLIC_PORTAL_CONTENT_SETTINGS,
+  toPortalContentSettings,
+  type PublicPortalContentSettings,
+  type PublicPortalSettingsResponse,
+} from './portalContentSettings';
 
 type View =
   | 'home'
@@ -91,76 +45,44 @@ const PAGE_PARAM_TO_VIEW: Partial<Record<string, View>> = {
   'cancel': 'training-cancel',
 };
 
-// 2026-10-25 docs/313: 文面（見出し・説明・ボタン名・案内文）はここに持たない。DB（T_システム設定・T_画面文テンプレート）が正本で、
-// 読み込むまでは描画しない。ここにあるのは表示する・しないの初期の形だけ。
-const DEFAULT_PUBLIC_PORTAL_CONTENT_SETTINGS: PublicPortalContentSettings = {
-  regulations: [],
-  membershipFeeVisible: true,
-  membershipFeeNote: '',
-  // 既定は空。URL はコードではなく設定（T_システム設定）で持つ。
-  privacyPolicyUrl: '',
-  heroBadgeEnabled: false,
-  heroBadgeLabel: '',
-  heroTitle: '',
-  heroDescriptionEnabled: false,
-  heroDescription: '',
-  membershipBadgeEnabled: true,
-  membershipBadgeLabel: '',
-  membershipTitleEnabled: true,
-  membershipTitle: '',
-  membershipDescriptionEnabled: true,
-  membershipDescription: '',
-  membershipCtaLabel: '',
-  completionGuidanceVisible: true,
-  completionGuidanceBodyWhenCredentialSent: '',
-  completionGuidanceBodyWhenCredentialNotSent: '',
-  completionLoginInfoBlockVisible: true,
-  completionLoginInfoVisible: true,
-  completionLoginInfoBodyWhenCredentialSent: '',
-  completionLoginInfoBodyWhenCredentialNotSent: '',
-  credentialEmailEnabled: true,
-  trainingBadgeEnabled: true,
-  trainingBadgeLabel: '',
-  trainingTitleEnabled: true,
-  trainingTitle: '',
-  trainingDescriptionEnabled: true,
-  trainingDescription: '',
-  trainingCtaLabel: '',
-  memberUpdateMenuEnabled: true,
-  memberUpdateBadgeEnabled: true,
-  memberUpdateBadgeLabel: '',
-  memberUpdateTitleEnabled: true,
-  memberUpdateTitle: '',
-  memberUpdateDescriptionEnabled: true,
-  memberUpdateDescription: '',
-  memberUpdateCtaLabel: '',
-  withdrawalMenuEnabled: true,
-  withdrawalBadgeEnabled: true,
-  withdrawalBadgeLabel: '',
-  withdrawalTitleEnabled: true,
-  withdrawalTitle: '',
-  withdrawalDescriptionEnabled: true,
-  withdrawalDescription: '',
-  withdrawalCtaLabel: '',
-  withdrawalConfirmationItems: DEFAULT_WITHDRAWAL_CONFIRMATION_ITEMS,
+type PublicBootRefreshResponse = {
+  settings: PublicPortalSettingsResponse | null;
+  settingsVersion: string;
+  trainings: PublicTraining[] | null;
+  trainingsVersion: string;
 };
 
-const PublicApp: React.FC = () => {
+// ?t= が埋め込みに無く取り直しを待っている間、これを過ぎても返らなければ「確認できませんでした」と出す（表示の判断だけ。呼び出しは打ち切らない）
+const DEEP_LINK_REFRESH_WAIT_LIMIT_MS = 45000;
+
+type PublicAppProps = {
+  /** doGet の埋め込み（index.tsx が描画の前に取り出す）。無ければ今までの API の経路で起動する */
+  boot?: PublicBoot | null;
+};
+
+const PublicApp: React.FC<PublicAppProps> = ({ boot = null }) => {
   const [view, setView] = useState<View>('home');
-  const [trainings, setTrainings] = useState<PublicTraining[]>([]);
+  const [trainings, setTrainings] = useState<PublicTraining[]>(() => (boot ? boot.trainings : []));
   const [selectedTraining, setSelectedTraining] = useState<PublicTraining | null>(null);
   const [completedApplyId, setCompletedApplyId] = useState<string>('');
   const [trainingConfirmationMailSent, setTrainingConfirmationMailSent] = useState(false);
-  const [isLoading, setIsLoading] = useState(true);
+  // 埋め込みがあれば読み込み済みから始める（骨組みを 1 フレームも出さない・docs/332 §14.5）
+  const [isLoading, setIsLoading] = useState(!boot);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [announcement, setAnnouncement] = useState('');
   const [deepLinkNotice, setDeepLinkNotice] = useState('');
+  const [deepLinkWaiting, setDeepLinkWaiting] = useState(false);
   const deepLinkAppliedRef = useRef(false);
   // null = 未確定（ローディング中）。設定確定前は一切描画しない（FOIC防止）
-  const [trainingMenuEnabled, setTrainingMenuEnabled] = useState<boolean | null>(null);
-  const [membershipMenuEnabled, setMembershipMenuEnabled] = useState<boolean | null>(null);
-  const [portalContentSettings, setPortalContentSettings] = useState<PublicPortalContentSettings | null>(null);
+  const [trainingMenuEnabled, setTrainingMenuEnabled] = useState<boolean | null>(() => (boot ? boot.settings.trainingMenuEnabled !== false : null));
+  const [membershipMenuEnabled, setMembershipMenuEnabled] = useState<boolean | null>(() => (boot ? boot.settings.membershipMenuEnabled !== false : null));
+  const [portalContentSettings, setPortalContentSettings] = useState<PublicPortalContentSettings | null>(
+    () => (boot ? toPortalContentSettings(boot.settings as PublicPortalSettingsResponse) : null),
+  );
   const [settingsLoadFailed, setSettingsLoadFailed] = useState(false);
+  // 表示の後の取り直し（refreshPublicBoot）の状態。埋め込みが無い経路は 'none'
+  const [refreshState, setRefreshState] = useState<PublicRefreshState>(boot ? 'pending' : 'none');
+  const refreshStartedRef = useRef(false);
   const mainRef = useRef<HTMLElement>(null);
   const isFirstRender = useRef(true);
 
@@ -185,12 +107,49 @@ const PublicApp: React.FC = () => {
     document.title = `${viewTitles[view]} | 枚方市介護支援専門員連絡協議会`;
   }, [view]);
 
+  // 設定の応答（API・取り直し）を画面に入れる。詰め替えは toPortalContentSettings の 1 つ
+  const applyPortalSettings = (value: PublicPortalSettingsResponse) => {
+    setTrainingMenuEnabled(value.trainingMenuEnabled !== false);
+    setMembershipMenuEnabled(value.membershipMenuEnabled !== false);
+    // 会員種別（名称・年会費・表示順）は M_会員種別。入会フォームはこの一覧から種別カードを描く
+    setMemberTypeMaster(value.memberTypes);
+    setMasterOptions(value.masters);
+    setPortalContentSettings(toPortalContentSettings(value));
+  };
+
   useEffect(() => {
+    if (boot) {
+      // 2026-11-29 docs/332 §14: 埋め込みで描いた後に 1 回だけ取り直す。変わっていた方だけ黙って差し替える（「◯分前」は出さない）。
+      // 冷えた状態では作り直しを含み 15 秒を超えうるので、自動再試行（callWithConnectionRetry）は通さない
+      // （同じ取り直しを重ねない・docs/332 §10.6 F4）。失敗しても画面は埋め込みのまま。
+      if (refreshStartedRef.current) return;
+      refreshStartedRef.current = true;
+      const renderedMs = Math.round(performance.now());
+      let settled = false;
+      const waitTimer = window.setTimeout(() => {
+        if (!settled) setRefreshState((s) => (s === 'pending' ? 'failed' : s));
+      }, DEEP_LINK_REFRESH_WAIT_LIMIT_MS);
+      callApi<PublicBootRefreshResponse>('refreshPublicBoot', { knownSettingsVersion: boot.settingsVersion, knownTrainingsVersion: boot.trainingsVersion, renderedMs })
+        .then((res) => {
+          if (res && res.settings) applyPortalSettings(res.settings);
+          if (res && Array.isArray(res.trainings)) setTrainings(res.trainings);
+          setRefreshState('done');
+        })
+        .catch((error) => {
+          console.warn('refreshPublicBoot failed:', error);
+          setRefreshState('failed');
+        })
+        .finally(() => {
+          settled = true;
+          window.clearTimeout(waitTimer);
+        });
+      return;
+    }
     const load = async () => {
       try {
         const [trainingsData, portalSettings] = await Promise.allSettled([
           callWithConnectionRetry(() => callApi<PublicTraining[]>('getPublicTrainings')),
-          callWithConnectionRetry(() => callApi<{ trainingMenuEnabled: boolean; membershipMenuEnabled: boolean; memberTypes?: unknown; masters?: unknown } & PublicPortalContentSettings>('getPublicPortalSettings')),
+          callWithConnectionRetry(() => callApi<PublicPortalSettingsResponse>('getPublicPortalSettings')),
         ]);
         if (trainingsData.status === 'fulfilled') {
           setTrainings(trainingsData.value ?? []);
@@ -198,64 +157,8 @@ const PublicApp: React.FC = () => {
           const msg = trainingsData.reason instanceof Error ? trainingsData.reason.message : String(trainingsData.reason);
           setLoadError(msg || 'データの取得に失敗しました。');
         }
-        // 設定取得成功時は確定値をセット。失敗時はフォールバックとして全表示（fail-open）
         if (portalSettings.status === 'fulfilled' && portalSettings.value) {
-          setTrainingMenuEnabled(portalSettings.value.trainingMenuEnabled !== false);
-          setMembershipMenuEnabled(portalSettings.value.membershipMenuEnabled !== false);
-          // 会員種別（名称・年会費・表示順）は M_会員種別。入会フォームはこの一覧から種別カードを描く
-          setMemberTypeMaster(portalSettings.value.memberTypes);
-          setMasterOptions(portalSettings.value.masters);
-          setPortalContentSettings({
-            regulations: Array.isArray(portalSettings.value.regulations) ? portalSettings.value.regulations : [],
-            membershipFeeVisible: portalSettings.value.membershipFeeVisible ?? DEFAULT_PUBLIC_PORTAL_CONTENT_SETTINGS.membershipFeeVisible,
-            membershipFeeNote: portalSettings.value.membershipFeeNote ?? DEFAULT_PUBLIC_PORTAL_CONTENT_SETTINGS.membershipFeeNote,
-            // 空文字を既定で上書きしない（|| ではなく ??）。空＝リンクを出さない、が設定の意思。
-            privacyPolicyUrl: portalSettings.value.privacyPolicyUrl ?? DEFAULT_PUBLIC_PORTAL_CONTENT_SETTINGS.privacyPolicyUrl,
-            heroBadgeEnabled: portalSettings.value.heroBadgeEnabled ?? DEFAULT_PUBLIC_PORTAL_CONTENT_SETTINGS.heroBadgeEnabled,
-            heroBadgeLabel: portalSettings.value.heroBadgeLabel ?? '',
-            heroTitle: portalSettings.value.heroTitle ?? '',
-            heroDescriptionEnabled: portalSettings.value.heroDescriptionEnabled ?? DEFAULT_PUBLIC_PORTAL_CONTENT_SETTINGS.heroDescriptionEnabled,
-            heroDescription: portalSettings.value.heroDescription ?? '',
-            membershipBadgeEnabled: portalSettings.value.membershipBadgeEnabled ?? DEFAULT_PUBLIC_PORTAL_CONTENT_SETTINGS.membershipBadgeEnabled,
-            membershipBadgeLabel: portalSettings.value.membershipBadgeLabel ?? '',
-            membershipTitleEnabled: portalSettings.value.membershipTitleEnabled ?? DEFAULT_PUBLIC_PORTAL_CONTENT_SETTINGS.membershipTitleEnabled,
-            membershipTitle: portalSettings.value.membershipTitle ?? '',
-            membershipDescriptionEnabled: portalSettings.value.membershipDescriptionEnabled ?? DEFAULT_PUBLIC_PORTAL_CONTENT_SETTINGS.membershipDescriptionEnabled,
-            membershipDescription: portalSettings.value.membershipDescription ?? '',
-            membershipCtaLabel: portalSettings.value.membershipCtaLabel ?? '',
-            completionGuidanceVisible: portalSettings.value.completionGuidanceVisible ?? DEFAULT_PUBLIC_PORTAL_CONTENT_SETTINGS.completionGuidanceVisible,
-            completionGuidanceBodyWhenCredentialSent: portalSettings.value.completionGuidanceBodyWhenCredentialSent ?? '',
-            completionGuidanceBodyWhenCredentialNotSent: portalSettings.value.completionGuidanceBodyWhenCredentialNotSent ?? '',
-            completionLoginInfoBlockVisible: portalSettings.value.completionLoginInfoBlockVisible ?? DEFAULT_PUBLIC_PORTAL_CONTENT_SETTINGS.completionLoginInfoBlockVisible,
-            completionLoginInfoVisible: portalSettings.value.completionLoginInfoVisible ?? DEFAULT_PUBLIC_PORTAL_CONTENT_SETTINGS.completionLoginInfoVisible,
-            completionLoginInfoBodyWhenCredentialSent: portalSettings.value.completionLoginInfoBodyWhenCredentialSent ?? '',
-            completionLoginInfoBodyWhenCredentialNotSent: portalSettings.value.completionLoginInfoBodyWhenCredentialNotSent ?? '',
-            credentialEmailEnabled: portalSettings.value.credentialEmailEnabled ?? DEFAULT_PUBLIC_PORTAL_CONTENT_SETTINGS.credentialEmailEnabled,
-            trainingBadgeEnabled: portalSettings.value.trainingBadgeEnabled ?? DEFAULT_PUBLIC_PORTAL_CONTENT_SETTINGS.trainingBadgeEnabled,
-            trainingBadgeLabel: portalSettings.value.trainingBadgeLabel ?? '',
-            trainingTitleEnabled: portalSettings.value.trainingTitleEnabled ?? DEFAULT_PUBLIC_PORTAL_CONTENT_SETTINGS.trainingTitleEnabled,
-            trainingTitle: portalSettings.value.trainingTitle ?? '',
-            trainingDescriptionEnabled: portalSettings.value.trainingDescriptionEnabled ?? DEFAULT_PUBLIC_PORTAL_CONTENT_SETTINGS.trainingDescriptionEnabled,
-            trainingDescription: portalSettings.value.trainingDescription ?? '',
-            trainingCtaLabel: portalSettings.value.trainingCtaLabel ?? '',
-            memberUpdateMenuEnabled: portalSettings.value.memberUpdateMenuEnabled ?? DEFAULT_PUBLIC_PORTAL_CONTENT_SETTINGS.memberUpdateMenuEnabled,
-            memberUpdateBadgeEnabled: portalSettings.value.memberUpdateBadgeEnabled ?? DEFAULT_PUBLIC_PORTAL_CONTENT_SETTINGS.memberUpdateBadgeEnabled,
-            memberUpdateBadgeLabel: portalSettings.value.memberUpdateBadgeLabel ?? '',
-            memberUpdateTitleEnabled: portalSettings.value.memberUpdateTitleEnabled ?? DEFAULT_PUBLIC_PORTAL_CONTENT_SETTINGS.memberUpdateTitleEnabled,
-            memberUpdateTitle: portalSettings.value.memberUpdateTitle ?? '',
-            memberUpdateDescriptionEnabled: portalSettings.value.memberUpdateDescriptionEnabled ?? DEFAULT_PUBLIC_PORTAL_CONTENT_SETTINGS.memberUpdateDescriptionEnabled,
-            memberUpdateDescription: portalSettings.value.memberUpdateDescription ?? '',
-            memberUpdateCtaLabel: portalSettings.value.memberUpdateCtaLabel ?? '',
-            withdrawalMenuEnabled: portalSettings.value.withdrawalMenuEnabled ?? DEFAULT_PUBLIC_PORTAL_CONTENT_SETTINGS.withdrawalMenuEnabled,
-            withdrawalBadgeEnabled: portalSettings.value.withdrawalBadgeEnabled ?? DEFAULT_PUBLIC_PORTAL_CONTENT_SETTINGS.withdrawalBadgeEnabled,
-            withdrawalBadgeLabel: portalSettings.value.withdrawalBadgeLabel ?? '',
-            withdrawalTitleEnabled: portalSettings.value.withdrawalTitleEnabled ?? DEFAULT_PUBLIC_PORTAL_CONTENT_SETTINGS.withdrawalTitleEnabled,
-            withdrawalTitle: portalSettings.value.withdrawalTitle ?? '',
-            withdrawalDescriptionEnabled: portalSettings.value.withdrawalDescriptionEnabled ?? DEFAULT_PUBLIC_PORTAL_CONTENT_SETTINGS.withdrawalDescriptionEnabled,
-            withdrawalDescription: portalSettings.value.withdrawalDescription ?? '',
-            withdrawalCtaLabel: portalSettings.value.withdrawalCtaLabel ?? '',
-            withdrawalConfirmationItems: normalizeWithdrawalConfirmationItems(portalSettings.value.withdrawalConfirmationItems),
-          });
+          applyPortalSettings(portalSettings.value);
         } else {
           // 2026-10-25 docs/313: 以前は既定の文面で全メニューを出していた（fail-open）。文面の正本は DB なので、出さずに知らせる
           setSettingsLoadFailed(true);
@@ -268,38 +171,47 @@ const PublicApp: React.FC = () => {
   }, []);
 
   // v376.32: ロード完了後に一度だけディープリンク（?t / ?p）を適用する。
+  // 2026-11-29 docs/332 §14.2: ?t= が埋め込みの一覧に無いときは、取り直しの結果を待ってから判断する。
   useEffect(() => {
     if (isLoading || deepLinkAppliedRef.current) return;
-    deepLinkAppliedRef.current = true;
     const dl = readDeepLink();
-    consumeDeepLink();
     if (dl.trainingId) {
-      const found = trainings.find((t) => t.id === dl.trainingId);
-      if (found) {
-        const cta = resolveApplyCta(found);
-        if (cta === 'internal') {
-          setSelectedTraining(found);
-          setView('training-apply');
-        } else if (cta === 'external') {
-          // 外部申込フォームの研修は内部申込画面を出さず、一覧の外部リンクへ誘導する。
-          setView('training-list');
-          setDeepLinkNotice('この研修は外部の申込フォームをご利用ください。下の一覧の「申込フォームへ」からお進みください。');
-        } else {
-          // 'none' = 申込URL 無効（オンライン申込を受け付けていない＝閲覧のみ）
-          setView('training-list');
-          setDeepLinkNotice('この研修は現在オンライン申込を受け付けていません。一覧で内容をご確認ください。');
-        }
+      const result = resolveTrainingDeepLink(dl.trainingId, trainings, refreshState);
+      if (result.kind === 'wait') {
+        setView('training-list');
+        setDeepLinkWaiting(true);
+        return;
+      }
+      deepLinkAppliedRef.current = true;
+      consumeDeepLink();
+      setDeepLinkWaiting(false);
+      if (result.kind === 'apply') {
+        setSelectedTraining(result.training);
+        setView('training-apply');
+      } else if (result.kind === 'external') {
+        // 外部申込フォームの研修は内部申込画面を出さず、一覧の外部リンクへ誘導する。
+        setView('training-list');
+        setDeepLinkNotice('この研修は外部の申込フォームをご利用ください。下の一覧の「申込フォームへ」からお進みください。');
+      } else if (result.kind === 'no-online') {
+        // 申込URL 無効（オンライン申込を受け付けていない＝閲覧のみ）
+        setView('training-list');
+        setDeepLinkNotice('この研修は現在オンライン申込を受け付けていません。一覧で内容をご確認ください。');
+      } else if (result.kind === 'check-failed') {
+        setView('training-list');
+        setDeepLinkNotice('研修を確認できませんでした。再読み込みしてください。');
       } else {
         setView('training-list');
         setDeepLinkNotice('指定された研修が見つかりませんでした。受付中の研修からお選びください。');
       }
       return;
     }
+    deepLinkAppliedRef.current = true;
+    consumeDeepLink();
     if (dl.page) {
       const v = PAGE_PARAM_TO_VIEW[dl.page];
       if (v) setView(v);
     }
-  }, [isLoading, trainings]);
+  }, [isLoading, trainings, refreshState]);
 
   const handleApplyClick = (training: PublicTraining) => {
     setDeepLinkNotice('');
@@ -541,8 +453,8 @@ const PublicApp: React.FC = () => {
         </div>
       )}
 
-      {isLoading ? (
-        <div className="rounded-2xl border border-slate-200 bg-white py-12 text-center text-slate-500 shadow-sm">
+      {isLoading || deepLinkWaiting ? (
+        <div className="rounded-2xl border border-slate-200 bg-white py-12 text-center text-slate-500 shadow-sm" role="status">
           読み込み中...
         </div>
       ) : loadError ? (

@@ -101,7 +101,7 @@ function makeEnv(opts: { rest?: boolean } = {}) {
     ...['utf8ByteLength_', 'encodeSnapshotPayload_', 'decodeSnapshotPayload_', 'writeSnapshot_', 'readSnapshot_', 'markSnapshotStale_',
       'getOrBuildSnapshot_', 'mastersSnapshotMaxAgeMs_', 'buildAllMasterOptions_', 'fetchSheetsValuesBatch_', 'rowsFromValues_'].map(extractFunction),
     ...['masterOptionsFromRows_', 'readAllMasterOptions_', 'readMasterOptions_', 'masterLabel_', 'hasMasterOption_',
-      'adminSettingsCacheKey_', 'publicSettingsCacheKey_', 'invalidateSettingsCache_',
+      'adminSettingsCacheKey_', 'invalidateSettingsCache_',
       'invalidateMasterOptionsCache_', 'masterOptionsForClient_', 'getRowsAsObjects_', 'getRowsAsObjectsFromSheet_',
       'putChunkedCache_', 'getChunkedCache_', 'removeChunkedCache_'].map(extractFunction),
   ].join('\n');
@@ -184,7 +184,9 @@ test('画面へ渡す: 管理=getSystemSettings_（全表）、公開=ポータ�
   const api = read('src/services/api.ts');
   assert.equal((api.match(/setMasterOptions\(parsed\.data\?\.masters\)/g) || []).length, 2, '設定の取得・保存の両方で受け取る');
   assert.match(api, /setMasterOptions\(data\.masters\)/);
-  assert.match(read('src/public-portal/App.tsx'), /setMasterOptions\(portalSettings\.value\.masters\)/);
+  // 2026-11-29 docs/332 §14: API の応答・取り直しは applyPortalSettings、埋め込みは描画の前（index.tsx）で入れる
+  assert.match(read('src/public-portal/App.tsx'), /setMasterOptions\(value\.masters\)/);
+  assert.match(read('src/public-portal/index.tsx'), /setMasterOptions\(boot\.settings\.masters\)/);
 });
 
 test('★発送方法・郵送先区分はマスタに無い値で保存しない（公開ポータルが MAIL を送っていた）', () => {

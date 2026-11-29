@@ -81,6 +81,30 @@ function doGet(e) {
     }
   }
 
+  // 2026-11-29 docs/332 §14・TRD §1.3.1: 公開ポータルは完成品（設定・研修の候補）を読むだけで埋め込む（API 0 本で描く）。
+  // 管理・会員の build はこの塊ごと削る（removeIfBlock 'publicBootRoute'）。失敗しても今までの API の経路で起動する。
+  var publicBootRoute = APP_SECURITY_BOUNDARY === 'public';
+  if (publicBootRoute) {
+    try {
+      var pubBootStartedAt = Date.now();
+      var pubBootReport = {};
+      var publicBoot = buildPublicBootPayload_(pubBootReport);
+      var pubBootTag = publicBoot ? embedJsonScriptTag_('__PUBLIC_BOOT__', publicBoot) : '';
+      if (pubBootTag) rawHtml = pubBootTag + rawHtml;
+      // 常時計測（docs/332 §14.5）: 組み立ての時間・埋め込んだか・理由・大きさ・件数・完成品の経過時間（個人を特定する値は無い）
+      perfLog_(pubBootReport.props || null, 'public.doGet.boot', {
+        ms: Date.now() - pubBootStartedAt,
+        embedded: !!pubBootTag,
+        reason: String(pubBootReport.reason || ''),
+        chars: pubBootTag.length,
+        trainings: typeof pubBootReport.trainings === 'number' ? pubBootReport.trainings : null,
+        ageMin: typeof pubBootReport.ageMin === 'number' ? pubBootReport.ageMin : null,
+      });
+    } catch (ex) {
+      // 埋め込まずに起動する
+    }
+  }
+
   // docs/248 M1 是正（2026-07-05）: ALLOWALL は第三者サイト埋込を想定する公開ポータルのみ。
   // member/admin は clickjacking/UI redressing 面を閉じるため DEFAULT（外部 frame 埋込拒否）。
   var xframeMode = route.file === 'index_public'
@@ -197,6 +221,10 @@ var PUBLIC_ALLOWED_ACTIONS = {
   // 2026-10-13: 職員の照合（一致したかどうかだけを返す）。旧 getPublicEnrolledStaffList /
   // getPublicAvailableStaffSlots は登録内容を返していたため廃止した。
   checkPublicStaffMatch: true,
+  // 2026-11-29 docs/332 §14: doGet の埋め込みで描いた後の取り直し（読み取りのみ）
+  refreshPublicBoot: true,
+  // 2026-11-29 docs/338 J4: 研修一覧のサムネイルを 1 回でまとめて返す（読み取りのみ）
+  getPublicTrainingThumbnails: true,
 };
 
 var MEMBER_ALLOWED_ACTIONS = {
@@ -960,6 +988,32 @@ function processApiRequest(action, payload) {
 
     if (action === 'getPublicPortalSettings') {
       return getPublicPortalSettingsForDisplay_();
+    }
+
+    // 2026-11-29 docs/332 §14・データ・IF §5.7: doGet の埋め込みで描いた後に 1 回だけ。読み取りのみ。
+    // 受け取るのは画面が持つ版と計時だけ（「作り直せ」の指定は受けない）
+    if (action === 'refreshPublicBoot') {
+      var pubRefreshStartedAt = Date.now();
+      var pubRefreshReport = {};
+      var pubRefreshData = buildPublicBootRefresh_(
+        sanitizePublicBootVersion_(parsedPayload.knownSettingsVersion),
+        sanitizePublicBootVersion_(parsedPayload.knownTrainingsVersion),
+        pubRefreshReport);
+      // 常時計測（docs/332 §14.5）: 時間・作り直したか・変わったか・送ったもの・画面の計時（数値の範囲検査だけ通す）
+      perfLog_(pubRefreshReport.props || null, 'public.refresh', {
+        ms: Date.now() - pubRefreshStartedAt,
+        settingsRebuilt: !!pubRefreshReport.settingsRebuilt,
+        trainingsChanged: !!pubRefreshReport.trainingsChanged,
+        settingsSent: !!pubRefreshData.settings,
+        trainingsSent: !!pubRefreshData.trainings,
+        renderedMs: sanitizePerfMs_(parsedPayload.renderedMs),
+      });
+      return JSON.stringify({ success: true, data: pubRefreshData });
+    }
+
+    // 2026-11-29 docs/338 J4: 研修一覧のサムネイルを 1 回でまとめて返す。対象はサーバーが決め、画面からの指定は受けない
+    if (action === 'getPublicTrainingThumbnails') {
+      return JSON.stringify({ success: true, data: getPublicTrainingThumbnails_() });
     }
 
     if (action === 'applyTrainingExternal') {

@@ -999,10 +999,8 @@ function invalidateMasterOptionsCache_() {
 // 判断のための読み（getSystemSettings_：保存の競合確認・保存後の応答）は常に正本を読む。キャッシュするのは画面に出す読みだけ。
 var SETTINGS_CACHE_MAX_CHARS_ = 30720; // 上限 90 KB ÷ 3（UTF-8 の日本語 1 文字は最大 3 バイト）
 var ADMIN_SETTINGS_CACHE_TTL_SECONDS_ = 300;
-var PUBLIC_SETTINGS_CACHE_TTL_SECONDS_ = 600; // operator 了承（2026-11-12）: 公開ポータルは最大 10 分遅れてよい
 
 function adminSettingsCacheKey_() { return 'settings_admin_v1:' + DB_SCHEMA_VERSION; }
-function publicSettingsCacheKey_() { return 'settings_public_v1:' + DB_SCHEMA_VERSION; }
 
 // キャッシュにあればそれを、無ければ作って入れて返す。上限を超えうる値は入れずに警告する（黙って毎回作り直さない）。
 function getOrBuildCachedText_(key, ttlSeconds, buildFn) {
@@ -1028,10 +1026,11 @@ function getOrBuildCachedText_(key, ttlSeconds, buildFn) {
   return text;
 }
 
-// 設定の源（T_システム設定・M_*・T_画面文テンプレート）を書き換えたら呼ぶ。このプロジェクトの管理と公開の両方を捨てる。
+// 設定の源（T_システム設定・M_*・T_画面文テンプレート）を書き換えたら呼ぶ。管理の設定のキャッシュを捨て、完成品に古い印を付ける。
+// 公開ポータルの設定は公開プロジェクトの完成品 publicSettings（別プロジェクトのプロパティ）で、DB の最終更新日時と経過時間で追いつく（docs/332 §14）。
 function invalidateSettingsCache_() {
   try {
-    CacheService.getScriptCache().removeAll([adminSettingsCacheKey_(), publicSettingsCacheKey_()]);
+    CacheService.getScriptCache().removeAll([adminSettingsCacheKey_()]);
   } catch (e) {}
   markSnapshotStale_('settings'); // docs/332 S1
 }
@@ -1044,7 +1043,12 @@ function getSystemSettingsForDisplay_() {
 }
 
 function getPublicPortalSettingsForDisplay_() {
-  return getOrBuildCachedText_(publicSettingsCacheKey_(), PUBLIC_SETTINGS_CACHE_TTL_SECONDS_, getPublicPortalSettings_);
+  // 2026-11-29 docs/332 §14: 期限で消えるキャッシュ（10 分）から、公開プロジェクトの消えない完成品 publicSettings へ。
+  // doGet の埋め込み・表示の後の取り直し（refreshPublicBoot）と同じ完成品・同じ組み立て関数を使う。最大 10 分遅れてよい（operator 了承）
+  var data = getOrBuildSnapshot_('publicSettings', SNAPSHOT_MAX_AGE_PUBLIC_SETTINGS_MS_, function() {
+    return buildPublicPortalSettingsData_(SpreadsheetApp.openById(DB_SPREADSHEET_ID_FIXED));
+  });
+  return JSON.stringify({ success: true, data: data });
 }
 
 /**
