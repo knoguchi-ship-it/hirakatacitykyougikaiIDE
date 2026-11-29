@@ -1,7 +1,7 @@
 # Deployment Policy
 
 Updated: 2026-11-08
-Production: `v376.149` / integrated-public `@459` x2 / member split `@217` / admin split `@316`
+Production: `v376.150` / integrated-public `@460` x2 / member split `@218` / admin split `@317`
 
 > Current deployment IDs and versions are summarized in `HANDOVER.md`. This document defines the release procedure; older per-release entries below are historical records.
 
@@ -183,7 +183,15 @@ Real-browser verification is performed by the operator by default. The agent rec
 
 ## 6. Current Recorded State
 
-### 2026-11-15 v376.149 ← current production
+### 2026-11-29 v376.150 ← current production
+
+- Scope: 環境の分離 E1〜E3（TRD §1.8・本番のスクリプト ID では従来どおり）・gas-src を 25 ファイルへ分割（動きは同じ）・Drive 整理の移動ツール・ステージング用の保守ツール（本番では動かない）。ステージングで確かめてから出した最初のリリース。詳細 docs/336。
+- Schema: 据え置き（2026-10-25-screen-text-templates-v376.135）。
+- Fixed deployments: integrated/public @460 x2 / member @218 / admin @317.
+- Verification: prerelease PASS（HEAD fba69149）。公開 a11y 違反 0・responsive 7/7。管理 E2E はログイン切れで再実行待ち。
+- Rollback: integrated/public @459 x2 / member @217 / admin @316（v376.149）。
+
+### 2026-11-15 v376.149
 
 - Scope: コールドスタートでも 5 秒 S2（docs/332 §13）。管理の doGet で初期データを埋め込み、表示の後に refreshAdminBoot を 1 回（変わったときだけ送る）。マスタの上限を管理 60 分。止めるスイッチ ADMIN_BOOT_DISABLED・常時計測 [perf]。Drive 整理の棚卸しツール inventoryDriveAssets_LOG（docs/334）。詳細 docs/335。
 - Schema: 据え置き（2026-10-25-screen-text-templates-v376.135）。
