@@ -3457,6 +3457,30 @@ function updateMember_(payload, options) {
   });
 }
 
+// 2026-11-29（docs/307 S32 前半・RD BR-16）: 事業所の職員数上限（個別上限）を保存する値に決める。
+// 空欄・null は「全体の既定を使う」として '' を返す。値を送ったのに 1 以上の整数でなければ止める
+// （以前は 0・負数・文字・小数を黙って空欄にして保存していた）。
+// 値を送らない保存では、保存済みの値を今までどおり整える（過去の不正値で他の項目を直せなくしない）。
+function resolveMemberStaffLimitForSave_(payload, storedValue) {
+  var sent = !!payload && Object.prototype.hasOwnProperty.call(payload, 'staffLimit');
+  if (!sent) {
+    var storedNumber = Number(storedValue);
+    return storedValue !== '' && storedValue !== null && isFinite(storedNumber) && storedNumber >= 1
+      ? Math.floor(storedNumber) : '';
+  }
+  var raw = payload.staffLimit;
+  if (raw === null || raw === undefined) return '';
+  if (typeof raw === 'string' && raw.trim() === '') return '';
+  if (typeof raw !== 'number' && typeof raw !== 'string') {
+    throw new Error('職員数上限は 1 以上の整数で入力してください（空欄なら全体の既定を使います）。');
+  }
+  var n = Number(typeof raw === 'string' ? raw.trim() : raw);
+  if (!isFinite(n) || n < 1 || Math.floor(n) !== n) {
+    throw new Error('職員数上限は 1 以上の整数で入力してください（空欄なら全体の既定を使います）。');
+  }
+  return n;
+}
+
 function saveMemberCore_(payload, options) {
   if (!payload || !payload.id) throw new Error('会員IDが未指定です。');
   var skipAdminCheck = false;
@@ -3665,8 +3689,7 @@ function saveMemberCore_(payload, options) {
   setCol('発送方法コード', mergedPayload.mailingPreference || 'EMAIL');
   setCol('郵送先区分コード', mergedPayload.preferredMailDestination || 'OFFICE');
   if (cols['職員数上限'] != null) {
-    var n = Number(mergedPayload.staffLimit);
-    setCol('職員数上限', isFinite(n) && n >= 1 ? Math.floor(n) : '');
+    setCol('職員数上限', resolveMemberStaffLimitForSave_(payload, getCol('職員数上限')));
   }
   // v131: 事業所会員は姓/名/セイ/メイ/介護支援専門員番号/発送方法/郵送先区分をブランク強制
   if (memberTypeCode === 'BUSINESS') {

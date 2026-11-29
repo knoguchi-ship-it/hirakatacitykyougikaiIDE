@@ -570,3 +570,30 @@ test('BR-21 公開の申込は照合結果を応答に出さない・尋ねな�
   // スキーマ移行前のシートに黙って書かない
   assert.ok(/indexOf\('会員照合結果コード'\) < 0/.test(fn), '照合列が無いシートへの書き込みを止めていない');
 });
+
+// ── BR-16 / BR-18 事業所の職員数上限（docs/307 S32 前半・2026-11-29）──────────────
+// 以前は 0・負数・文字・小数が来ると黙って空欄（＝全体の既定）にして保存していた。
+test('BR-16 職員数上限は空欄（全体の既定）か 1 以上の整数だけを受け付ける', () => {
+  const resolve = new Function(`${fnSource('resolveMemberStaffLimitForSave_')} return resolveMemberStaffLimitForSave_;`)() as
+    (payload: Record<string, unknown>, stored: unknown) => unknown;
+  // 受け付ける
+  assert.equal(resolve({ staffLimit: 5 }, ''), 5);
+  assert.equal(resolve({ staffLimit: '12' }, ''), 12);
+  assert.equal(resolve({ staffLimit: null }, 8), '', 'null は全体の既定に戻す（個別上限の解除）');
+  assert.equal(resolve({ staffLimit: '' }, 8), '');
+  assert.equal(resolve({ staffLimit: '  ' }, 8), '');
+  // 止める
+  for (const bad of [0, -1, '0', 'abc', 1.5, '2.5', Infinity, true]) {
+    assert.throws(() => resolve({ staffLimit: bad }, ''), /職員数上限は 1 以上の整数で入力してください/, String(bad));
+  }
+  // 値を送らない保存（他の項目だけ直す）では、過去の値を人質にしない（BR-15 の「値を変えるときだけ」）
+  assert.equal(resolve({}, 7), 7);
+  assert.equal(resolve({}, 0), '', '保存済みの不正値は今までどおり空欄に寄せる');
+  assert.equal(resolve({}, ''), '');
+});
+
+test('BR-16 会員の保存は職員数上限を上の判定に通す（配線）', () => {
+  const core = stripLineComments(extractLargeFunction('saveMemberCore_'));
+  assert.ok(/setCol\('職員数上限', resolveMemberStaffLimitForSave_\(payload, getCol\('職員数上限'\)\)\)/.test(core),
+    '保存が職員数上限の判定を通っていない');
+});
