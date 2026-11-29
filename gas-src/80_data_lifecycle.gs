@@ -426,6 +426,7 @@ function restoreArchiveBatch_(batchId) {
   if (!targetBatchId) throw new Error('削除バッチID が空です。');
   var ss = getOrCreateDatabase_();
   var restored = {};
+  var restoredTotal = 0;
   for (var i = 0; i < ARCHIVE_SOURCE_TABLES.length; i++) {
     var srcName = ARCHIVE_SOURCE_TABLES[i];
     var sheet = ss.getSheetByName(srcName + '_archive');
@@ -455,6 +456,12 @@ function restoreArchiveBatch_(batchId) {
     sheet.getRange(2, 1, data.length, lastCol).clearContent();
     if (keepRows.length > 0) sheet.getRange(2, 1, keepRows.length, lastCol).setValues(keepRows);
     restored[srcName] = backObjs.length;
+    restoredTotal += backObjs.length;
+  }
+  // 2026-11-29（docs/307 S19）: 以前は 1 行も無くても全表 0 件のまま正常に返り、戻したと誤認しえた。
+  // 0 件のときは何も書いていないので、ここで止める。
+  if (restoredTotal === 0) {
+    throw new Error('削除バッチID ' + targetBatchId + ' の行はアーカイブにありません（既に戻したか、アーカイブ移動ではない操作のログです）。');
   }
   clearAllDataCache_();
   clearAdminDashboardCache_();
@@ -469,7 +476,11 @@ function restoreLastArchiveBatch_APPLY() {
   var logs = getRowsAsObjects_(ss, 'T_削除ログ');
   if (logs.length === 0) throw new Error('T_削除ログ が空です（復元対象なし）。');
   var lastLogId = String(logs[logs.length - 1]['ログID'] || '');
+  Logger.log('[restoreLastArchiveBatch_APPLY] 復元する削除バッチID: ' + lastLogId + '（T_削除ログ の最終行）');
   var result = restoreArchiveBatch_(lastLogId);
+  var total = 0;
+  Object.keys(result.restored || {}).forEach(function(name) { total += Number(result.restored[name]) || 0; });
+  Logger.log('[restoreLastArchiveBatch_APPLY] 削除バッチID ' + lastLogId + ' を合計 ' + total + ' 件戻しました。');
   Logger.log(JSON.stringify(result, null, 2));
   return JSON.stringify(result);
 }

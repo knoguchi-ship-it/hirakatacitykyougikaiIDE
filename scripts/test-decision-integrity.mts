@@ -189,6 +189,54 @@ test('退会の日次ジョブ: 行が 0 件の表は正しい 0 件として止
   assert.deepEqual(result, { promotedMembers: 0, markedMembers: 0, markedStaff: 0 });
 });
 
+// ── S19 アーカイブの復元: 指定したバッチの行が 1 行も無ければ正常にせず止める ──
+// 以前は全表 0 件のまま正常に返り、「戻した」と誤認しえた（既に戻した・別の操作のログを指した場合）。
+function loadRestore(sheets: Record<string, unknown>, appended: unknown[]) {
+  return new Function('getOrCreateDatabase_', 'ARCHIVE_SOURCE_TABLES', 'appendRowsByHeaders_',
+    'clearAllDataCache_', 'clearAdminDashboardCache_', 'clearTrainingManagementCache_', `
+    ${extractFunction(adminArtifact, 'restoreArchiveBatch_')}
+    return restoreArchiveBatch_;
+  `)(() => ({ getSheetByName: (n: string) => sheets[n] || null }), ['T_会員', 'T_事業所職員'],
+    (_ss: unknown, name: string, objs: unknown[]) => { appended.push([name, objs.length]); },
+    () => {}, () => {}, () => {}) as (batchId: string) => any;
+}
+const archiveSheet = (rows: Cell[][]) => {
+  const s = makeSheet(rows) as any;
+  const orig = s.getRange;
+  s.getRange = (r: number, c: number, nr: number, nc: number) => ({ ...orig(r, c, nr, nc), clearContent: () => {} });
+  return s;
+};
+const ARCHIVE_HEADER = ['会員ID', 'アーカイブID', '削除バッチID', 'アーカイブ日時'];
+
+test('★アーカイブの復元: 指定したバッチの行を戻し、表ごとの件数を返す', () => {
+  const appended: unknown[] = [];
+  const restore = loadRestore({ T_会員_archive: archiveSheet([ARCHIVE_HEADER, ['M1', 'A1', 'DEL-1', ''], ['M2', 'A2', 'DEL-2', '']]) }, appended);
+  const result = restore('DEL-1');
+  assert.deepEqual(result.restored, { T_会員: 1, T_事業所職員: 0 });
+  assert.deepEqual(appended, [['T_会員', 1]]);
+});
+
+test('★アーカイブの復元: どの表にもそのバッチの行が無ければ止めて理由を出す（0 件で正常にしない）', () => {
+  const appended: unknown[] = [];
+  const restore = loadRestore({ T_会員_archive: archiveSheet([ARCHIVE_HEADER, ['M2', 'A2', 'DEL-2', '']]) }, appended);
+  assert.throws(() => restore('DEL-9'), /DEL-9.*アーカイブにありません/);
+  assert.deepEqual(appended, []);
+});
+
+test('★直近の削除バッチの復元（_APPLY）: バッチIDと合計件数をログに出す', () => {
+  const logs: string[] = [];
+  const apply = new Function('assertMasterOperator_', 'getOrCreateDatabase_', 'getRowsAsObjects_', 'restoreArchiveBatch_', 'Logger', `
+    ${extractFunction(read('gas/admin/maintenance.gs'), 'restoreLastArchiveBatch_APPLY')}
+    return restoreLastArchiveBatch_APPLY;
+  `)(() => {}, () => ({}), () => [{ ログID: 'DEL-1' }, { ログID: 'DEL-2' }],
+    (id: string) => ({ batchId: id, restored: { T_会員: 1, T_事業所職員: 2 } }),
+    { log: (s: string) => logs.push(String(s)) }) as () => string;
+  apply();
+  const all = logs.join('\n');
+  assert.match(all, /DEL-2/);
+  assert.match(all, /合計 3 件/, '合計件数をログに出していない');
+});
+
 // ── E1 公開トークンの署名 ───────────────────────────────────────────
 test('★公開トークンの署名は時間一定で比べる', () => {
   const body = codeOnly(extractFunction(publicArtifact, 'verifyPublicIdentityToken_'));

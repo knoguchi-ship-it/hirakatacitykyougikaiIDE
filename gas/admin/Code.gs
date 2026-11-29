@@ -1,4 +1,4 @@
-// BUILD_INPUT_SHA256: f99ce6df94878961e5329594ede80111d252f0845b480af333851da3c166d9d1
+// BUILD_INPUT_SHA256: 6c79aeb946706ffaeebda20718439bb28d87f4f363db21aeb409d25b23907b06
 // gas-src/00_core_env.gs — 環境（本番かどうか）・DB の ID・設定のキー。
 // build はこのフォルダの .gs を名前順につなげてから 3 つの split を作る（scripts/lib/gas-source.mjs）。
 
@@ -20576,6 +20576,7 @@ function restoreArchiveBatch_(batchId) {
   if (!targetBatchId) throw new Error('削除バッチID が空です。');
   var ss = getOrCreateDatabase_();
   var restored = {};
+  var restoredTotal = 0;
   for (var i = 0; i < ARCHIVE_SOURCE_TABLES.length; i++) {
     var srcName = ARCHIVE_SOURCE_TABLES[i];
     var sheet = ss.getSheetByName(srcName + '_archive');
@@ -20605,6 +20606,12 @@ function restoreArchiveBatch_(batchId) {
     sheet.getRange(2, 1, data.length, lastCol).clearContent();
     if (keepRows.length > 0) sheet.getRange(2, 1, keepRows.length, lastCol).setValues(keepRows);
     restored[srcName] = backObjs.length;
+    restoredTotal += backObjs.length;
+  }
+  // 2026-11-29（docs/307 S19）: 以前は 1 行も無くても全表 0 件のまま正常に返り、戻したと誤認しえた。
+  // 0 件のときは何も書いていないので、ここで止める。
+  if (restoredTotal === 0) {
+    throw new Error('削除バッチID ' + targetBatchId + ' の行はアーカイブにありません（既に戻したか、アーカイブ移動ではない操作のログです）。');
   }
   clearAllDataCache_();
   clearAdminDashboardCache_();
