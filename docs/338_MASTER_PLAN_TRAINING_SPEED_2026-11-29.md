@@ -190,7 +190,7 @@ S3 と O1 の実装は AI だけで進められる。本番に出すのは研修
 ## 付録 A 研修の進め方の見直し（調査の全文）
 
 
-> 調べたもの: AGENTS.md・HANDOVER.md・docs/319（全体）・docs/321（archive/release_history）・docs/324・docs/307（S23/S36/S45/F49）・docs/334 §6/§9/§10・docs/336・docs/337（未コミットの新規）・docs/spec/02_RD.md BR-21/BR-22・MEMORY 3 本・gas-src/40_training.gs, 41_training_files.gs, 50_public_portal.gs, 60_mail.gs, 90_ops_maintenance.gs・src/App.tsx（設定画面）・git log。
+> 調べたもの: AGENTS.md・HANDOVER.md・docs/319（全体）・docs/321（archive/release_history）・docs/324・docs/307（S23/S36/S45/F49）・docs/334 §6/§9/§10・docs/336・docs/337・docs/spec/02_RD.md BR-21/BR-22・MEMORY 3 本・gas-src/40_training.gs, 41_training_files.gs, 50_public_portal.gs, 60_mail.gs, 90_ops_maintenance.gs・src/App.tsx（設定画面）・git log。
 > **コードを読んだ事実**と**推測**は分けて書いた。リポジトリは変更していない。
 
 ---
@@ -365,7 +365,6 @@ S3 と O1 の実装は AI だけで進められる。本番に出すのは研修
 - 本番の研修メニュー表示設定・メール設定の現在値（読んでいない）。
 - 旧リマインダーが外部申込者を宛先に含めないこと（コードの読解のみ・再現なし）。
 - 所要時間（すべて推測）。
-- docs/337 は未コミットの新規ファイル（別の作業中の担当が書いたとみられる）。docs/337 §7 P8 が参照する `docs/338`（研修の計画）はまだ無い。
 
 ## 付録 B docs/307 の残件の仕分け（全文）
 

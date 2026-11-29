@@ -141,7 +141,8 @@ cd gas/admin && npx clasp -u run run <関数名>                    # 引数は 
 5. **内訳のログ**は Cloud コンソールのログ エクスプローラ（GCP `hcmn-member-system-prod`）で `"[apiProfile]"` を検索。
    `clasp tail-logs` は管理の `.clasp.json` に GCP の projectId が無く使えない（資格情報のファイルなので編集しない）。
 6. 定期処理の中身は `"[refreshSnapshotsJob]"` を検索（作り直した・新しい・失敗が出る）。
-7. Playwright の接続が切れて「既存のブラウザ セッションで開いています」になったら §2.6。
+7. **公開ポータル**は匿名なので `node scripts/measure-public-load.mjs --runs 3` で計れる（1 回目が冷えた状態・回ごとに新しいブラウザの状態・目印は引数で変えられる）。2026-11-29 の実測は冷えた状態で内容まで 33.1 秒（`docs/338` §2.4）。予熱や S3 の前後比較もこれで行う。
+8. Playwright の接続が切れて「既存のブラウザ セッションで開いています」になったら §2.6。
 
 ## 5. 記録
 
