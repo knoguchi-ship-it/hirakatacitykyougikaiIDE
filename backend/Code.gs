@@ -1,4 +1,4 @@
-// BUILD_INPUT_SHA256: af94e3a5f32933b76c8ec48fd2f2bcea91f60fd07116c7a399fc178178194286
+// BUILD_INPUT_SHA256: 032f0bc327c73728f0fbf0a44d80189b617b65fee2d3b72e93333bc06daa2ee4
 // gas-src/00_core_env.gs — 環境（本番かどうか）・DB の ID・設定のキー。
 // build はこのフォルダの .gs を名前順につなげてから 3 つの split を作る（scripts/lib/gas-source.mjs）。
 
@@ -3750,8 +3750,11 @@ var ADMIN_BATCH_PERSON_WRITABLE_STAFF_ = [
 
 
 
+// 2026-11-29（docs/307 S38）: 以前は表や列が無いと何も言わずに戻り、ジョブは成功扱い（心拍も残る）になっていた。
+// 表・列が無いときは throw して止める（runScheduledJob_ が Chat に知らせ、翌日もやり直す。処理は何度流しても同じ結果になる）。
+// 行が 0 件の表は正しい 0 件として止めない。付けた件数を返し、呼び出し元がログに残す。
 
-// 退会予定日を過ぎた WITHDRAWAL_SCHEDULED を WITHDRAWN に昇格 + 認証アカウント無効化
+// 退会予定日を過ぎた WITHDRAWAL_SCHEDULED を WITHDRAWN に昇格 + 認証アカウント無効化。退会にした人数を返す。
 
 
 

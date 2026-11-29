@@ -1,4 +1,4 @@
-// BUILD_INPUT_SHA256: aef7bcb6c59d54e3c4c7a2112fbdd540a7447b49d67ceb01d71f5a5566b9c7ba
+// BUILD_INPUT_SHA256: 7eaca5895429048bb3b594f5632997760e7200a6da38bebb630171bbcf48b1d9
 // gas-src/00_core_env.gs — 環境（本番かどうか）・DB の ID・設定のキー。
 // build はこのフォルダの .gs を名前順につなげてから 3 つの split を作る（scripts/lib/gas-source.mjs）。
 
@@ -6022,8 +6022,11 @@ function validateBusinessStaffRoleTransition_(ss, memberId, staffPayloadList, ad
   }
 }
 
+// 2026-11-29（docs/307 S38）: 以前は表や列が無いと何も言わずに戻り、ジョブは成功扱い（心拍も残る）になっていた。
+// 表・列が無いときは throw して止める（runScheduledJob_ が Chat に知らせ、翌日もやり直す。処理は何度流しても同じ結果になる）。
+// 行が 0 件の表は正しい 0 件として止めない。付けた件数を返し、呼び出し元がログに残す。
 
-// 退会予定日を過ぎた WITHDRAWAL_SCHEDULED を WITHDRAWN に昇格 + 認証アカウント無効化
+// 退会予定日を過ぎた WITHDRAWAL_SCHEDULED を WITHDRAWN に昇格 + 認証アカウント無効化。退会にした人数を返す。
 
 
 function syncBusinessStaffRows_(ss, memberId, memberTypeCode, staffPayloadList) {
