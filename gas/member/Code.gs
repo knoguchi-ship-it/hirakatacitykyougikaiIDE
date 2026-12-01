@@ -1,4 +1,4 @@
-// BUILD_INPUT_SHA256: 513d4647a8da617feefe85e9986f0e2d7f6fe1e433b6452b390d5460b17fcd77
+// BUILD_INPUT_SHA256: 4ced2f97f508fc504c9bb30b26e9e5608e0d609b06e54ba006f382557857d1b3
 // gas-src/00_core_env.gs — 環境（本番かどうか）・DB の ID・設定のキー。
 // build はこのフォルダの .gs を名前順につなげてから 3 つの split を作る（scripts/lib/gas-source.mjs）。
 
@@ -2592,7 +2592,7 @@ var MEMBER_ALLOWED_ACTIONS = {
   deleteMyClaim: true,
   uploadClaimAttachment: true,
   removeClaimAttachment: true,
-  // v331: 請求フォームの選択肢（組織・役職・支払い種別）描画用 — 読み取り専用、会員公開でも安全。
+  // v331: 請求フォームの選択肢（組織・役職・業務分類）。2026-11-29（docs/307 B20）: 会員の経路は現役役員だけ・画面が使う列だけ（getOfficerMasterDataForRequest_）
   getOfficerMasterData: true,
   // v344: 案内PDFサムネイルを Drive proxy 経由で取得（drive.google.com/uc?... の hotlink 制限回避）。
   // ファイルは ANYONE_WITH_LINK 共有で既に公開済みのため、追加リーク無し。
@@ -3208,7 +3208,7 @@ function processApiRequest(action, payload) {
 
     // v295: 役員管理マスタ
     if (action === 'getOfficerMasterData') {
-      return JSON.stringify({ success: true, data: getOfficerMasterData_() });
+      return JSON.stringify({ success: true, data: getOfficerMasterDataForRequest_(parsedPayload) });
     }
     // v295: 役員割当て管理
     // v295: 振込口座管理（管理者用）
@@ -9142,6 +9142,40 @@ function getOfficerMasterData_() {
   var paymentTypes = getRowsAsObjects_(ss, 'M_支払い種別マスタ').filter(function(r) { return !toBoolean_(r['削除フラグ']); });
   var workCategories = getRowsAsObjects_(ss, 'M_業務分類').filter(function(r) { return !toBoolean_(r['削除フラグ']); });
   return { organizations: orgs, roles: roles, paymentTypes: paymentTypes, workCategories: workCategories };
+}
+
+// 2026-11-29（docs/307 B20・RD BR-09）: 入口の振り分け。管理者の経路は従来どおり全列を返す。
+// 会員の経路は現役役員だけに、請求フォームが使う列だけを返す（支払い種別は使わないので返さない）。
+// 以前は会員側の許可リストにあるだけで、役員でない会員にも 4 マスタを全列返していた。
+// 削除されていない行は有効でなくても返す（過去の請求の組織名・業務分類名を表示するため）。
+// 管理者かどうかは配信の境界（APP_SECURITY_BOUNDARY）で決める。payload の __adminSession は
+// 依頼側が書き込めてしまう（会員 split では上書きされない）ので、判定に使わない。
+function getOfficerMasterDataForRequest_(payload) {
+  var p = payload || {};
+  if (APP_SECURITY_BOUNDARY === 'admin') return getOfficerMasterData_();
+  var session = p.__memberSession;
+  var memberId = String((session && session.memberId) || '').trim();
+  var staffId = String((session && session.staffId) || '').trim();
+  if (!memberId && !staffId) throw new Error('セッション情報が無効です。');
+  if (!isActiveOfficer_(memberId, staffId, getOrCreateDatabase_())) {
+    throw new Error('請求の選択肢は役員のみ取得できます。');
+  }
+  var all = getOfficerMasterData_();
+  function pick(rows, keys) {
+    return (rows || []).map(function(r) {
+      var out = {};
+      for (var i = 0; i < keys.length; i += 1) {
+        if (Object.prototype.hasOwnProperty.call(r, keys[i])) out[keys[i]] = r[keys[i]];
+      }
+      return out;
+    });
+  }
+  return {
+    organizations: pick(all.organizations, ['組織コード', '組織名', '表示順', '全役員表示フラグ', '有効フラグ', '削除フラグ']),
+    roles: pick(all.roles, ['役職コード', '役職名', '組織コード', '表示順', '有効フラグ', '削除フラグ']),
+    paymentTypes: [],
+    workCategories: pick(all.workCategories, ['業務分類コード', '業務分類名', '組織コード', '単価', '表示順', '有効フラグ', '削除フラグ']),
+  };
 }
 
 // ---------- M_組織マスタ CRUD ----------

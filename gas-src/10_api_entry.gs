@@ -219,7 +219,7 @@ var MEMBER_ALLOWED_ACTIONS = {
   deleteMyClaim: true,
   uploadClaimAttachment: true,
   removeClaimAttachment: true,
-  // v331: 請求フォームの選択肢（組織・役職・支払い種別）描画用 — 読み取り専用、会員公開でも安全。
+  // v331: 請求フォームの選択肢（組織・役職・業務分類）。2026-11-29（docs/307 B20）: 会員の経路は現役役員だけ・画面が使う列だけ（getOfficerMasterDataForRequest_）
   getOfficerMasterData: true,
   // v344: 案内PDFサムネイルを Drive proxy 経由で取得（drive.google.com/uc?... の hotlink 制限回避）。
   // ファイルは ANYONE_WITH_LINK 共有で既に公開済みのため、追加リーク無し。
@@ -1133,7 +1133,7 @@ function processApiRequest(action, payload) {
 
     // v295: 役員管理マスタ
     if (action === 'getOfficerMasterData') {
-      return JSON.stringify({ success: true, data: getOfficerMasterData_() });
+      return JSON.stringify({ success: true, data: getOfficerMasterDataForRequest_(parsedPayload) });
     }
     if (action === 'saveOrganization') {
       return JSON.stringify({ success: true, data: saveOrganization_(parsedPayload) });

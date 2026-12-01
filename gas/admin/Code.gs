@@ -1,4 +1,4 @@
-// BUILD_INPUT_SHA256: 28cf38a27ca4d10a91d08634223916a5a51b5d83e8dbab88ddacbef096b503fc
+// BUILD_INPUT_SHA256: 76381c81481538d7a447f2519336dae49c99ff17c990d07cfb65be30c7c4d119
 // gas-src/00_core_env.gs — 環境（本番かどうか）・DB の ID・設定のキー。
 // build はこのフォルダの .gs を名前順につなげてから 3 つの split を作る（scripts/lib/gas-source.mjs）。
 
@@ -4899,7 +4899,7 @@ function processApiRequest(action, payload) {
 
     // v295: 役員管理マスタ
     if (action === 'getOfficerMasterData') {
-      return JSON.stringify({ success: true, data: getOfficerMasterData_() });
+      return JSON.stringify({ success: true, data: getOfficerMasterDataForRequest_(parsedPayload) });
     }
     if (action === 'saveOrganization') {
       return JSON.stringify({ success: true, data: saveOrganization_(parsedPayload) });
@@ -19167,6 +19167,40 @@ function getOfficerMasterData_() {
   return { organizations: orgs, roles: roles, paymentTypes: paymentTypes, workCategories: workCategories };
 }
 
+// 2026-11-29（docs/307 B20・RD BR-09）: 入口の振り分け。管理者の経路は従来どおり全列を返す。
+// 会員の経路は現役役員だけに、請求フォームが使う列だけを返す（支払い種別は使わないので返さない）。
+// 以前は会員側の許可リストにあるだけで、役員でない会員にも 4 マスタを全列返していた。
+// 削除されていない行は有効でなくても返す（過去の請求の組織名・業務分類名を表示するため）。
+// 管理者かどうかは配信の境界（APP_SECURITY_BOUNDARY）で決める。payload の __adminSession は
+// 依頼側が書き込めてしまう（会員 split では上書きされない）ので、判定に使わない。
+function getOfficerMasterDataForRequest_(payload) {
+  var p = payload || {};
+  if (APP_SECURITY_BOUNDARY === 'admin') return getOfficerMasterData_();
+  var session = p.__memberSession;
+  var memberId = String((session && session.memberId) || '').trim();
+  var staffId = String((session && session.staffId) || '').trim();
+  if (!memberId && !staffId) throw new Error('セッション情報が無効です。');
+  if (!isActiveOfficer_(memberId, staffId, getOrCreateDatabase_())) {
+    throw new Error('請求の選択肢は役員のみ取得できます。');
+  }
+  var all = getOfficerMasterData_();
+  function pick(rows, keys) {
+    return (rows || []).map(function(r) {
+      var out = {};
+      for (var i = 0; i < keys.length; i += 1) {
+        if (Object.prototype.hasOwnProperty.call(r, keys[i])) out[keys[i]] = r[keys[i]];
+      }
+      return out;
+    });
+  }
+  return {
+    organizations: pick(all.organizations, ['組織コード', '組織名', '表示順', '全役員表示フラグ', '有効フラグ', '削除フラグ']),
+    roles: pick(all.roles, ['役職コード', '役職名', '組織コード', '表示順', '有効フラグ', '削除フラグ']),
+    paymentTypes: [],
+    workCategories: pick(all.workCategories, ['業務分類コード', '業務分類名', '組織コード', '単価', '表示順', '有効フラグ', '削除フラグ']),
+  };
+}
+
 // ---------- M_組織マスタ CRUD ----------
 
 function saveOrganization_(payload) {
@@ -19490,6 +19524,14 @@ function officerPersonDisplay_(ref, memberMap, staffMap) {
 }
 
 // v297: memberId（個人/賛助）または staffId（事業所職員）のいずれかでチェック
+function isActiveOfficer_(memberId, staffId, ss) {
+  var officers = getRowsAsObjects_(ss, 'T_役員').filter(function(r) {
+    if (toBoolean_(r['削除フラグ'])) return false;
+    if (r['退任日'] && String(r['退任日'] || '') !== '') return false;
+    return rowBelongsToOfficerPerson_(r, memberId, staffId);
+  });
+  return officers.length > 0;
+}
 
 // ---------- T_役員 管理 ----------
 

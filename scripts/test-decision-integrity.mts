@@ -237,6 +237,66 @@ test('★直近の削除バッチの復元（_APPLY）: バッチIDと合計件�
   assert.match(all, /合計 3 件/, '合計件数をログに出していない');
 });
 
+// ── B20 請求の選択肢マスタ: 会員の経路は現役役員だけ・画面が使う列だけ ──
+// 以前は会員側の許可リストにあるだけで、役員でない会員にも 4 マスタを全列返していた（RD BR-09）。
+const memberArtifact = read('gas/member/Code.gs');
+const MASTER = {
+  organizations: [{ 組織コード: 'O1', 組織名: '研修部', 組織種別: 'X', 表示順: 1, 全役員表示フラグ: false, 有効フラグ: true, 削除フラグ: false, 作成日時: 'c', 更新日時: 'u' }],
+  roles: [{ 役職コード: 'R1', 役職名: '部長', 組織コード: 'O1', 委員長フラグ: true, 表示順: 1, 有効フラグ: true, 削除フラグ: false, 作成日時: 'c', 更新日時: 'u' }],
+  paymentTypes: [{ 種別コード: 'P1', 種別名: '謝金', 対象区分: '両方', 表示順: 1, 有効フラグ: true, 削除フラグ: false }],
+  workCategories: [{ 業務分類コード: 'W1', 業務分類名: '講師', 組織コード: 'O1', 単価: 5000, 表示順: 1, 有効フラグ: true, 削除フラグ: false, 作成日時: 'c', 更新日時: 'u' }],
+};
+function loadOfficerMasterForRequest(artifact: string, officer: boolean) {
+  const calls: unknown[] = [];
+  // 境界の値は生成物そのものから読む（会員 split は 'member'、管理 split は 'admin'）
+  const boundary = (artifact.match(/var APP_SECURITY_BOUNDARY = '([a-z]+)'/) || [])[1];
+  assert.ok(boundary, 'APP_SECURITY_BOUNDARY が生成物に無い');
+  const fn = new Function('getOfficerMasterData_', 'isActiveOfficer_', 'getOrCreateDatabase_', 'APP_SECURITY_BOUNDARY', `
+    ${extractFunction(artifact, 'getOfficerMasterDataForRequest_')}
+    return getOfficerMasterDataForRequest_;
+  `)(() => JSON.parse(JSON.stringify(MASTER)), (m: string, s: string) => { calls.push([m, s]); return officer; }, () => ({}), boundary) as (p: unknown) => any;
+  return { fn, calls };
+}
+
+test('★請求の選択肢マスタ: 会員 split では依頼に __adminSession を書き込んでも役員の確認を飛ばせない', () => {
+  const { fn } = loadOfficerMasterForRequest(memberArtifact, false);
+  assert.throws(() => fn({ __adminSession: { loginId: 'x', isMaster: true }, __memberSession: { memberId: 'M1' } }), /役員のみ/);
+});
+
+test('★請求の選択肢マスタ: 会員の経路で役員でなければ返さない', () => {
+  const { fn, calls } = loadOfficerMasterForRequest(memberArtifact, false);
+  assert.throws(() => fn({ __memberSession: { memberId: 'M1', staffId: '' } }), /役員のみ/);
+  assert.deepEqual(calls, [['M1', '']]);
+});
+
+test('★請求の選択肢マスタ: 会員の経路は画面が使う列だけを返す（支払い種別は返さない）', () => {
+  const { fn } = loadOfficerMasterForRequest(memberArtifact, true);
+  const data = fn({ __memberSession: { memberId: '', staffId: 'S1' } });
+  assert.deepEqual(Object.keys(data.organizations[0]).sort(), ['全役員表示フラグ', '削除フラグ', '有効フラグ', '組織コード', '組織名', '表示順'].sort());
+  assert.deepEqual(Object.keys(data.workCategories[0]).sort(), ['削除フラグ', '単価', '有効フラグ', '業務分類コード', '業務分類名', '組織コード', '表示順'].sort());
+  assert.deepEqual(Object.keys(data.roles[0]).sort(), ['削除フラグ', '有効フラグ', '役職コード', '役職名', '組織コード', '表示順'].sort());
+  assert.deepEqual(data.paymentTypes, []);
+});
+
+test('★請求の選択肢マスタ: 会員のセッションも管理者のセッションも無ければ返さない（fail-closed）', () => {
+  const { fn } = loadOfficerMasterForRequest(memberArtifact, true);
+  assert.throws(() => fn({}), /セッション/);
+  assert.throws(() => fn({ __memberSession: { memberId: '', staffId: '' } }), /セッション/);
+});
+
+test('★請求の選択肢マスタ: 管理者の経路は今までどおり全列を返す', () => {
+  const { fn, calls } = loadOfficerMasterForRequest(adminArtifact, false);
+  const data = fn({ __adminSession: { loginId: 'a' } });
+  assert.deepEqual(data, MASTER);
+  assert.deepEqual(calls, []);
+});
+
+test('★請求の選択肢マスタ: 入口は必ず上の判定を通す（配線）', () => {
+  for (const artifact of [memberArtifact, adminArtifact]) {
+    assert.match(artifact, /if \(action === 'getOfficerMasterData'\) \{\s*return JSON\.stringify\(\{ success: true, data: getOfficerMasterDataForRequest_\(parsedPayload\) \}\);/);
+  }
+});
+
 // ── E1 公開トークンの署名 ───────────────────────────────────────────
 test('★公開トークンの署名は時間一定で比べる', () => {
   const body = codeOnly(extractFunction(publicArtifact, 'verifyPublicIdentityToken_'));
