@@ -484,9 +484,11 @@ test('H10: 直前が相手ならレビューを指示する（範囲・件数・
   clearState();
   const base = execFileSync('git', ['rev-parse', 'HEAD~2'], { cwd: ROOT, encoding: 'utf8' }).trim();
   writeState('.tmp/agent-activity.json', { agent: 'codex', fromHead: base, at: '2026-11-02T00:00:00Z' });
+  // HEAD がマージコミットのときは HEAD~2..HEAD に取り込んだ側のコミットも入るので、件数は 2 と決め打ちせず Git に数えさせる（2026-12-01）
+  const count = execFileSync('git', ['rev-list', '--count', `${base}..HEAD`], { cwd: ROOT, encoding: 'utf8' }).trim();
   const ctx = crossReview('claude')!;
   assert.match(ctx, /Codex:/);
-  assert.match(ctx, new RegExp(`${base.slice(0, 8)}\\.\\.${HEAD.slice(0, 8)}（2 件）`));
+  assert.match(ctx, new RegExp(`${base.slice(0, 8)}\\.\\.${HEAD.slice(0, 8)}（${count} 件）`));
   assert.match(ctx, /修正・コミット・本番操作はしない/);
   assert.match(ctx, /重大／高／中／低/);
   assert.match(ctx, /cross-review/);
