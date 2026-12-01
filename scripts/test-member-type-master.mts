@@ -153,6 +153,9 @@ test('画面はマスタを受け取って配る（管理=設定の取得・保�
   const app = fs.readFileSync(path.join(ROOT, 'src', 'App.tsx'), 'utf8');
   assert.match(app, /setMemberTypeMaster\(systemSettings\.memberTypes\)/);
   assert.match(app, /setMemberTypeMaster\(saved\.memberTypes\)/);
+  // 公開は 2 経路（2026-11-29 S3・docs/332 §14）: API・取り直しの応答は applyPortalSettings、doGet の埋め込みは描画の前に index.tsx
   const portal = fs.readFileSync(path.join(ROOT, 'src', 'public-portal', 'App.tsx'), 'utf8');
-  assert.match(portal, /setMemberTypeMaster\(portalSettings\.value\.memberTypes\)/);
+  assert.match(portal, /const applyPortalSettings = \(value: PublicPortalSettingsResponse\) => \{[\s\S]*?setMemberTypeMaster\(value\.memberTypes\);[\s\S]*?\};/);
+  const portalEntry = fs.readFileSync(path.join(ROOT, 'src', 'public-portal', 'index.tsx'), 'utf8');
+  assert.match(portalEntry, /if \(boot\) \{\s*setMemberTypeMaster\(boot\.settings\.memberTypes\);/);
 });
