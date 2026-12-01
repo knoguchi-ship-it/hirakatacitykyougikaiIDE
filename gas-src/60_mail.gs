@@ -1773,11 +1773,17 @@ function generateMailingListExcel_(payload) {
   var built = buildMailingListCandidates_(p);
   var filterType = built.filterType;
   var selectedCandidates = built.candidates;
+  // 2026-11-29（docs/307 S26）: 選んだ数と、今の発送条件から外れて出力しなかった数を返す。
+  // 以前は交差だけを出力して外れた数を返さず、画面の選択数と出力件数が食い違っても理由が出なかった。
+  var requestedCount = selectedCandidates.length;
   if (Array.isArray(p.targetKeys)) {
     if (p.targetKeys.length === 0) throw new Error('出力対象が選択されていません。');
     var keySet = {};
+    requestedCount = 0;
     p.targetKeys.forEach(function(k) {
-      keySet[String(k)] = true;
+      var key = String(k);
+      if (!keySet[key]) requestedCount += 1;
+      keySet[key] = true;
     });
     selectedCandidates = selectedCandidates.filter(function(c) {
       return !!keySet[String(c.targetKey)];
@@ -1786,6 +1792,7 @@ function generateMailingListExcel_(payload) {
       throw new Error('選択された会員が現在の発送条件に一致しません。');
     }
   }
+  var excludedCount = requestedCount - selectedCandidates.length;
 
   var HEADERS_BIZ     = ['名前', '郵便番号', '住所', '建物名'];
   var HEADERS_IND_SUP = ['名前', '郵便番号', '住所', '建物名', '勤務先名'];
@@ -1854,6 +1861,8 @@ function generateMailingListExcel_(payload) {
       counts: {
         byType: Object.keys(rowsByType).reduce(function(acc, type) { acc[type] = rowsByType[type].length; return acc; }, {}),
         invalid: rowsInvalid.length,
+        requested: requestedCount,
+        excluded: excludedCount,
       },
     };
   } finally {

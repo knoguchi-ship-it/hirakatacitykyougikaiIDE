@@ -84,7 +84,11 @@ function restoreLastArchiveBatch_APPLY() {
   var logs = getRowsAsObjects_(ss, 'T_削除ログ');
   if (logs.length === 0) throw new Error('T_削除ログ が空です（復元対象なし）。');
   var lastLogId = String(logs[logs.length - 1]['ログID'] || '');
+  Logger.log('[restoreLastArchiveBatch_APPLY] 復元する削除バッチID: ' + lastLogId + '（T_削除ログ の最終行）');
   var result = restoreArchiveBatch_(lastLogId);
+  var total = 0;
+  Object.keys(result.restored || {}).forEach(function(name) { total += Number(result.restored[name]) || 0; });
+  Logger.log('[restoreLastArchiveBatch_APPLY] 削除バッチID ' + lastLogId + ' を合計 ' + total + ' 件戻しました。');
   Logger.log(JSON.stringify(result, null, 2));
   return JSON.stringify(result);
 }

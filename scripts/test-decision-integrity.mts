@@ -4,6 +4,7 @@
  * - SX 変更申請の承認・却下に排他が無く、同時に承認すると二重に反映しえた
  * - S37 退会の確定で、認証の表・列が無いと黙って戻り、退会したのにログインが残った
  * - E1 公開トークンの署名を !== で比べていた（時間一定でない）
+ * - S38（2026-11-29）退会の日次ジョブが、表・列が無いと黙って戻り、成功扱いになっていた。件数も返さなかった
  *
  * 判定は build 後の生成物から関数を取り出して実行する（ミラー実装を書かない）。
  */
@@ -132,6 +133,168 @@ test('★退会の確定: 認証の表に列が無ければ、会員を書き換
 test('退会の確定: 対象が 0 名なら、認証の表が無くても何もしない', () => {
   const members = makeSheet([MEMBER_HEADER, ['M2', 'ACTIVE', '', false, '']]);
   assert.doesNotThrow(() => promote({ getSheetByName: (n: string) => (n === 'T_会員' ? members : null) }, now));
+});
+
+// ── S38 退会の日次ジョブ（退会の確定・削除フラグ）は表や列が無いと止まり、件数を返す ──
+// 以前は表・列が無いと何も言わずに戻り、ジョブは成功扱い（心拍も残る）になっていた。
+const applyPolicy = (ss: unknown) => new Function('Utilities', 'getOrCreateDatabase_', `
+  ${extractFunction(adminArtifact, 'toBoolean_')}
+  ${extractFunction(adminArtifact, 'normalizeDateInput_')}
+  ${extractFunction(adminArtifact, 'shouldAutoDeleteOnNextApril_')}
+  ${extractFunction(adminArtifact, 'promoteScheduledWithdrawals_')}
+  ${extractFunction(adminArtifact, 'applyWithdrawalDeletionPolicy_')}
+  return applyWithdrawalDeletionPolicy_;
+`)({ formatDate: (d: Date) => d.toISOString().slice(0, 10) }, () => ss)() as Record<string, number>;
+
+const STAFF_HEADER = ['職員ID', '職員状態コード', '退会日', '削除フラグ', '更新日時'];
+const policyBook = (over: Record<string, unknown> = {}) => {
+  const sheets: Record<string, unknown> = {
+    T_会員: makeSheet([MEMBER_HEADER, ['M1', 'WITHDRAWN', '2020-05-01', false, ''], ['M2', 'ACTIVE', '', false, '']]),
+    T_事業所職員: makeSheet([STAFF_HEADER, ['S1', 'LEFT', '2020-05-01', false, ''], ['S2', 'LEFT', '2020-05-01', true, '']]),
+    T_認証アカウント: makeSheet([['会員ID', 'アカウント有効フラグ', '更新日時']]),
+    ...over,
+  };
+  return { sheets, getSheetByName: (n: string) => (sheets[n] as unknown) || null };
+};
+
+test('★退会の日次ジョブ: 削除フラグを付けた件数（会員・職員）と退会にした件数を返す', () => {
+  const book = policyBook();
+  const result = applyPolicy(book);
+  assert.deepEqual(result, { promotedMembers: 0, markedMembers: 1, markedStaff: 1 });
+  assert.equal((book.sheets.T_会員 as any).data[1][3], true);
+  assert.equal((book.sheets.T_事業所職員 as any).data[1][3], true);
+});
+
+test('★退会の日次ジョブ: 職員の表が無ければ止めて知らせる（黙って成功にしない）', () => {
+  assert.throws(() => applyPolicy(policyBook({ T_事業所職員: undefined })), /T_事業所職員/);
+});
+
+test('★退会の日次ジョブ: 削除フラグ・状態・退会日の列が無ければ止めて知らせる', () => {
+  const staff = makeSheet([['職員ID', '職員状態コード', '削除フラグ'], ['S1', 'LEFT', false]]);
+  assert.throws(() => applyPolicy(policyBook({ T_事業所職員: staff })), /T_事業所職員.*退会日/);
+  assert.deepEqual(staff.writes, []);
+});
+
+test('★退会の日次ジョブ: 会員の表に退会の確定に要る列が無ければ止めて知らせる', () => {
+  const members = makeSheet([['会員状態コード', '退会日', '削除フラグ'], ['WITHDRAWAL_SCHEDULED', '2026-03-31', false]]);
+  assert.throws(() => applyPolicy(policyBook({ T_会員: members })), /会員ID/);
+  assert.deepEqual(members.writes, []);
+});
+
+test('退会の日次ジョブ: 行が 0 件の表は正しい 0 件として止めない', () => {
+  const result = applyPolicy(policyBook({
+    T_会員: makeSheet([MEMBER_HEADER]),
+    T_事業所職員: makeSheet([STAFF_HEADER]),
+  }));
+  assert.deepEqual(result, { promotedMembers: 0, markedMembers: 0, markedStaff: 0 });
+});
+
+// ── S19 アーカイブの復元: 指定したバッチの行が 1 行も無ければ正常にせず止める ──
+// 以前は全表 0 件のまま正常に返り、「戻した」と誤認しえた（既に戻した・別の操作のログを指した場合）。
+function loadRestore(sheets: Record<string, unknown>, appended: unknown[]) {
+  return new Function('getOrCreateDatabase_', 'ARCHIVE_SOURCE_TABLES', 'appendRowsByHeaders_',
+    'clearAllDataCache_', 'clearAdminDashboardCache_', 'clearTrainingManagementCache_', `
+    ${extractFunction(adminArtifact, 'restoreArchiveBatch_')}
+    return restoreArchiveBatch_;
+  `)(() => ({ getSheetByName: (n: string) => sheets[n] || null }), ['T_会員', 'T_事業所職員'],
+    (_ss: unknown, name: string, objs: unknown[]) => { appended.push([name, objs.length]); },
+    () => {}, () => {}, () => {}) as (batchId: string) => any;
+}
+const archiveSheet = (rows: Cell[][]) => {
+  const s = makeSheet(rows) as any;
+  const orig = s.getRange;
+  s.getRange = (r: number, c: number, nr: number, nc: number) => ({ ...orig(r, c, nr, nc), clearContent: () => {} });
+  return s;
+};
+const ARCHIVE_HEADER = ['会員ID', 'アーカイブID', '削除バッチID', 'アーカイブ日時'];
+
+test('★アーカイブの復元: 指定したバッチの行を戻し、表ごとの件数を返す', () => {
+  const appended: unknown[] = [];
+  const restore = loadRestore({ T_会員_archive: archiveSheet([ARCHIVE_HEADER, ['M1', 'A1', 'DEL-1', ''], ['M2', 'A2', 'DEL-2', '']]) }, appended);
+  const result = restore('DEL-1');
+  assert.deepEqual(result.restored, { T_会員: 1, T_事業所職員: 0 });
+  assert.deepEqual(appended, [['T_会員', 1]]);
+});
+
+test('★アーカイブの復元: どの表にもそのバッチの行が無ければ止めて理由を出す（0 件で正常にしない）', () => {
+  const appended: unknown[] = [];
+  const restore = loadRestore({ T_会員_archive: archiveSheet([ARCHIVE_HEADER, ['M2', 'A2', 'DEL-2', '']]) }, appended);
+  assert.throws(() => restore('DEL-9'), /DEL-9.*アーカイブにありません/);
+  assert.deepEqual(appended, []);
+});
+
+test('★直近の削除バッチの復元（_APPLY）: バッチIDと合計件数をログに出す', () => {
+  const logs: string[] = [];
+  const apply = new Function('assertMasterOperator_', 'getOrCreateDatabase_', 'getRowsAsObjects_', 'restoreArchiveBatch_', 'Logger', `
+    ${extractFunction(read('gas/admin/maintenance.gs'), 'restoreLastArchiveBatch_APPLY')}
+    return restoreLastArchiveBatch_APPLY;
+  `)(() => {}, () => ({}), () => [{ ログID: 'DEL-1' }, { ログID: 'DEL-2' }],
+    (id: string) => ({ batchId: id, restored: { T_会員: 1, T_事業所職員: 2 } }),
+    { log: (s: string) => logs.push(String(s)) }) as () => string;
+  apply();
+  const all = logs.join('\n');
+  assert.match(all, /DEL-2/);
+  assert.match(all, /合計 3 件/, '合計件数をログに出していない');
+});
+
+// ── B20 請求の選択肢マスタ: 会員の経路は現役役員だけ・画面が使う列だけ ──
+// 以前は会員側の許可リストにあるだけで、役員でない会員にも 4 マスタを全列返していた（RD BR-09）。
+const memberArtifact = read('gas/member/Code.gs');
+const MASTER = {
+  organizations: [{ 組織コード: 'O1', 組織名: '研修部', 組織種別: 'X', 表示順: 1, 全役員表示フラグ: false, 有効フラグ: true, 削除フラグ: false, 作成日時: 'c', 更新日時: 'u' }],
+  roles: [{ 役職コード: 'R1', 役職名: '部長', 組織コード: 'O1', 委員長フラグ: true, 表示順: 1, 有効フラグ: true, 削除フラグ: false, 作成日時: 'c', 更新日時: 'u' }],
+  paymentTypes: [{ 種別コード: 'P1', 種別名: '謝金', 対象区分: '両方', 表示順: 1, 有効フラグ: true, 削除フラグ: false }],
+  workCategories: [{ 業務分類コード: 'W1', 業務分類名: '講師', 組織コード: 'O1', 単価: 5000, 表示順: 1, 有効フラグ: true, 削除フラグ: false, 作成日時: 'c', 更新日時: 'u' }],
+};
+function loadOfficerMasterForRequest(artifact: string, officer: boolean) {
+  const calls: unknown[] = [];
+  // 境界の値は生成物そのものから読む（会員 split は 'member'、管理 split は 'admin'）
+  const boundary = (artifact.match(/var APP_SECURITY_BOUNDARY = '([a-z]+)'/) || [])[1];
+  assert.ok(boundary, 'APP_SECURITY_BOUNDARY が生成物に無い');
+  const fn = new Function('getOfficerMasterData_', 'isActiveOfficer_', 'getOrCreateDatabase_', 'APP_SECURITY_BOUNDARY', `
+    ${extractFunction(artifact, 'getOfficerMasterDataForRequest_')}
+    return getOfficerMasterDataForRequest_;
+  `)(() => JSON.parse(JSON.stringify(MASTER)), (m: string, s: string) => { calls.push([m, s]); return officer; }, () => ({}), boundary) as (p: unknown) => any;
+  return { fn, calls };
+}
+
+test('★請求の選択肢マスタ: 会員 split では依頼に __adminSession を書き込んでも役員の確認を飛ばせない', () => {
+  const { fn } = loadOfficerMasterForRequest(memberArtifact, false);
+  assert.throws(() => fn({ __adminSession: { loginId: 'x', isMaster: true }, __memberSession: { memberId: 'M1' } }), /役員のみ/);
+});
+
+test('★請求の選択肢マスタ: 会員の経路で役員でなければ返さない', () => {
+  const { fn, calls } = loadOfficerMasterForRequest(memberArtifact, false);
+  assert.throws(() => fn({ __memberSession: { memberId: 'M1', staffId: '' } }), /役員のみ/);
+  assert.deepEqual(calls, [['M1', '']]);
+});
+
+test('★請求の選択肢マスタ: 会員の経路は画面が使う列だけを返す（支払い種別は返さない）', () => {
+  const { fn } = loadOfficerMasterForRequest(memberArtifact, true);
+  const data = fn({ __memberSession: { memberId: '', staffId: 'S1' } });
+  assert.deepEqual(Object.keys(data.organizations[0]).sort(), ['全役員表示フラグ', '削除フラグ', '有効フラグ', '組織コード', '組織名', '表示順'].sort());
+  assert.deepEqual(Object.keys(data.workCategories[0]).sort(), ['削除フラグ', '単価', '有効フラグ', '業務分類コード', '業務分類名', '組織コード', '表示順'].sort());
+  assert.deepEqual(Object.keys(data.roles[0]).sort(), ['削除フラグ', '有効フラグ', '役職コード', '役職名', '組織コード', '表示順'].sort());
+  assert.deepEqual(data.paymentTypes, []);
+});
+
+test('★請求の選択肢マスタ: 会員のセッションも管理者のセッションも無ければ返さない（fail-closed）', () => {
+  const { fn } = loadOfficerMasterForRequest(memberArtifact, true);
+  assert.throws(() => fn({}), /セッション/);
+  assert.throws(() => fn({ __memberSession: { memberId: '', staffId: '' } }), /セッション/);
+});
+
+test('★請求の選択肢マスタ: 管理者の経路は今までどおり全列を返す', () => {
+  const { fn, calls } = loadOfficerMasterForRequest(adminArtifact, false);
+  const data = fn({ __adminSession: { loginId: 'a' } });
+  assert.deepEqual(data, MASTER);
+  assert.deepEqual(calls, []);
+});
+
+test('★請求の選択肢マスタ: 入口は必ず上の判定を通す（配線）', () => {
+  for (const artifact of [memberArtifact, adminArtifact]) {
+    assert.match(artifact, /if \(action === 'getOfficerMasterData'\) \{\s*return JSON\.stringify\(\{ success: true, data: getOfficerMasterDataForRequest_\(parsedPayload\) \}\);/);
+  }
 });
 
 // ── E1 公開トークンの署名 ───────────────────────────────────────────

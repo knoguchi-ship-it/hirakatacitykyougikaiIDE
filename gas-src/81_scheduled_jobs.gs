@@ -160,7 +160,7 @@ function checkScheduledJobHealth() {
 function dailyWithdrawalPolicyTrigger(e) {
   assertTriggerOrMasterOperator_(e, 'dailyWithdrawalPolicyTrigger');
   return runScheduledJob_('dailyWithdrawalPolicyTrigger', function() {
-    applyWithdrawalDeletionPolicyIfNeeded_();
+    return applyWithdrawalDeletionPolicyIfNeeded_();
   });
 }
 

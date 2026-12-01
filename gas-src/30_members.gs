@@ -3457,6 +3457,30 @@ function updateMember_(payload, options) {
   });
 }
 
+// 2026-11-29（docs/307 S32 前半・RD BR-16）: 事業所の職員数上限（個別上限）を保存する値に決める。
+// 空欄・null は「全体の既定を使う」として '' を返す。値を送ったのに 1 以上の整数でなければ止める
+// （以前は 0・負数・文字・小数を黙って空欄にして保存していた）。
+// 値を送らない保存では、保存済みの値を今までどおり整える（過去の不正値で他の項目を直せなくしない）。
+function resolveMemberStaffLimitForSave_(payload, storedValue) {
+  var sent = !!payload && Object.prototype.hasOwnProperty.call(payload, 'staffLimit');
+  if (!sent) {
+    var storedNumber = Number(storedValue);
+    return storedValue !== '' && storedValue !== null && isFinite(storedNumber) && storedNumber >= 1
+      ? Math.floor(storedNumber) : '';
+  }
+  var raw = payload.staffLimit;
+  if (raw === null || raw === undefined) return '';
+  if (typeof raw === 'string' && raw.trim() === '') return '';
+  if (typeof raw !== 'number' && typeof raw !== 'string') {
+    throw new Error('職員数上限は 1 以上の整数で入力してください（空欄なら全体の既定を使います）。');
+  }
+  var n = Number(typeof raw === 'string' ? raw.trim() : raw);
+  if (!isFinite(n) || n < 1 || Math.floor(n) !== n) {
+    throw new Error('職員数上限は 1 以上の整数で入力してください（空欄なら全体の既定を使います）。');
+  }
+  return n;
+}
+
 function saveMemberCore_(payload, options) {
   if (!payload || !payload.id) throw new Error('会員IDが未指定です。');
   var skipAdminCheck = false;
@@ -3665,8 +3689,7 @@ function saveMemberCore_(payload, options) {
   setCol('発送方法コード', mergedPayload.mailingPreference || 'EMAIL');
   setCol('郵送先区分コード', mergedPayload.preferredMailDestination || 'OFFICE');
   if (cols['職員数上限'] != null) {
-    var n = Number(mergedPayload.staffLimit);
-    setCol('職員数上限', isFinite(n) && n >= 1 ? Math.floor(n) : '');
+    setCol('職員数上限', resolveMemberStaffLimitForSave_(payload, getCol('職員数上限')));
   }
   // v131: 事業所会員は姓/名/セイ/メイ/介護支援専門員番号/発送方法/郵送先区分をブランク強制
   if (memberTypeCode === 'BUSINESS') {
@@ -4071,24 +4094,36 @@ function validateBusinessStaffRoleTransition_(ss, memberId, staffPayloadList, ad
   }
 }
 
+// 2026-11-29（docs/307 S38）: 以前は表や列が無いと何も言わずに戻り、ジョブは成功扱い（心拍も残る）になっていた。
+// 表・列が無いときは throw して止める（runScheduledJob_ が Chat に知らせ、翌日もやり直す。処理は何度流しても同じ結果になる）。
+// 行が 0 件の表は正しい 0 件として止めない。付けた件数を返し、呼び出し元がログに残す。
 function applyWithdrawalDeletionPolicy_() {
   var ss = getOrCreateDatabase_();
   var now = new Date();
 
   // ── Phase 1: 退会予定 → 退会確定（退会日を過ぎた WITHDRAWAL_SCHEDULED を WITHDRAWN に）──
-  promoteScheduledWithdrawals_(ss, now);
+  var promotedMembers = promoteScheduledWithdrawals_(ss, now);
 
-  // ── Phase 2: 退会済みの削除フラグ付与（既存ロジック）──
-  markAutoDeletedRows_(ss, 'T_会員', '会員状態コード', 'WITHDRAWN', '退会日');
-  markAutoDeletedRows_(ss, 'T_事業所職員', '職員状態コード', 'LEFT', '退会日');
+  // ── Phase 2: 退会済みの削除フラグ付与 ──
+  var markedMembers = markAutoDeletedRows_(ss, 'T_会員', '会員状態コード', 'WITHDRAWN', '退会日');
+  var markedStaff = markAutoDeletedRows_(ss, 'T_事業所職員', '職員状態コード', 'LEFT', '退会日');
+
+  return { promotedMembers: promotedMembers, markedMembers: markedMembers, markedStaff: markedStaff };
 
   function markAutoDeletedRows_(spreadsheet, sheetName, statusCol, withdrawnCode, withdrawnDateCol) {
     var sheet = spreadsheet.getSheetByName(sheetName);
-    if (!sheet || sheet.getLastRow() < 2) return;
+    if (!sheet) {
+      throw new Error(sheetName + ' が見つからないため、退会者の削除フラグを付けられませんでした。');
+    }
+    if (sheet.getLastRow() < 2) return 0;
     var headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
     var cols = {};
     for (var i = 0; i < headers.length; i += 1) cols[headers[i]] = i;
-    if (cols['削除フラグ'] == null || cols[statusCol] == null || cols[withdrawnDateCol] == null) return;
+    var required = ['削除フラグ', statusCol, withdrawnDateCol];
+    var missing = required.filter(function(name) { return cols[name] == null; });
+    if (missing.length) {
+      throw new Error(sheetName + ' に ' + missing.join('・') + ' の列が無いため、退会者の削除フラグを付けられませんでした。');
+    }
 
     var rows = sheet.getRange(2, 1, sheet.getLastRow() - 1, sheet.getLastColumn()).getValues();
     var updates = [];
@@ -4104,19 +4139,26 @@ function applyWithdrawalDeletionPolicy_() {
     for (var u = 0; u < updates.length; u += 1) {
       sheet.getRange(updates[u].rowNumber, 1, 1, updates[u].row.length).setValues([updates[u].row]);
     }
+    return updates.length;
   }
 }
 
-// 退会予定日を過ぎた WITHDRAWAL_SCHEDULED を WITHDRAWN に昇格 + 認証アカウント無効化
+// 退会予定日を過ぎた WITHDRAWAL_SCHEDULED を WITHDRAWN に昇格 + 認証アカウント無効化。退会にした人数を返す。
 function promoteScheduledWithdrawals_(ss, now) {
   var memberSheet = ss.getSheetByName('T_会員');
-  if (!memberSheet || memberSheet.getLastRow() < 2) return;
+  if (!memberSheet) {
+    throw new Error('T_会員 が見つからないため、退会の確定を行えませんでした。');
+  }
+  if (memberSheet.getLastRow() < 2) return 0;
 
   var headers = memberSheet.getRange(1, 1, 1, memberSheet.getLastColumn()).getValues()[0];
   var cols = {};
   for (var i = 0; i < headers.length; i += 1) cols[headers[i]] = i;
-  // 会員ID が無いと、退会にした会員のログインを特定できない（何も書かずに戻る）
-  if (cols['会員状態コード'] == null || cols['退会日'] == null || cols['会員ID'] == null) return;
+  // 会員ID が無いと、退会にした会員のログインを特定できない（docs/307 S38: 黙って戻らず止める）
+  var missingCols = ['会員ID', '会員状態コード', '退会日'].filter(function(name) { return cols[name] == null; });
+  if (missingCols.length) {
+    throw new Error('T_会員 に ' + missingCols.join('・') + ' の列が無いため、退会の確定を行えませんでした。');
+  }
 
   var todayStr = Utilities.formatDate(now, 'Asia/Tokyo', 'yyyy-MM-dd');
   var rows = memberSheet.getRange(2, 1, memberSheet.getLastRow() - 1, memberSheet.getLastColumn()).getValues();
@@ -4138,7 +4180,7 @@ function promoteScheduledWithdrawals_(ss, now) {
     withdrawnMemberIds.push(String(row[cols['会員ID']] || ''));
   }
 
-  if (memberUpdates.length === 0) return;
+  if (memberUpdates.length === 0) return 0;
 
   // 2026-10-14（docs/307 S37）: 以前は会員を「退会」に書き換えた後で認証の表を探し、表や列が無ければ
   // 黙って戻っていた。退会が確定したのにログインできる状態が残り、ジョブは成功扱いになる。
@@ -4161,7 +4203,7 @@ function promoteScheduledWithdrawals_(ss, now) {
   }
 
   // 対象会員の認証アカウントを無効化（認証の行がまだ 1 件も無いときは、止めるログインも無い）
-  if (authSheet.getLastRow() < 2) return;
+  if (authSheet.getLastRow() < 2) return memberUpdates.length;
   var authRows = authSheet.getRange(2, 1, authSheet.getLastRow() - 1, authSheet.getLastColumn()).getValues();
   for (var a = 0; a < authRows.length; a += 1) {
     var authRow = authRows[a];
@@ -4173,6 +4215,7 @@ function promoteScheduledWithdrawals_(ss, now) {
     if (authCols['更新日時'] != null) authRow[authCols['更新日時']] = now.toISOString();
     authSheet.getRange(a + 2, 1, 1, authRow.length).setValues([authRow]);
   }
+  return memberUpdates.length;
 }
 
 function applyWithdrawalDeletionPolicyIfNeeded_() {
@@ -4188,8 +4231,11 @@ function applyWithdrawalDeletionPolicyIfNeeded_() {
     if (props.getProperty(WITHDRAWAL_POLICY_LAST_APPLIED_DATE_KEY) === today) {
       return;
     }
-    applyWithdrawalDeletionPolicy_();
+    var counts = applyWithdrawalDeletionPolicy_();
+    Logger.log('[applyWithdrawalDeletionPolicy_] 退会の確定 ' + counts.promotedMembers + ' 名・削除フラグ 会員 '
+      + counts.markedMembers + ' 件・職員 ' + counts.markedStaff + ' 件');
     props.setProperty(WITHDRAWAL_POLICY_LAST_APPLIED_DATE_KEY, today);
+    return counts;
   } finally {
     lock.releaseLock();
   }

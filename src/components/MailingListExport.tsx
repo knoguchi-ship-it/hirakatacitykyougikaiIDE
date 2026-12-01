@@ -824,6 +824,12 @@ const MailingListExport: React.FC<MailingListExportProps> = ({ api }) => {
               </p>
             </div>
           </div>
+          {/* docs/307 S26（2026-11-29）: 選んだ会員のうち、出力の時点で発送条件から外れたものは出力しない。その差に理由を付ける */}
+          {(result.counts.excluded ?? 0) > 0 && (
+            <p className="break-words rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-800" role="status">
+              選択した {result.counts.requested} 件のうち <strong>{result.counts.excluded} 件</strong>は現在の発送条件に一致しないため出力していません（画面を開いた後に会員の状態や発送方法が変わった可能性があります。再読み込みして確かめてください）。
+            </p>
+          )}
         </div>
       )}
 

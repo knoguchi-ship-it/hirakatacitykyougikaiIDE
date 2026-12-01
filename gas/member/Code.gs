@@ -1,4 +1,4 @@
-// BUILD_INPUT_SHA256: 9d1bddce1cf4b5d32faf904cf71333c2853249dd187818b8e3f8f719aaa473d0
+// BUILD_INPUT_SHA256: a518e5a58e9bc7106cadaf3b1a633f22b2e5ae88ef693ec343250abd7c3d37ec
 // gas-src/00_core_env.gs — 環境（本番かどうか）・DB の ID・設定のキー。
 // build はこのフォルダの .gs を名前順につなげてから 3 つの split を作る（scripts/lib/gas-source.mjs）。
 
@@ -2661,7 +2661,7 @@ var MEMBER_ALLOWED_ACTIONS = {
   deleteMyClaim: true,
   uploadClaimAttachment: true,
   removeClaimAttachment: true,
-  // v331: 請求フォームの選択肢（組織・役職・支払い種別）描画用 — 読み取り専用、会員公開でも安全。
+  // v331: 請求フォームの選択肢（組織・役職・業務分類）。2026-11-29（docs/307 B20）: 会員の経路は現役役員だけ・画面が使う列だけ（getOfficerMasterDataForRequest_）
   getOfficerMasterData: true,
   // v344: 案内PDFサムネイルを Drive proxy 経由で取得（drive.google.com/uc?... の hotlink 制限回避）。
   // ファイルは ANYONE_WITH_LINK 共有で既に公開済みのため、追加リーク無し。
@@ -3284,7 +3284,7 @@ function processApiRequest(action, payload) {
 
     // v295: 役員管理マスタ
     if (action === 'getOfficerMasterData') {
-      return JSON.stringify({ success: true, data: getOfficerMasterData_() });
+      return JSON.stringify({ success: true, data: getOfficerMasterDataForRequest_(parsedPayload) });
     }
     // v295: 役員割当て管理
     // v295: 振込口座管理（管理者用）
@@ -5511,6 +5511,30 @@ function updateMemberSelf_(payload) {
 }
 
 
+// 2026-11-29（docs/307 S32 前半・RD BR-16）: 事業所の職員数上限（個別上限）を保存する値に決める。
+// 空欄・null は「全体の既定を使う」として '' を返す。値を送ったのに 1 以上の整数でなければ止める
+// （以前は 0・負数・文字・小数を黙って空欄にして保存していた）。
+// 値を送らない保存では、保存済みの値を今までどおり整える（過去の不正値で他の項目を直せなくしない）。
+function resolveMemberStaffLimitForSave_(payload, storedValue) {
+  var sent = !!payload && Object.prototype.hasOwnProperty.call(payload, 'staffLimit');
+  if (!sent) {
+    var storedNumber = Number(storedValue);
+    return storedValue !== '' && storedValue !== null && isFinite(storedNumber) && storedNumber >= 1
+      ? Math.floor(storedNumber) : '';
+  }
+  var raw = payload.staffLimit;
+  if (raw === null || raw === undefined) return '';
+  if (typeof raw === 'string' && raw.trim() === '') return '';
+  if (typeof raw !== 'number' && typeof raw !== 'string') {
+    throw new Error('職員数上限は 1 以上の整数で入力してください（空欄なら全体の既定を使います）。');
+  }
+  var n = Number(typeof raw === 'string' ? raw.trim() : raw);
+  if (!isFinite(n) || n < 1 || Math.floor(n) !== n) {
+    throw new Error('職員数上限は 1 以上の整数で入力してください（空欄なら全体の既定を使います）。');
+  }
+  return n;
+}
+
 function saveMemberCore_(payload, options) {
   if (!payload || !payload.id) throw new Error('会員IDが未指定です。');
   var skipAdminCheck = false;
@@ -5719,8 +5743,7 @@ function saveMemberCore_(payload, options) {
   setCol('発送方法コード', mergedPayload.mailingPreference || 'EMAIL');
   setCol('郵送先区分コード', mergedPayload.preferredMailDestination || 'OFFICE');
   if (cols['職員数上限'] != null) {
-    var n = Number(mergedPayload.staffLimit);
-    setCol('職員数上限', isFinite(n) && n >= 1 ? Math.floor(n) : '');
+    setCol('職員数上限', resolveMemberStaffLimitForSave_(payload, getCol('職員数上限')));
   }
   // v131: 事業所会員は姓/名/セイ/メイ/介護支援専門員番号/発送方法/郵送先区分をブランク強制
   if (memberTypeCode === 'BUSINESS') {
@@ -6095,8 +6118,11 @@ function validateBusinessStaffRoleTransition_(ss, memberId, staffPayloadList, ad
   }
 }
 
+// 2026-11-29（docs/307 S38）: 以前は表や列が無いと何も言わずに戻り、ジョブは成功扱い（心拍も残る）になっていた。
+// 表・列が無いときは throw して止める（runScheduledJob_ が Chat に知らせ、翌日もやり直す。処理は何度流しても同じ結果になる）。
+// 行が 0 件の表は正しい 0 件として止めない。付けた件数を返し、呼び出し元がログに残す。
 
-// 退会予定日を過ぎた WITHDRAWAL_SCHEDULED を WITHDRAWN に昇格 + 認証アカウント無効化
+// 退会予定日を過ぎた WITHDRAWAL_SCHEDULED を WITHDRAWN に昇格 + 認証アカウント無効化。退会にした人数を返す。
 
 
 function syncBusinessStaffRows_(ss, memberId, memberTypeCode, staffPayloadList) {
@@ -9234,6 +9260,40 @@ function getOfficerMasterData_() {
   var paymentTypes = getRowsAsObjects_(ss, 'M_支払い種別マスタ').filter(function(r) { return !toBoolean_(r['削除フラグ']); });
   var workCategories = getRowsAsObjects_(ss, 'M_業務分類').filter(function(r) { return !toBoolean_(r['削除フラグ']); });
   return { organizations: orgs, roles: roles, paymentTypes: paymentTypes, workCategories: workCategories };
+}
+
+// 2026-11-29（docs/307 B20・RD BR-09）: 入口の振り分け。管理者の経路は従来どおり全列を返す。
+// 会員の経路は現役役員だけに、請求フォームが使う列だけを返す（支払い種別は使わないので返さない）。
+// 以前は会員側の許可リストにあるだけで、役員でない会員にも 4 マスタを全列返していた。
+// 削除されていない行は有効でなくても返す（過去の請求の組織名・業務分類名を表示するため）。
+// 管理者かどうかは配信の境界（APP_SECURITY_BOUNDARY）で決める。payload の __adminSession は
+// 依頼側が書き込めてしまう（会員 split では上書きされない）ので、判定に使わない。
+function getOfficerMasterDataForRequest_(payload) {
+  var p = payload || {};
+  if (APP_SECURITY_BOUNDARY === 'admin') return getOfficerMasterData_();
+  var session = p.__memberSession;
+  var memberId = String((session && session.memberId) || '').trim();
+  var staffId = String((session && session.staffId) || '').trim();
+  if (!memberId && !staffId) throw new Error('セッション情報が無効です。');
+  if (!isActiveOfficer_(memberId, staffId, getOrCreateDatabase_())) {
+    throw new Error('請求の選択肢は役員のみ取得できます。');
+  }
+  var all = getOfficerMasterData_();
+  function pick(rows, keys) {
+    return (rows || []).map(function(r) {
+      var out = {};
+      for (var i = 0; i < keys.length; i += 1) {
+        if (Object.prototype.hasOwnProperty.call(r, keys[i])) out[keys[i]] = r[keys[i]];
+      }
+      return out;
+    });
+  }
+  return {
+    organizations: pick(all.organizations, ['組織コード', '組織名', '表示順', '全役員表示フラグ', '有効フラグ', '削除フラグ']),
+    roles: pick(all.roles, ['役職コード', '役職名', '組織コード', '表示順', '有効フラグ', '削除フラグ']),
+    paymentTypes: [],
+    workCategories: pick(all.workCategories, ['業務分類コード', '業務分類名', '組織コード', '単価', '表示順', '有効フラグ', '削除フラグ']),
+  };
 }
 
 // ---------- M_組織マスタ CRUD ----------

@@ -185,7 +185,7 @@
 | action | 公開 | 会員 | 管理 | GAS 実装 |
 |---|:--:|:--:|:--:|---|
 | `getMyOfficerStatus` |  | ● |  | `getMemberOfficerStatus_` |
-| `getOfficerMasterData` |  | ● | ● | `getOfficerMasterData_` |
+| `getOfficerMasterData` |  | ● | ● | `getOfficerMasterDataForRequest_` |
 | `getOfficerManagementData` |  |  | ● | `getOfficerManagementData_` |
 | `assignOfficer` |  |  | ● | `assignOfficer_` |
 | `resignOfficer` |  |  | ● | `resignOfficer_` |
