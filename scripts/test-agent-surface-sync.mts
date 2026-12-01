@@ -255,7 +255,9 @@ test('Codex: 起動時、直前が ClaudeCode ならレビューを指示し、�
   const ctx = JSON.parse(first.stdout.trim()).hookSpecificOutput.additionalContext;
   assert.match(ctx, /ClaudeCode/);
   assert.match(ctx, /修正・コミット・本番操作はしない/, '日本語が化けずに届く');
-  assert.match(ctx, /1 件/, 'HEAD~1..HEAD の 1 件');
+  // HEAD がマージコミットだと HEAD~1..HEAD に取り込んだ側のコミットも入るので、件数は Git に数えさせる（2026-12-01）
+  const count = execFileSync('git', ['rev-list', '--count', `${head}..HEAD`], { cwd: ROOT, encoding: 'utf8' }).trim();
+  assert.match(ctx, new RegExp(`（${count} 件）`), 'HEAD~1..HEAD の件数');
   const recorded = JSON.parse(fs.readFileSync(activity, 'utf8'));
   assert.equal(recorded.agent, 'codex', '起動した担当を記録する');
   assert.equal(recorded.pending.agent, 'claude', '通知だけでは未レビューの作業を消さない');
