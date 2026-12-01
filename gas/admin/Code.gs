@@ -1,4 +1,4 @@
-// BUILD_INPUT_SHA256: 1b0eb682dca8f0181e1a1cc5da70506fa79853bc133d0110683fb63e37bc17e3
+// BUILD_INPUT_SHA256: 23f77d1487aaa99b227d894ac61035c6069a0ae65531d7516d749624dc555e5a
 // gas-src/00_core_env.gs — 環境（本番かどうか）・DB の ID・設定のキー。
 // build はこのフォルダの .gs を名前順につなげてから 3 つの split を作る（scripts/lib/gas-source.mjs）。
 
@@ -15547,7 +15547,27 @@ function getPublicTrainings_() {
   var result = rows.filter(function(r) {
     return !toBoolean_(r['削除フラグ']) && computeTrainingAvailability_(r).isApplicationOpen;
   }).map(function(r) { return publicTrainingFromRow_(r); });
+  // 2026-12-01（docs/332 §14.12）: 埋め込みが無いときの経路でも、読んだ T_研修 から研修の完成品を置く。
+  // 取り直しは埋め込みがあるときしか呼ばれないので、ここで置かないと埋め込みが始まらない。公開 split だけ。
+  // 書けなくても応答は変えない（完成品は次の訪問で置く）。
+  if (APP_SECURITY_BOUNDARY === 'public') {
+    try {
+      syncPublicTrainingsSnapshot_(rows, new Date(), PropertiesService.getScriptProperties().getProperties(), Date.now());
+    } catch (e) {
+      console.warn('公開の研修の完成品を置けませんでした（応答は返します）: ' + (e && e.message ? e.message : e));
+    }
+  }
   return JSON.stringify({ success: true, data: result });
+}
+
+function syncPublicTrainingsSnapshot_(rows, now, all, startedAt) {
+  // 完成品 publicTrainings を正本の行と比べ、無い・中身が違うときだけ書く（docs/332 §14.3・§14.12）。
+  // 取り直し（refreshPublicBoot）と、埋め込みが無いときの getPublicTrainings が共有する唯一の書き口。
+  var candidates = buildPublicTrainingCandidates_(rows, now);
+  var prev = readSnapshot_('publicTrainings', all);
+  var changed = !prev || JSON.stringify(prev.data) !== JSON.stringify(candidates);
+  if (changed) writeSnapshot_('publicTrainings', candidates, { dbModifiedAtMs: -1, buildStartedAtMs: startedAt });
+  return { candidates: candidates, changed: changed };
 }
 
 function publicTrainingFromRow_(r) {
@@ -15588,7 +15608,37 @@ function publicTrainingFromRow_(r) {
   };
 }
 
+function publicTrainingRuleFromRow_(r) {
+  // 受付中かを出すときに判定するための列（computeTrainingAvailability_ が読むものだけ）。完成品の中だけに置き、画面へは出さない。
+  // 日付は日本時間の yyyy-MM-dd にする（JSON に Date を置けないため）。読めない値はそのまま残す（判定で「確かめられない」＝受け付けない）。
+  var day = function(v) {
+    var ymd = toJstYmd_(v);
+    if (ymd) return ymd;
+    return hasTrainingDateValue_(v) ? String(v) : '';
+  };
+  return {
+    '研修状態コード': String(r['研修状態コード'] || ''),
+    '申込開始日': day(r['申込開始日']),
+    '申込締切日': day(r['申込締切日']),
+    '開催日': day(r['開催日']),
+    '定員': Number(r['定員'] || 0),
+    '申込者数': Number(r['申込者数'] || 0),
+  };
+}
 
+function buildPublicTrainingCandidates_(rows, now) {
+  // 完成品 publicTrainings の中身（docs/332 §14.3）。削除でなく、その時点で受付中か申込開始日前の研修だけを候補にする
+  // （時刻で受付中になりうるもの）。締切・開催日の経過・定員到達・下書きは時刻が進んでも戻らないので入れない
+  // （申込の取消で定員が空くなどは、取り直しが毎回正本を読むので拾える）。
+  var out = [];
+  (rows || []).forEach(function(r) {
+    if (toBoolean_(r['削除フラグ'])) return;
+    var status = computeTrainingAvailability_(r, { now: now }).applicationStatus;
+    if (status !== 'OPEN' && status !== 'NOT_STARTED') return;
+    out.push({ t: publicTrainingFromRow_(r), rule: publicTrainingRuleFromRow_(r) });
+  });
+  return out;
+}
 
 
 

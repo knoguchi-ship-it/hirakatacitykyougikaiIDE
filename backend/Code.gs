@@ -1,4 +1,4 @@
-// BUILD_INPUT_SHA256: b57e14e31a7aa956c6fb331571fd3bcd5ffa9e8e888e834b96284be2733a142b
+// BUILD_INPUT_SHA256: aec0dd468da437e8431a1aa6439226b13ec577d2cca9cce746bded38fec5ef2c
 // gas-src/00_core_env.gs — 環境（本番かどうか）・DB の ID・設定のキー。
 // build はこのフォルダの .gs を名前順につなげてから 3 つの split を作る（scripts/lib/gas-source.mjs）。
 
@@ -5417,7 +5417,27 @@ function getPublicTrainings_() {
   var result = rows.filter(function(r) {
     return !toBoolean_(r['削除フラグ']) && computeTrainingAvailability_(r).isApplicationOpen;
   }).map(function(r) { return publicTrainingFromRow_(r); });
+  // 2026-12-01（docs/332 §14.12）: 埋め込みが無いときの経路でも、読んだ T_研修 から研修の完成品を置く。
+  // 取り直しは埋め込みがあるときしか呼ばれないので、ここで置かないと埋め込みが始まらない。公開 split だけ。
+  // 書けなくても応答は変えない（完成品は次の訪問で置く）。
+  if (APP_SECURITY_BOUNDARY === 'public') {
+    try {
+      syncPublicTrainingsSnapshot_(rows, new Date(), PropertiesService.getScriptProperties().getProperties(), Date.now());
+    } catch (e) {
+      console.warn('公開の研修の完成品を置けませんでした（応答は返します）: ' + (e && e.message ? e.message : e));
+    }
+  }
   return JSON.stringify({ success: true, data: result });
+}
+
+function syncPublicTrainingsSnapshot_(rows, now, all, startedAt) {
+  // 完成品 publicTrainings を正本の行と比べ、無い・中身が違うときだけ書く（docs/332 §14.3・§14.12）。
+  // 取り直し（refreshPublicBoot）と、埋め込みが無いときの getPublicTrainings が共有する唯一の書き口。
+  var candidates = buildPublicTrainingCandidates_(rows, now);
+  var prev = readSnapshot_('publicTrainings', all);
+  var changed = !prev || JSON.stringify(prev.data) !== JSON.stringify(candidates);
+  if (changed) writeSnapshot_('publicTrainings', candidates, { dbModifiedAtMs: -1, buildStartedAtMs: startedAt });
+  return { candidates: candidates, changed: changed };
 }
 
 function publicTrainingFromRow_(r) {
@@ -5574,10 +5594,9 @@ function buildPublicBootRefresh_(knownSettingsVersion, knownTrainingsVersion, re
   r.props = all;
   var startedAt = Date.now();
   var now = new Date();
-  var candidates = buildPublicTrainingCandidates_(getRowsAsObjects_(db, 'T_研修'), now);
-  var prev = readSnapshot_('publicTrainings', all);
-  r.trainingsChanged = !prev || JSON.stringify(prev.data) !== JSON.stringify(candidates);
-  if (r.trainingsChanged) writeSnapshot_('publicTrainings', candidates, { dbModifiedAtMs: -1, buildStartedAtMs: startedAt });
+  var synced = syncPublicTrainingsSnapshot_(getRowsAsObjects_(db, 'T_研修'), now, all, startedAt);
+  var candidates = synced.candidates;
+  r.trainingsChanged = synced.changed;
   var trainings = selectOpenPublicTrainings_(candidates, now);
   var trainingsVersion = publicTrainingsVersion_(trainings);
   var rebuiltReport = {};

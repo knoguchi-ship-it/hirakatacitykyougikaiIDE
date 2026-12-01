@@ -124,7 +124,7 @@ const FNS = ['utf8ByteLength_', 'encodeSnapshotPayload_', 'decodeSnapshotPayload
   'toBoolean_', 'formatDateForApi_', 'formatTimeOnly_', 'resolveTrainingAsksMemberNumber_', 'normalizeTrainingLifecycleStatus_',
   'hasTrainingDateValue_', 'computeTrainingAvailability_',
   'publicTrainingFromRow_', 'publicTrainingRuleFromRow_', 'getPublicTrainings_', 'buildPublicTrainingCandidates_', 'selectOpenPublicTrainings_',
-  'publicTrainingsVersion_', 'sanitizePublicBootVersion_', 'buildPublicBootPayload_', 'buildPublicBootRefresh_',
+  'publicTrainingsVersion_', 'sanitizePublicBootVersion_', 'buildPublicBootPayload_', 'buildPublicBootRefresh_', 'syncPublicTrainingsSnapshot_',
   'makePdfSvgPlaceholder_', 'readStoredThumbnailDataUrl_', 'getPublicTrainingThumbnails_'];
 
 type Deps = {
@@ -236,6 +236,52 @@ test('埋め込み: 完成品が無い・片方だけ・壊れている → 何�
   seed(broken);
   for (const k of broken.deps.props.store.keys()) if (k.startsWith('SNAP:publicTrainings:')) broken.deps.props.store.set(k, '壊れた値');
   assert.equal(broken.g.boot({}), null);
+});
+
+// ── 最初の一歩（2026-12-01・docs/332 §14.12）────────────────────
+// 完成品が無い状態から、今までの経路（getPublicPortalSettings・getPublicTrainings）の後に埋め込みが始まること。
+// 以前は publicTrainings を取り直しの中だけで作り、取り直しは埋め込みがあるときしか呼ばれないので、永久に始まらなかった。
+test('最初の一歩: 完成品が無くても、今までの経路の getPublicTrainings の後は doGet が埋め込む', () => {
+  const h = harness();
+  seed(h, ['publicSettings']); // 設定の完成品は getPublicPortalSettings が置く（TRD §3.2.1）
+  assert.equal(h.g.boot({}), null, '前提: 研修の完成品が無ければ埋め込まない');
+  const resp = apiTrainings(h);
+  const report: Record<string, unknown> = {};
+  const boot = h.g.boot(report);
+  assert.ok(boot, 'getPublicTrainings の後は埋め込む');
+  assert.equal(report.reason, 'embedded');
+  assert.deepEqual(boot.trainings, resp, '埋め込みの一覧は API の応答と同じ');
+});
+
+test('最初の一歩: getPublicTrainings は中身が同じなら完成品を書き直さない', () => {
+  const h = harness();
+  apiTrainings(h);
+  const gen = genOf(h, 'publicTrainings');
+  const writes = h.deps.props.counts.setProperties;
+  apiTrainings(h);
+  assert.equal(h.deps.props.counts.setProperties, writes, '同じ中身で書いた');
+  assert.equal(genOf(h, 'publicTrainings'), gen);
+  h.deps.rows.push(trainingRow({ '研修ID': 'T2' }));
+  apiTrainings(h);
+  assert.notEqual(genOf(h, 'publicTrainings'), gen, '研修が増えたら書き直す');
+});
+
+test('最初の一歩: 完成品を書けなくても getPublicTrainings の応答は変わらない', () => {
+  const ok = harness();
+  const expected = apiTrainings(ok);
+  const h = harness();
+  h.deps.props.setProperties = () => { throw new Error('書けない'); };
+  h.deps.props.setProperty = () => { throw new Error('書けない'); };
+  assert.deepEqual(apiTrainings(h), expected);
+  assert.equal(JSON.parse(h.g.api()).success, true);
+});
+
+test('配線: 研修の完成品を比べて書く処理は 1 つ。取り直しと公開 split の getPublicTrainings だけが呼ぶ', () => {
+  const api = extractFunction('getPublicTrainings_');
+  assert.match(api, /if \(APP_SECURITY_BOUNDARY === 'public'\)[\s\S]*?syncPublicTrainingsSnapshot_\(/, '公開 split だけで置く');
+  assert.match(extractFunction('buildPublicBootRefresh_'), /syncPublicTrainingsSnapshot_\(/);
+  assert.equal(gas.split("writeSnapshot_('publicTrainings'").length - 1, 1, 'publicTrainings を書く所は 1 か所');
+  assert.match(extractFunction('syncPublicTrainingsSnapshot_'), /writeSnapshot_\('publicTrainings'/);
 });
 
 test('止めるスイッチ: PUBLIC_BOOT_DISABLED=true なら埋め込まず、プロパティ以外に触れない（理由 disabled）', () => {

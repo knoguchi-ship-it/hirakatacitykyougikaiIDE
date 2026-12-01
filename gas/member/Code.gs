@@ -1,4 +1,4 @@
-// BUILD_INPUT_SHA256: a518e5a58e9bc7106cadaf3b1a633f22b2e5ae88ef693ec343250abd7c3d37ec
+// BUILD_INPUT_SHA256: 1570510e2f866528b48bbd5158df92a0e88db3954ce47689d6b69abec777f94c
 // gas-src/00_core_env.gs — 環境（本番かどうか）・DB の ID・設定のキー。
 // build はこのフォルダの .gs を名前順につなげてから 3 つの split を作る（scripts/lib/gas-source.mjs）。
 
@@ -7894,6 +7894,7 @@ function seedScreenTextTemplates_(ss) {
 // ─── 公開ポータル API ─────────────────────────────────────────────────────────
 
 // v210: 公開ポータルの表示設定（認証不要・公開API）
+
 
 
 
