@@ -107,6 +107,7 @@ export const ACTION_TO_MENU = {
   uploadTrainingFile: 'training-manage',
   regenerateThumbnailForTraining: 'training-manage',
   setupTrainingFileFolder: 'training-manage',
+  setupLinePostAssetsFolder: 'admin-settings', // 2026-11-29 docs/337: 設定画面の LINE 投稿資材の保存先
   getTrainingManagementData: 'training-manage',
   getTrainingApplicants: 'training-manage',
   sendTrainingReminder: 'training-manage',

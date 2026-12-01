@@ -232,6 +232,8 @@ export const ADMIN_ALLOWED_ACTIONS_LIST = [
   'restoreTraining',
   'uploadTrainingFile',
   'setupTrainingFileFolder',
+  // 2026-11-29 docs/337: 公式LINE投稿の添付の保存先を公開用の共有ドライブの標準の場所に設定する
+  'setupLinePostAssetsFolder',
   'getTrainingManagementData',
   'getTrainingApplicants',
   'sendTrainingReminder',
@@ -396,6 +398,17 @@ export function injectMemberTypesPlaceholders(source, serialized) {
     '// __MEMBER_TYPES_BUILD_INJECT_END__',
     serialized,
     'MEMBER_TYPES',
+  );
+}
+
+// Drive の URL からファイル ID を取り出す処理（src/shared/driveFile.mjs・2026-11-29・docs/337 §3.5）
+export function injectDriveFilePlaceholders(source, serialized) {
+  return injectMarkerBlock(
+    source,
+    '// __DRIVE_FILE_BUILD_INJECT_START__',
+    '// __DRIVE_FILE_BUILD_INJECT_END__',
+    serialized,
+    'DRIVE_FILE',
   );
 }
 

@@ -598,7 +598,7 @@ function rehearseDriveReorgRoundTrip_APPLY() {
     steps.push({ step: name, ok: !!ok, detail: detail || '' });
     console.log('[試し] ' + (ok ? 'OK ' : 'NG ') + name + (detail ? ' ' + JSON.stringify(detail) : ''));
   };
-  var layout = driveReorgLayout_(DRIVE_REORG_TARGET_FOLDER_ID_, DRIVE_REORG_PUBLIC_DRIVE_ID_);
+  var layout = driveReorgLayout_(DRIVE_REORG_TARGET_FOLDER_ID_, PUBLIC_ASSET_DRIVE_ID_);
   var folders = driveReorgEnsureFolders_(layout, true);
   step('フォルダの構成', true, { created: folders.created });
   var stamp = Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyyyMMdd_HHmmss');
@@ -640,7 +640,7 @@ function rehearseDriveReorgRoundTrip_APPLY() {
 function setupStagingStores_APPLY() {
   assertStagingOwnerOperator_('setupStagingStores_APPLY');
   var props = PropertiesService.getScriptProperties();
-  var folders = driveReorgEnsureFolders_(driveReorgLayout_(DRIVE_REORG_TARGET_FOLDER_ID_, DRIVE_REORG_PUBLIC_DRIVE_ID_), false);
+  var folders = driveReorgEnsureFolders_(driveReorgLayout_(DRIVE_REORG_TARGET_FOLDER_ID_, PUBLIC_ASSET_DRIVE_ID_), false);
   var dbFolder = folders.ids['conf/ステージング/DB'];
   var logFolder = folders.ids['conf/ステージング/ログ'];
   if (!dbFolder || !logFolder) {

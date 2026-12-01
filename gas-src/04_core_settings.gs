@@ -276,6 +276,8 @@ function getSystemSettings_() {
     withdrawalConfirmationItems: withdrawalConfirmationItems,
     trainingFileFolderId: String(m['TRAINING_FILE_FOLDER_ID'] || '').trim(),
     claimAttachmentFolderId: String(m['CLAIM_ATTACHMENT_FOLDER_ID'] || '').trim(),
+    // 2026-11-29 docs/337: 表示だけ（保存は設定画面のボタン setupLinePostAssetsFolder だけ・updateSystemSettings_ では書かない）
+    linePostAssetsFolderId: String(m['LINE_POST_ASSETS_FOLDER_ID'] || '').trim(),
     // v265: 個人・賛助会員 入会時メール ON/OFF
     indSuppEmailEnabled: (function(){ var v = m['IND_SUPP_EMAIL_ENABLED']; return (v===''||v===null||v===undefined)?true:String(v)!=='false'; })(),
     // v265: 事業所入会・職員追加メール設定

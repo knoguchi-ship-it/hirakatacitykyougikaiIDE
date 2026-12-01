@@ -41,6 +41,7 @@ type World = {
   trainings: Record<string, string>[];
   heartbeats: number;
   notified: string[];
+  ensured: string[];
 };
 
 function load(world: World) {
@@ -66,6 +67,7 @@ function load(world: World) {
     function getSystemSettingValue_(ss, key) { return key === 'TRAINING_FILE_FOLDER_ID' ? w.setting : ''; }
     function batchUpsertSystemSettings_(ss, updates) { updates.forEach(function(u) { w.settingsWritten.push(u.value); w.setting = u.value; }); }
     function getOrCreateDatabase_() { return {}; }
+    function ensurePublicAssetFolder_(use, operator) { w.ensured.push(use + ':' + operator); w.setting = 'pub-' + use; return { folderId: 'pub-' + use }; }
     function assertTriggerOrMasterOperator_() {}
     function getRowsAsObjects_() { return w.trainings; }
     function toBoolean_(v) { return v === true || v === 'TRUE'; }
@@ -85,7 +87,7 @@ function load(world: World) {
 
 const fresh = (over: Partial<World> = {}): World => ({
   setting: '', openable: new Set(), created: [], props: new Map(), settingsWritten: [],
-  trainings: [], heartbeats: 0, notified: [], ...over,
+  trainings: [], heartbeats: 0, notified: [], ensured: [], ...over,
 });
 
 test('設定の ID で開けないときは作らずに止める（保存先を黙って替えない）', () => {
@@ -107,13 +109,18 @@ test('開ける ID ならそのフォルダを返し、何も作らない', () =
   assert.deepEqual(w.created, []);
 });
 
-test('設定画面のボタンは、開けないとき 1 つ作って T_システム設定へ保存する（次から作られない）', () => {
+test('設定画面のボタンは、マイドライブに作らず、公開用の共有ドライブの標準の場所を設定する（docs/337 §3.2）', () => {
   const w = fresh({ setting: 'gone' });
   const api = load(w);
-  assert.equal(api.setup({}).folderId, 'new-1');
-  assert.deepEqual(w.settingsWritten, ['new-1']);
-  assert.equal(api.get({}).getId(), 'new-1');
-  assert.deepEqual(w.created, ['new-1'], '2 回目以降は作らない');
+  assert.equal(api.setup({ __adminSession: { loginId: 'op@example.invalid' } }).folderId, 'pub-研修案内状');
+  assert.deepEqual(w.ensured, ['研修案内状:op@example.invalid'], '共通の部品 ensurePublicAssetFolder_ を呼ぶ');
+  assert.deepEqual(w.created, [], 'マイドライブ直下に「研修案内状」を作らない');
+  assert.equal(w.props.size, 0);
+});
+
+test('止めたときの案内は、設定画面の新しいボタンの名前を指す（画面の表記と合わせる）', () => {
+  assert.throws(() => load(fresh({ setting: 'gone' })).get({}), /公開用の共有ドライブに保存先を設定する/);
+  assert.throws(() => load(fresh()).get({}), /公開用の共有ドライブに保存先を設定する/);
 });
 
 test('定期ジョブ: 研修が 0 件・対象 0 件ならフォルダに触れず、作らず、心拍だけ残す', () => {

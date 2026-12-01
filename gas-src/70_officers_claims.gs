@@ -909,8 +909,14 @@ var CLAIM_MAX_BYTES = 10 * 1024 * 1024; // 10 MB
 function getOrCreateClaimAttachmentFolder_(ss) {
   var storedId = ss ? getSystemSettingValue_(ss, 'CLAIM_ATTACHMENT_FOLDER_ID') : '';
   if (storedId && String(storedId).trim()) {
-    try { return DriveApp.getFolderById(String(storedId).trim()); } catch (e) {
+    var opened = null;
+    try { opened = DriveApp.getFolderById(String(storedId).trim()); } catch (e) {
       Logger.log('getOrCreateClaimAttachmentFolder_: stored ID invalid, recreating. ' + e.message);
+    }
+    // 2026-11-29 docs/337 §3.6: 個人情報を含むので、公開用の共有ドライブを指していたら止める（確かめられないときも止める）
+    if (opened) {
+      assertFolderNotInPublicDrive_(opened.getId(), '請求添付ファイル');
+      return opened;
     }
   }
   var newFolder = DriveApp.getRootFolder().createFolder('請求添付ファイル');

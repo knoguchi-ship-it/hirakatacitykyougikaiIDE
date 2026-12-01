@@ -1310,14 +1310,14 @@ function ensureSystemSettingsRows_(ss) {
     }
   });
 
-  // 研修ファイル保存先フォルダID（未設定時は uploadTrainingFile_ で自動作成）
+  // 研修ファイル保存先フォルダID（未設定ならアップロードを止める。設定は設定画面のボタン・docs/337）
   if (!byKey['TRAINING_FILE_FOLDER_ID']) {
     // Script Properties に保存済みの場合は引き継ぐ
     var existingFolderId = PropertiesService.getScriptProperties().getProperty('TRAINING_FILE_FOLDER_ID') || '';
     appendRowsByHeaders_(ss, 'T_システム設定', [{
       設定キー: 'TRAINING_FILE_FOLDER_ID',
       設定値: existingFolderId,
-      説明: '研修ファイル保存先 Google Drive フォルダ ID（空の場合は初回アップロード時に自動作成）',
+      説明: '研修ファイル保存先 Google Drive フォルダ ID（公開用の共有ドライブ。空・開けないときはアップロードを止める。設定画面のボタンで設定）',
       更新日時: now,
     }]);
   }

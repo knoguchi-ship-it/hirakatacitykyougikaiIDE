@@ -1937,6 +1937,8 @@ function sendBulkMemberMail_(payload) {
     var settingsSs = SpreadsheetApp.openById(DB_SPREADSHEET_ID_FIXED);
     folderId = String(getSystemSettingValue_(settingsSs, 'BULK_MAIL_AUTO_ATTACH_FOLDER_ID') || '').trim();
     if (folderId) {
+      // 2026-11-29 docs/337 §3.6: 個人ごとの添付（個人情報）なので、公開用の共有ドライブを指していたら送らずに止める
+      assertFolderNotInPublicDrive_(folderId, '一括メールの自動添付');
       try {
         var folder = DriveApp.getFolderById(folderId);
         var fileIter = folder.getFiles();

@@ -33,6 +33,7 @@ import { canAccessMenu, canUseLinePost, canManageLinePost } from './shared/rbac-
 import { callApi, setApiPreviewRole } from './shared/api-base';
 import { callWithConnectionRetry, isConnectionGaveUp } from './shared/connectionRetry';
 import ConnectionRetryNotice from './components/ConnectionRetryNotice';
+import PublicAssetFolderSetup from './components/PublicAssetFolderSetup';
 import { EmailCard, MailCategoryPicker, MailGroupHeader, MasterOffBanner, ToggleSwitch } from './components/EmailSettingsCard';
 import type { MailCategoryKey } from './shared/mailCategories';
 import MailTemplateManager from './components/MailTemplateManager';
@@ -480,8 +481,8 @@ const App: React.FC = () => {
   const [adminAutoAuthFailed, setAdminAutoAuthFailed] = useState(false);
   const [trainingFileFolderIdInput, setTrainingFileFolderIdInput] = useState('');
   const [claimAttachmentFolderIdInput, setClaimAttachmentFolderIdInput] = useState('');
-  const [folderSetupBusy, setFolderSetupBusy] = useState(false);
-  const [folderSetupResult, setFolderSetupResult] = useState<{ folderId: string; folderUrl: string } | null>(null);
+  // 2026-11-29 docs/337: LINE 投稿資材の保存先は表示だけ（保存は設定画面のボタン）
+  const [linePostAssetsFolderId, setLinePostAssetsFolderId] = useState('');
   const [defaultBusinessStaffLimit, setDefaultBusinessStaffLimit] = useState(10);
   const [globalLimitInput, setGlobalLimitInput] = useState('10');
   const [trainingHistoryLookbackMonths, setTrainingHistoryLookbackMonths] = useState(18);
@@ -769,6 +770,7 @@ const App: React.FC = () => {
 
   const applySystemSettings = (systemSettings: SystemSettings) => {
     setTrainingFileFolderIdInput(systemSettings.trainingFileFolderId || '');
+    setLinePostAssetsFolderId(systemSettings.linePostAssetsFolderId || '');
     setClaimAttachmentFolderIdInput(systemSettings.claimAttachmentFolderId || '');
     const limit = Number(systemSettings.defaultBusinessStaffLimit || 10);
     const lookback = Number(systemSettings.trainingHistoryLookbackMonths || 18);
@@ -5679,14 +5681,14 @@ const App: React.FC = () => {
           {settingsSub === 'output' && <AdminSettingsSection
             id="settings-training-folder"
             title="研修ファイル保存先フォルダ"
-            description="研修案内PDFなどのアップロード先 Google Drive フォルダを設定します。未設定または開けないフォルダのときは、アップロードやサムネイル作成は止まります（フォルダを勝手に作りません）。下のボタンで作成・設定してください。"
+            description="研修案内PDFなどのアップロード先 Google Drive フォルダを設定します。公開リンクで共有するため、公開用の共有ドライブ（【システム】公開データ）の決まった場所に置きます。未設定または開けないフォルダのときは、アップロードやサムネイル作成は止まります（フォルダを勝手に作りません）。下のボタンで設定してください。"
             badge="Drive設定"
           >
             <div className="space-y-4 mt-2">
               <div>
                 <label htmlFor={`${uid}-training-folder`} className="block text-sm font-medium text-slate-700 mb-1">保存先フォルダ ID</label>
                 <p id={`${uid}-training-folder-hint`} className="text-xs text-slate-500 mb-2">
-                  Google Drive のフォルダURLの末尾の文字列（例: <code className="bg-slate-100 px-1 rounded">1abc...xyz</code>）を入力するか、下のボタンで作成・設定してください。
+                  通常は下のボタンで設定します。障害時などは Google Drive のフォルダURLの末尾の文字列（例: <code className="bg-slate-100 px-1 rounded">1abc...xyz</code>）を入力して「設定を保存」を押してください。
                 </p>
                 <div className="flex gap-2">
                   <input
@@ -5701,44 +5703,41 @@ const App: React.FC = () => {
                 </div>
               </div>
               <div>
-                <button
-                  type="button"
-                  disabled={folderSetupBusy}
-                  onClick={async () => {
-                    setFolderSetupBusy(true);
-                    setFolderSetupResult(null);
-                    try {
-                      const result = await callApi<{ folderId: string; folderUrl: string }>('setupTrainingFileFolder', {});
-                      setTrainingFileFolderIdInput(result.folderId);
-                      setFolderSetupResult(result);
-                      setSettingsIsDirty(true);
-                    } catch (e) {
-                      alert('フォルダ作成に失敗しました: ' + (e instanceof Error ? e.message : String(e)));
-                    } finally {
-                      setFolderSetupBusy(false);
-                    }
-                  }}
-                  className="px-4 py-2 text-sm font-medium rounded-lg bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50 transition-colors"
-                >
-                  {folderSetupBusy ? '作成中...' : 'マイドライブに「研修案内状」フォルダを作成して設定する'}
-                </button>
-                {folderSetupResult && (
-                  <div className="mt-2 rounded-lg border border-green-200 bg-green-50 px-4 py-3 text-sm">
-                    <p className="font-medium text-green-800">フォルダを作成・設定しました</p>
-                    <p className="text-green-700 mt-1">ID: <code className="bg-green-100 px-1 rounded">{folderSetupResult.folderId}</code></p>
-                    <a href={folderSetupResult.folderUrl} target="_blank" rel="noopener noreferrer" className="text-green-700 underline text-xs">
-                      Drive でフォルダを開く →
-                    </a>
-                    <p className="text-green-600 text-xs mt-1">「設定を保存」を押してIDを確定してください。</p>
-                  </div>
-                )}
-                {trainingFileFolderIdInput && !folderSetupResult && (
-                  <p className="mt-2 text-xs text-slate-500">
+                <PublicAssetFolderSetup
+                  action="setupTrainingFileFolder"
+                  label="研修ファイル"
+                  onDone={(r) => setTrainingFileFolderIdInput(r.folderId)}
+                />
+                {trainingFileFolderIdInput && (
+                  <p className="mt-2 text-xs text-slate-500 break-all">
                     設定済みフォルダID: <code className="bg-slate-100 px-1 rounded">{trainingFileFolderIdInput}</code>
                     {' '}
                     <a href={'https://drive.google.com/drive/folders/' + trainingFileFolderIdInput} target="_blank" rel="noopener noreferrer" className="text-blue-600 underline">Drive で確認 →</a>
                   </p>
                 )}
+              </div>
+
+              {/* 2026-11-29 docs/337: 公式LINE投稿の添付ファイルの保存先（公開用の共有ドライブ） */}
+              <div className="mt-6 border-t border-slate-200 pt-5">
+                <h4 className="mb-2 text-sm font-semibold text-slate-800">公式LINE投稿の添付ファイル保存先</h4>
+                <p className="mb-3 text-xs text-slate-500">
+                  LINE投稿依頼でアップロードする画像・PDFの保存先です。公開リンクで共有するため、公開用の共有ドライブに置きます。
+                  未設定または開けないフォルダのときは、アップロードは止まります（フォルダを勝手に作りません）。
+                </p>
+                <PublicAssetFolderSetup
+                  action="setupLinePostAssetsFolder"
+                  label="公式LINE投稿の添付ファイル"
+                  onDone={(r) => setLinePostAssetsFolderId(r.folderId)}
+                />
+                <p className="mt-2 text-xs text-slate-500 break-all">
+                  {linePostAssetsFolderId ? (
+                    <>
+                      設定済みフォルダID: <code className="bg-slate-100 px-1 rounded">{linePostAssetsFolderId}</code>
+                      {' '}
+                      <a href={'https://drive.google.com/drive/folders/' + linePostAssetsFolderId} target="_blank" rel="noopener noreferrer" className="text-blue-600 underline">Drive で確認 →</a>
+                    </>
+                  ) : '未設定です。上のボタンで設定してください。'}
+                </p>
               </div>
 
               {/* v296: 請求添付ファイルフォルダ */}

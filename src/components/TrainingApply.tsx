@@ -3,6 +3,7 @@ import { BookOpenIcon, CheckCircleIcon, PlusIcon, SparklesIcon } from './Icons';
 import { Member, MemberType, Training } from '../types';
 import PdfThumbnail from './PdfThumbnail';
 import PdfPreviewModal from './PdfPreviewModal';
+import DriveDownloadLink from './DriveDownloadLink';
 import { api } from '../services/api';
 import { useRevealOnChange } from '../shared/useRevealOnChange';
 import { formatTrainingDateJa } from '../shared/trainingDate.mjs';
@@ -252,6 +253,13 @@ const TrainingApply: React.FC<TrainingApplyProps> = ({ member, activeStaffId, tr
                             案内PDFを全ページ開く
                           </a>
                         )}
+                        <DriveDownloadLink
+                          url={training.guidePdfUrl}
+                          ariaLabel={`${training.title} の案内PDFをダウンロード`}
+                          className="inline-flex min-h-[44px] items-center justify-center gap-1 w-full px-2 text-xs font-medium text-primary-700 hover:bg-primary-50 hover:underline rounded-md"
+                        >
+                          案内PDFをダウンロード
+                        </DriveDownloadLink>
                       </div>
 
                       {/* 右カラム: 詳細情報 + CTA */}
@@ -485,6 +493,13 @@ const TrainingApply: React.FC<TrainingApplyProps> = ({ member, activeStaffId, tr
                       </svg>
                       全ページを別タブで開く
                     </a>
+                    <DriveDownloadLink
+                      url={selectedHistoryTraining.guidePdfUrl}
+                      ariaLabel="案内PDFをダウンロード"
+                      className="inline-flex min-h-[44px] items-center justify-center gap-1 w-full px-2 text-xs font-medium text-primary-700 hover:bg-primary-50 hover:underline rounded-md"
+                    >
+                      案内PDFをダウンロード
+                    </DriveDownloadLink>
                   </div>
                 ) : (
                   <p className="text-sm text-slate-500">この研修にはPDFが添付されていません。</p>

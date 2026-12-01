@@ -6,6 +6,7 @@ import { buildPublicTrainingApplyUrl } from '../config/publicPortal';
 import { useRevealOnChange } from '../shared/useRevealOnChange';
 import { formatTrainingDateJa } from '../shared/trainingDate.mjs';
 import { linePostNotNotifiedMessage } from '../shared/linePostNotice';
+import DriveDownloadLink from './DriveDownloadLink';
 
 // v376.39: 公式LINE投稿依頼の編集モーダルを LinePostConsole から抽出し、
 // 研修管理画面（文脈起点の作成）とコンソールで共用する（DRY）。
@@ -387,6 +388,13 @@ const LinePostEditorModal: React.FC<LinePostEditorModalProps> = ({ api, training
               <div className="flex items-center gap-2 rounded border border-slate-200 bg-slate-50 px-3 py-2">
                 <span className="text-sm">{editing.attachmentKind === 'IMAGE' ? '🖼' : '📄'} {editing.attachmentName}</span>
                 <a href={editing.attachmentUrl} target="_blank" rel="noopener noreferrer" className="text-xs text-sky-700 underline">プレビュー</a>
+                <DriveDownloadLink
+                  url={editing.attachmentUrl}
+                  ariaLabel={`${editing.attachmentName || '添付ファイル'} をダウンロード`}
+                  className="inline-flex min-h-[32px] items-center gap-1 text-xs text-sky-700 underline"
+                >
+                  ダウンロード
+                </DriveDownloadLink>
                 <button
                   type="button"
                   onClick={() => setEditing({ ...editing, attachmentUrl: '', attachmentKind: '', attachmentName: '', clearAttachment: true })}
