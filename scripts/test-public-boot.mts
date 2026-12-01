@@ -17,6 +17,8 @@ import zlib from 'node:zlib';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { readGasSource } from './lib/gas-source.mjs';
+// extractDriveFileId_ は gas-src では仮の関数で、build が src/shared/driveFile.mjs から差し込む（docs/337 §3.5）。検査も同じ実物を使う
+import { serializeDriveFileForGas } from '../src/shared/driveFile.mjs';
 import * as rules from '../src/shared/trainingRules.mjs';
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -123,7 +125,7 @@ const FNS = ['utf8ByteLength_', 'encodeSnapshotPayload_', 'decodeSnapshotPayload
   'hasTrainingDateValue_', 'computeTrainingAvailability_',
   'publicTrainingFromRow_', 'publicTrainingRuleFromRow_', 'getPublicTrainings_', 'buildPublicTrainingCandidates_', 'selectOpenPublicTrainings_',
   'publicTrainingsVersion_', 'sanitizePublicBootVersion_', 'buildPublicBootPayload_', 'buildPublicBootRefresh_',
-  'extractDriveFileId_', 'makePdfSvgPlaceholder_', 'readStoredThumbnailDataUrl_', 'getPublicTrainingThumbnails_'];
+  'makePdfSvgPlaceholder_', 'readStoredThumbnailDataUrl_', 'getPublicTrainingThumbnails_'];
 
 type Deps = {
   props: ReturnType<typeof fakeProps>;
@@ -179,6 +181,7 @@ function harness(over: Partial<Deps> = {}) {
     var jstDayStartMs_ = deps.rules.jstDayStartMs;
     var jstDayEndMs_ = deps.rules.jstDayEndMs;
     ${SNAP_VARS.map(extractVar).join('\n')}
+    ${serializeDriveFileForGas()}
     ${FNS.map(extractFunction).join('\n')}
     return { write: writeSnapshot_, read: readSnapshot_, boot: buildPublicBootPayload_, tag: embedJsonScriptTag_,
       refresh: buildPublicBootRefresh_, candidates: buildPublicTrainingCandidates_, select: selectOpenPublicTrainings_,
