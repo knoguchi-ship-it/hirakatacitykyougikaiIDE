@@ -1,7 +1,7 @@
 # 【5. データ・インターフェース定義書】
 
 枚方市介護支援専門員連絡協議会 会員システム
-版数: 2.0 ／ 初版: 2026-09-03 ／ 最終更新: 2026-11-29
+版数: 2.1 ／ 初版: 2026-09-03 ／ 最終更新: 2026-11-29
 
 > **本書の位置づけ**: **データ構造の規約と、内外のインターフェース契約**の正本。
 > 業務ルールは RD、技術構成は TRD、画面は UI/UX 定義書、作業範囲は SOW が正本であり、**本書には再掲しない**。
@@ -13,6 +13,7 @@
 
 | 版 | 日付 | 変更内容 |
 |---|---|---|
+| 2.1 | 2026-11-29 | §5.7 公開ポータルの埋め込み `window.__PUBLIC_BOOT__`・action `refreshPublicBoot`・`getPublicTrainingThumbnails` を追加。§5.3 の公開の action 数を実数（13）に直した（以前の 18 は古い値）。実装の前に更新（`docs/332` §14） |
 | 2.0 | 2026-11-29 | §13 Drive の保存先の設定（研修・LINE は公開用の共有ドライブ・開けなければ止める・機密側が公開ドライブを指したら止める）と、保存先を設定する action 2 本の契約を追加（`docs/337`） |
 | 1.9 | 2026-11-02 | 日付の区切りは日本時間と明記（受付の締切日が日本時間 13:59 に終わっていた不具合・RD BR-22） |
 | 1.8 | 2026-11-01 | 会員IDの採番を 1 始まりの 8 桁に（v376.139）。旧い例（0 始まり）を差し替え |
@@ -161,7 +162,7 @@
 
 | 境界 | 受け付ける action | 認証 |
 |---|---|---|
-| public | **18**（`PUBLIC_ALLOWED_ACTIONS`） | なし |
+| public | **13**（`PUBLIC_ALLOWED_ACTIONS`・2026-11-29） | なし |
 | member | **19**（`MEMBER_ALLOWED_ACTIONS`） | セッショントークン |
 | admin | **118**（`ADMIN_ACTION_PERMISSIONS`・2026-09-04 実測）＋ ログイン用 2（`checkAdminBySession`・`refreshAdminBoot`） | Google アカウント ＋ メニュー権限 |
 
@@ -212,6 +213,43 @@
 | 処理 | `checkAdminBySession_({ recordLogin: true })` で認証しログイン成功を記録 → マスタ → `getAdminInitData` を呼べる人だけ、完成品 `dashboard`・`settings` を DB の最終更新日時も含めて確かめて必要なら作り直し、定期ジョブの死活を評価する |
 | 出力 | `{ auth, init, initVersion, initUnchanged }`。版が `knownInitVersion` と同じなら `init: null`・`initUnchanged: true`（中身を送らない） |
 | 失敗 | 画面は 404 にせず、「最新の内容を確認できませんでした」と出す（UI/UX SCR-20） |
+
+### 5.7 公開ポータルの埋め込みと取り直し（2026-11-29・TRD §1.3.1・`docs/332` §14）
+
+公開 split の doGet は、公開プロジェクトの完成品があれば HTML の先頭に `window.__PUBLIC_BOOT__` を差し込む。画面はこれがあれば起動の API を呼ばない。
+閲覧者を確かめる処理は無く、全員に同じ中身（今の読み取り API が匿名に返しているものと同じ）。
+
+```
+{ v: 1,
+  settings: <getPublicPortalSettings の data と同じ形>,
+  trainings: <getPublicTrainings の data と同じ形（doGet の時刻で受付中に絞った後）>,
+  settingsVersion: "<publicSettings の世代>",
+  trainingsVersion: "<絞った後の研修一覧の要約値（SHA-256 の先頭 16 字）>",
+  builtAtMs: <2 つの完成品のうち古い方の作った時刻> }
+```
+
+- 研修 1 件のキーは `getPublicTrainings` の応答と同じ（申込者数・研修状態コード・項目設定 JSON の生の値は入れない。項目設定で無効の欄は空）
+- 規程は公開フラグの行だけ・`updatedBy` なし（`listRegulations_(db, true)`）。マスタは許可した 6 表・コード・名称・順だけ
+- 画面は `v` と形を確かめ、合わなければ使わず今までの API の経路で起動する。値は描画の前に 1 回だけ取り出して消す
+- 埋め込みが無い（完成品が無い・壊れている・失敗・止めるスイッチ `PUBLIC_BOOT_DISABLED`）ときも、今までの経路で動く
+
+**action `refreshPublicBoot`**（公開・読み取りのみ）
+
+| 項目 | 内容 |
+|---|---|
+| 入力 | `{ knownSettingsVersion: string, knownTrainingsVersion: string, renderedMs?: number }`。版は 64 字以内・英数と `:`・`-` だけ（違えば「知らない版」として扱う）。`renderedMs` は常時計測のログにだけ使う（0〜600000 の数値以外は捨てる）。**それ以外は無視する**（「作り直せ」の指定は受け付けない） |
+| 処理 | `T_研修` を毎回読み、候補が完成品と違うときだけ `publicTrainings` を書き直す → その時刻で受付中に絞る。`publicSettings` は TRD §3.2.1 の規則のときだけ作り直す |
+| 出力 | `{ settings, settingsVersion, trainings, trainingsVersion }`。版が画面と同じ方は `null`（中身を送らない） |
+| 失敗 | 画面は埋め込みのまま表示を続ける。`?t=` の判断を待っているときだけ「研修を確認できませんでした。再読み込みしてください。」（UI/UX SCR-02） |
+
+**action `getPublicTrainingThumbnails`**（公開・読み取りのみ・`docs/338` J4）
+
+| 項目 | 内容 |
+|---|---|
+| 入力 | なし（何を送っても無視する） |
+| 処理 | `T_研修` を 1 回読み、削除でない・受付中・案内状の項目が有効な研修の `案内状サムネイルURL` のサムネイルを読む（1 時間のキャッシュは `getFileThumbnail` と同じ）。上限 20 枚・合計約 4 MB（超えた分は入れない） |
+| 出力 | `{ thumbnails: { <案内状サムネイルURL>: <data URL> } }`（読めなかったものはプレースホルダの画像） |
+| 画面 | 研修一覧を開いたとき 1 回だけ呼ぶ。応答に無い URL（取り直しで後から増えた研修など）と、まとめ取りが失敗したときだけ 1 枚ずつの `getFileThumbnail` で取る |
 
 ## 6. 外部インターフェース
 

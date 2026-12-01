@@ -81,6 +81,7 @@ function buildMemberCode(source) {
   code = removeDisallowedActionHandlers(code, MEMBER_ALLOWED_ACTIONS_LIST);
   code = removeIfBlock(code, 'requiredPerms');
   code = removeIfBlock(code, 'adminBootRoute'); // 2026-11-15 docs/332 §13: 管理画面の初期データの埋め込みは管理 split だけ
+  code = removeIfBlock(code, 'publicBootRoute'); // 2026-11-29 docs/332 §14: 公開ポータルの埋め込みは公開 split だけ
   code = pruneUnreachableFunctionDeclarations(code, ['doGet', 'processApiRequest'], 'build-member-gas');
   code = removeTopLevelFunctionDeclarations(code, [
     'rebuildDatabaseSchema',

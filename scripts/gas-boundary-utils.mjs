@@ -156,6 +156,8 @@ export const PUBLIC_ALLOWED_ACTIONS_LIST = [
   'verifyMemberIdentityForPublic',
   'submitPublicChangeRequest',
   'checkPublicStaffMatch',
+  'refreshPublicBoot', // 2026-11-29 docs/332 §14: 埋め込みで描いた後の取り直し（読み取りのみ）
+  'getPublicTrainingThumbnails', // 2026-11-29 docs/338 J4: 研修一覧のサムネイルのまとめ取り（読み取りのみ）
 ];
 
 export const MEMBER_ALLOWED_ACTIONS_LIST = [

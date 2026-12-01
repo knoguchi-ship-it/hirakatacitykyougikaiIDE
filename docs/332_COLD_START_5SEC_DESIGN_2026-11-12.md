@@ -607,6 +607,31 @@ S3 では **公開 split の doGet で、設定と研修一覧の完成品を HT
 | Q6 | 署名付きの内部通知（C）を S3 に入れるか | **入れない**。S3 を計ってから、最初の約 3 秒が問題になるときだけ別の段で | A で研修は毎回正本を読むので、差は最初の描画だけ。受け口・秘密値の運用の費用に見合わない |
 | Q7 | 研修の正本の読みを毎回の取り直しで行うか、DB の最終更新日時の規則に揃えるか | 毎回読む | 今も毎回読んでいるので読みは増えない。規則に揃えると会員マイページの申込・事務局の公開から約 2.5 分遅れる |
 
+### 14.10 サムネイル（J4・Q8）の方式（2026-11-29・実装の前に決めた）
+
+**完成品（プロパティ）には入れず、まとめ取りの action `getPublicTrainingThumbnails` 1 回に倒した。**
+- 理由: 保存しているサムネイルは幅 800 の PNG（`generateAndSaveThumbnailForPdf_` の `=w800`・画面の pdfjs 生成も同程度）で、1 枚が数十〜数百 KB。プロパティは 1 値 9 KB・合計 400 KB（全 34 表のマスタの完成品と共有）なので、5 枚でも上限を食い潰す。小さく作り直す（O3）のは 7 回設計し直した経緯がある部分を触るので、今回はしない。
+- まとめ取りは、サーバーが `T_研修` を 1 回読んで対象を決める（削除でない・受付中・案内状の項目が有効）。画面からファイルの指定は受けない（見られるものは今の一覧と同じ）。1 枚ずつの経路と同じ 1 時間のキャッシュ（同じキー）を使う。上限 20 枚・合計約 4 MB。
+- 画面は研修一覧を開いたときに 1 回だけ呼ぶ。応答に無い URL（取り直しで後から増えた研修）とまとめ取りの失敗のときだけ、1 枚ずつの `getFileThumbnail`。拡大表示（`size=2000`）は今のまま。
+- 効果（推定）: 研修 5 件で、冷えた往復 5 本＋`T_研修` の全行読み 5 回 → 往復 1 本＋全行読み 1 回。
+
+### 14.11 実装の結果（2026-11-29・未リリース・ClaudeCode）
+
+operator の判断 Q1〜Q8 は §14.9・`docs/338` §4.1 の推奨どおりの前提で作った（本番には出していない・push / clasp なし）。
+
+- **仕様書を先に更新**（bdba55c）: TRD §1.3.1・§1.6・§3.2.1・§3.2.2・§6・API-002、データ・IF §5.3・§5.7、UI/UX SCR-01・SCR-02。データ・IF §5.3 の公開の action 数（18）は古い値だったので実数に直した（13）。
+- **検査を先に**（7b3c414）: `test:public-boot` 28 件（prerelease に追加）は、直す前のコードで 28 件とも落ちることを確かめてから実装した。サムネイルは「研修 5 件の一覧でサムネイルの API が 1 回」を画面の読み込み部品を実行して確かめる。
+- 実装（gas-src）: `buildPublicBootPayload_`（doGet・`publicBootRoute` の塊）・`buildPublicBootRefresh_`（`refreshPublicBoot`）・`buildPublicTrainingCandidates_`／`selectOpenPublicTrainings_`（出すときの時刻で絞る）・`publicTrainingFromRow_`（API と同じ 1 件の形の 1 つ）・`buildPublicPortalSettingsData_`（設定の組み立ての 1 つ）・`getPublicTrainingThumbnails_`。`perfLog_`・`sanitizePerfMs_`・取り直しの作り直し（`refreshAdminInitSnapshot_` → `refreshSnapshotIfNeeded_`）・差し込みのタグ（`embedJsonScriptTag_`）は管理と公開で共有する場所（`03_core_snapshot.gs`）へ移した。
+- 実装（画面）: `src/utils/publicBoot.ts`・`src/public-portal/{deepLinkResolve,thumbnailBatch,portalContentSettings}.ts`。取り出しは `index.tsx`（描画の前）。設定の詰め替えは `toPortalContentSettings` の 1 つ。
+- 公開の設定の表示の読み（`getPublicPortalSettings`）は CacheService 10 分から完成品 `publicSettings`（10 分）に替えた。`publicSettingsCacheKey_`・`PUBLIC_SETTINGS_CACHE_TTL_SECONDS_` は使わなくなったので外し、既存の検査 3 本（`test:settings-cache`・`test:master-options`・`test:screen-text-templates`）を意図した変更として更新した。
+
+**設計から変えた点**
+1. **取り直し（`refreshPublicBoot`）は自動再試行を通さず 1 回だけ呼ぶ**（§14.5 は「`callWithConnectionRetry` は使う」だった）。2026-11-29 の実測で公開の冷えた API 待ちが 25 秒あり、取り直しは設定の作り直しを含むので 15 秒を超えうる。再試行で同じ取り直しを重ねると、作り直しと書き込みが重なる（§10.6 F4 と同じ問題）。画面は埋め込みで既に出ているので、失敗しても埋め込みのまま表示を続ける。`?t=` を待っているときだけ 45 秒で「研修を確認できませんでした」と出す（呼び出しは打ち切らない）。`test:public-boot` が「自動再試行に包んでいない・呼ぶ所は 1 か所」を確かめる。
+2. 完成品 `publicTrainings` の候補は「その時点で受付中か申込開始日前」だけにした（§14.2 の「削除でない・公開状態・開催日の当日を過ぎていない」より狭い）。締切・開催日の経過・定員到達・下書き・日付を確かめられないものは、時刻が進んでも受付中に戻らないため。定員が空いたなどは、取り直しが毎回正本を読むので拾える。
+3. 日付は完成品の中で日本時間の `yyyy-MM-dd` にして持つ（JSON に Date を置けない）。読めない値はそのまま残し、出すときの判定で「確かめられない」＝出さない（fail-closed を保つ）。
+
+**未確認（リリース後・すべて推定）**: 冷えた状態の実測（見込み 3.2〜3.7 秒）、公開の doGet の応答の `Cache-Control`、公開プロジェクトのプロパティの合計（設定・研修の候補を足しても 400 KB に収まるか）、`test:responsive`・`test:a11y`（本番を叩くので実行していない）、まとめ取りの応答の大きさ（サムネイル 5 枚で数百 KB〜1 MB の見込み）。
+
 ## 15. 応用技 O1: 予熱（keep-warm）の設計（下書き・2026-11-29・ClaudeCode）
 
 > `docs/338` §2.3 の O1。**効くかは計るまで分からない**ので、1 日試して効いた分だけ残す（判断 Q9）。

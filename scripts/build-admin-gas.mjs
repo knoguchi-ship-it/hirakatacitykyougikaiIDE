@@ -95,6 +95,7 @@ function buildAdminCode(source) {
     ...ADMIN_ALLOWED_ACTIONS_LIST,
   ]);
   code = removeIfBlock(code, "isMemberAction && !LOGIN_ONLY_MEMBER_ACTIONS[action]");
+  code = removeIfBlock(code, 'publicBootRoute'); // 2026-11-29 docs/332 §14: 公開ポータルの埋め込みは公開 split だけ
   // v376.18: seed（保持する根）と assertAllowed（許可 whitelist）は同一集合なので
   // gas-boundary-utils.mjs の ADMIN_TOP_LEVEL_FUNCTIONS に単一情報源化した。
   code = pruneUnreachableFunctionDeclarations(code, ADMIN_TOP_LEVEL_FUNCTIONS, 'build-admin-gas');

@@ -1,4 +1,4 @@
-// BUILD_INPUT_SHA256: 9f930972caa9f7e4f0bae5daa61c2410e847a74c54090ddd77339cba74e6d9e9
+// BUILD_INPUT_SHA256: 6d8f371de9fd9673057e4cab725c2a283f5140ee382ef52e945dbb5b901cff34
 // gas-src/00_core_env.gs — 環境（本番かどうか）・DB の ID・設定のキー。
 // build はこのフォルダの .gs を名前順につなげてから 3 つの split を作る（scripts/lib/gas-source.mjs）。
 
@@ -2438,6 +2438,7 @@ var SNAPSHOT_MAX_AGE_MASTERS_MS_ = 10 * 60 * 1000;
 var SNAPSHOT_MAX_AGE_MASTERS_ADMIN_MS_ = 60 * 60 * 1000;
 var SNAPSHOT_MAX_AGE_SETTINGS_MS_ = 60 * 60 * 1000;
 var SNAPSHOT_MAX_AGE_DASHBOARD_MS_ = 60 * 60 * 1000;
+var SNAPSHOT_MAX_AGE_PUBLIC_SETTINGS_MS_ = 10 * 60 * 1000; // 公開ポータルの設定は最大 10 分遅れてよい（operator 了承 2026-11-12・docs/332 §14）
 
 // 2026-11-15 docs/332 §13.9 A: マスタの完成品の上限。管理はトリガーが DB の最終更新日時で直接編集も拾うので 60 分。
 // 公開・会員はトリガーが無く書き込みを知らないので 10 分。トリガーと表示の読みの両方がここを使う
@@ -2568,6 +2569,55 @@ function getOrBuildSnapshot_(name, maxAgeMs, buildFn) {
   var data = buildFn();
   writeSnapshot_(name, data, { dbModifiedAtMs: dbModified === null ? -1 : dbModified, buildStartedAtMs: startedAt });
   return data;
+}
+
+function refreshSnapshotIfNeeded_(name, maxAgeMs, buildFn, all, dbModifiedMs, report) {
+  // 表示の後の取り直し用（管理と公開の取り直しの action が共有する。説明は関数の中に置く: 外のコメントは別の split の生成物に残る）。
+  // DB の最終更新日時も含めて確かめ（snapshotNeedsRebuild_）、必要なときだけ作り直して置く
+  var snap = readSnapshot_(name, all);
+  if (!snapshotNeedsRebuild_(snap, dbModifiedMs, Date.now(), maxAgeMs)) return snap;
+  if (report) (report.rebuilt = report.rebuilt || []).push(name);
+  var startedAt = Date.now();
+  var data = buildFn();
+  var saved = writeSnapshot_(name, data, { dbModifiedAtMs: dbModifiedMs === null ? -1 : dbModifiedMs, buildStartedAtMs: startedAt });
+  if (saved) {
+    var again = readSnapshot_(name, PropertiesService.getScriptProperties().getProperties());
+    if (again) return again;
+  }
+  // 置けなかった: 作った中身で答える。版は毎回違う値にして、画面に必ず差し替えさせる
+  return { data: data, gen: 'unsaved-' + startedAt, builtAtMs: Date.now(), dbModifiedAtMs: dbModifiedMs === null ? -1 : dbModifiedMs, stale: false };
+}
+
+// doGet の埋め込み（管理・公開）が共有する。グローバル名は呼ぶ側が渡す（公開の生成物に管理の名前を出さない）。
+function embedJsonScriptTag_(globalName, payload) {
+  // HTML の先頭に差し込む <script>。< と U+2028・U+2029 を逃がす（</script> で HTML を、行区切りで JS を壊させない）
+  // ※ build pruner の罠で正規表現リテラルは使わない（MEMORY: build_pruner_regex_action_traps）
+  // ※ U+2028・U+2029 をソースにそのまま書かない（Apps Script の構文解析が ILLEGAL で拒否する・2026-11-15 push 失敗）
+  var json = JSON.stringify(payload)
+    .split('<').join('\\u003c')
+    .split(String.fromCharCode(0x2028)).join('\\u2028')
+    .split(String.fromCharCode(0x2029)).join('\\u2029');
+  return '<script>window.' + globalName + '=' + json + ';</script>';
+}
+
+function perfLog_(props, event, fields) {
+  // 常時計測（docs/332 §13.11・§14.5・TRD §6）: 起動の速さを毎回 Cloud Logging に 1 行の JSON で残す。時間・件数・真偽だけ（個人情報は入れない）。
+  // スクリプトプロパティ PERF_LOG_DISABLED が true なら出さない。props（読んだプロパティの一覧）が無ければ自分で 1 件だけ読む
+  try {
+    var disabled = props ? props.PERF_LOG_DISABLED : PropertiesService.getScriptProperties().getProperty('PERF_LOG_DISABLED');
+    if (String(disabled || '') === 'true') return;
+    var rec = { event: String(event) };
+    Object.keys(fields || {}).forEach(function(k) { rec[k] = fields[k]; });
+    console.log('[perf] ' + JSON.stringify(rec));
+  } catch (e) {
+    // 計測の失敗で本来の処理を止めない
+  }
+}
+
+function sanitizePerfMs_(v) {
+  // 画面から届く計時は数値で 0〜10 分のものだけ使う（任意の値をログに残さない）
+  if (typeof v !== 'number' || !isFinite(v) || v < 0 || v > 600000) return null;
+  return Math.round(v);
 }
 // gas-src/04_core_settings.gs — システム設定・マスタの選択肢・設定のキャッシュ。
 // build はこのフォルダの .gs を名前順につなげてから 3 つの split を作る（scripts/lib/gas-source.mjs）。
@@ -3550,17 +3600,16 @@ function invalidateMasterOptionsCache_() {
 // 判断のための読み（getSystemSettings_：保存の競合確認・保存後の応答）は常に正本を読む。キャッシュするのは画面に出す読みだけ。
 var SETTINGS_CACHE_MAX_CHARS_ = 30720; // 上限 90 KB ÷ 3（UTF-8 の日本語 1 文字は最大 3 バイト）
 var ADMIN_SETTINGS_CACHE_TTL_SECONDS_ = 300;
-var PUBLIC_SETTINGS_CACHE_TTL_SECONDS_ = 600; // operator 了承（2026-11-12）: 公開ポータルは最大 10 分遅れてよい
 
 function adminSettingsCacheKey_() { return 'settings_admin_v1:' + DB_SCHEMA_VERSION; }
-function publicSettingsCacheKey_() { return 'settings_public_v1:' + DB_SCHEMA_VERSION; }
 
 // キャッシュにあればそれを、無ければ作って入れて返す。上限を超えうる値は入れずに警告する（黙って毎回作り直さない）。
 
-// 設定の源（T_システム設定・M_*・T_画面文テンプレート）を書き換えたら呼ぶ。このプロジェクトの管理と公開の両方を捨てる。
+// 設定の源（T_システム設定・M_*・T_画面文テンプレート）を書き換えたら呼ぶ。管理の設定のキャッシュを捨て、完成品に古い印を付ける。
+// 公開ポータルの設定は公開プロジェクトの完成品 publicSettings（別プロジェクトのプロパティ）で、DB の最終更新日時と経過時間で追いつく（docs/332 §14）。
 function invalidateSettingsCache_() {
   try {
-    CacheService.getScriptCache().removeAll([adminSettingsCacheKey_(), publicSettingsCacheKey_()]);
+    CacheService.getScriptCache().removeAll([adminSettingsCacheKey_()]);
   } catch (e) {}
   markSnapshotStale_('settings'); // docs/332 S1
 }
@@ -3837,6 +3886,10 @@ function doGet(e) {
     }
   }
 
+  // 2026-11-29 docs/332 §14・TRD §1.3.1: 公開ポータルは完成品（設定・研修の候補）を読むだけで埋め込む（API 0 本で描く）。
+  // 管理・会員の build はこの塊ごと削る（removeIfBlock 'publicBootRoute'）。失敗しても今までの API の経路で起動する。
+  var publicBootRoute = APP_SECURITY_BOUNDARY === 'public';
+  
   // docs/248 M1 是正（2026-07-05）: ALLOWALL は第三者サイト埋込を想定する公開ポータルのみ。
   // member/admin は clickjacking/UI redressing 面を閉じるため DEFAULT（外部 frame 埋込拒否）。
   var xframeMode = route.file === 'index_public'
@@ -4884,6 +4937,11 @@ function processApiRequest(action, payload) {
       return JSON.stringify({ success: true, data: getFileThumbnail_(parsedPayload) });
     }
 
+
+    // 2026-11-29 docs/332 §14・データ・IF §5.7: doGet の埋め込みで描いた後に 1 回だけ。読み取りのみ。
+    // 受け取るのは画面が持つ版と計時だけ（「作り直せ」の指定は受けない）
+
+    // 2026-11-29 docs/338 J4: 研修一覧のサムネイルを 1 回でまとめて返す。対象はサーバーが決め、画面からの指定は受けない
 
 
 
@@ -7254,14 +7312,8 @@ function buildAdminBootPayload_(report) {
 }
 
 function adminBootScriptTag_(payload) {
-  // HTML の先頭に差し込む <script>。< と U+2028・U+2029 を逃がす（</script> で HTML を、行区切りで JS を壊させない）
-  // ※ build pruner の罠で正規表現リテラルは使わない（MEMORY: build_pruner_regex_action_traps）
-  // ※ U+2028・U+2029 をソースにそのまま書かない（Apps Script の構文解析が ILLEGAL で拒否する・2026-11-15 push 失敗）
-  var json = JSON.stringify(payload)
-    .split('<').join('\\u003c')
-    .split(String.fromCharCode(0x2028)).join('\\u2028')
-    .split(String.fromCharCode(0x2029)).join('\\u2029');
-  return '<script>window.__ADMIN_BOOT__=' + json + ';</script>';
+  // 差し込みの作り（< と U+2028・U+2029 を逃がす）は公開と共有する embedJsonScriptTag_ の 1 つ
+  return embedJsonScriptTag_('__ADMIN_BOOT__', payload);
 }
 
 function adminInitFromSnapshots_(dash, settings, session) {
@@ -7276,42 +7328,6 @@ function adminInitFromSnapshots_(dash, settings, session) {
 
 function adminInitVersion_(dash, settings) {
   return String(dash.gen) + ':' + String(settings.gen);
-}
-
-function perfLog_(props, event, fields) {
-  // 常時計測（docs/332 §13.11・TRD §6）: 起動の速さを毎回 Cloud Logging に 1 行の JSON で残す。時間・件数・真偽だけ（個人情報は入れない）。
-  // スクリプトプロパティ PERF_LOG_DISABLED が true なら出さない。props（読んだプロパティの一覧）が無ければ自分で 1 件だけ読む
-  try {
-    var disabled = props ? props.PERF_LOG_DISABLED : PropertiesService.getScriptProperties().getProperty('PERF_LOG_DISABLED');
-    if (String(disabled || '') === 'true') return;
-    var rec = { event: String(event) };
-    Object.keys(fields || {}).forEach(function(k) { rec[k] = fields[k]; });
-    console.log('[perf] ' + JSON.stringify(rec));
-  } catch (e) {
-    // 計測の失敗で本来の処理を止めない
-  }
-}
-
-function sanitizePerfMs_(v) {
-  // 画面から届く計時は数値で 0〜10 分のものだけ使う（任意の値をログに残さない）
-  if (typeof v !== 'number' || !isFinite(v) || v < 0 || v > 600000) return null;
-  return Math.round(v);
-}
-
-function refreshAdminInitSnapshot_(name, maxAgeMs, buildFn, all, dbModifiedMs, report) {
-  // 表示の後の取り直し用。DB の最終更新日時も含めて確かめ（snapshotNeedsRebuild_）、必要なときだけ作り直して置く
-  var snap = readSnapshot_(name, all);
-  if (!snapshotNeedsRebuild_(snap, dbModifiedMs, Date.now(), maxAgeMs)) return snap;
-  if (report) (report.rebuilt = report.rebuilt || []).push(name);
-  var startedAt = Date.now();
-  var data = buildFn();
-  var saved = writeSnapshot_(name, data, { dbModifiedAtMs: dbModifiedMs === null ? -1 : dbModifiedMs, buildStartedAtMs: startedAt });
-  if (saved) {
-    var again = readSnapshot_(name, PropertiesService.getScriptProperties().getProperties());
-    if (again) return again;
-  }
-  // 置けなかった: 作った中身で答える。版は毎回違う値にして、画面に必ず差し替えさせる
-  return { data: data, gen: 'unsaved-' + startedAt, builtAtMs: Date.now(), dbModifiedAtMs: dbModifiedMs === null ? -1 : dbModifiedMs, stale: false };
 }
 
 function buildAdminBootRefresh_(session, knownInitVersion, report) {
@@ -7330,8 +7346,8 @@ function buildAdminBootRefresh_(session, knownInitVersion, report) {
   var r = report || {};
   r.props = all;
   r.rebuilt = r.rebuilt || [];
-  var dash = refreshAdminInitSnapshot_('dashboard', SNAPSHOT_MAX_AGE_DASHBOARD_MS_, buildDashboardSnapshotData_, all, dbModified, r);
-  var settings = refreshAdminInitSnapshot_('settings', SNAPSHOT_MAX_AGE_SETTINGS_MS_, function() { return getSystemSettings_(); }, all, dbModified, r);
+  var dash = refreshSnapshotIfNeeded_('dashboard', SNAPSHOT_MAX_AGE_DASHBOARD_MS_, buildDashboardSnapshotData_, all, dbModified, r);
+  var settings = refreshSnapshotIfNeeded_('settings', SNAPSHOT_MAX_AGE_SETTINGS_MS_, function() { return getSystemSettings_(); }, all, dbModified, r);
   // 2026-09-27: 定期ジョブの死活は人が開く経路で評価する（getAdminInitData と同じ）
   try { reportOverdueScheduledJobs_(); } catch (jobErr) {
     console.warn('定期ジョブの死活を評価できませんでした: ' + (jobErr && jobErr.message ? jobErr.message : jobErr));
@@ -14812,24 +14828,37 @@ function getFileThumbnail_(payload) {
     }
   }
 
+  return { thumbnail: readStoredThumbnailDataUrl_(fileId) };
+}
+
+function readStoredThumbnailDataUrl_(fileId) {
+  // 保存済みのサムネイル PNG（T_研修.案内状サムネイルURL）を data URL で返す。1 時間のキャッシュつき。
+  // 1 枚ずつの取得と、公開の一覧のまとめ取りが共有する（キャッシュのキーも同じ。説明は関数の中に置く: 外のコメントは別の split に残る）。
+  // 呼び出し側で、そのファイルを出してよいか（研修に登録済みか）を確かめてから呼ぶこと。
+  var cache = null;
+  var cacheKey = 'thumb_v358_' + fileId + '_s0';
+  try {
+    cache = CacheService.getScriptCache();
+    var cached = cache.get(cacheKey);
+    if (cached) return cached;
+  } catch (e1) {}
   try {
     var file = DriveApp.getFileById(fileId);
     var blob = file.getBlob();
     var contentType = blob.getContentType() || '';
     if (contentType.indexOf('image/') !== 0) {
       // 受け取ったのが PNG ではなく PDF だった等の異常系
-      Logger.log('getFileThumbnail_: not an image fileId=' + fileId + ' ct=' + contentType);
-      return { thumbnail: makePdfSvgPlaceholder_(file.getName()) };
+      Logger.log('readStoredThumbnailDataUrl_: not an image fileId=' + fileId + ' ct=' + contentType);
+      return makePdfSvgPlaceholder_(file.getName());
     }
-    var base64 = Utilities.base64Encode(blob.getBytes());
-    var dataUrl = 'data:' + contentType + ';base64,' + base64;
-    if (dataUrl.length < 95 * 1024) {
+    var dataUrl = 'data:' + contentType + ';base64,' + Utilities.base64Encode(blob.getBytes());
+    if (cache && dataUrl.length < 95 * 1024) {
       try { cache.put(cacheKey, dataUrl, 3600); } catch (e2) {}
     }
-    return { thumbnail: dataUrl };
+    return dataUrl;
   } catch (e) {
-    Logger.log('getFileThumbnail_: error fileId=' + fileId + ' msg=' + e.message);
-    return { thumbnail: makePdfSvgPlaceholder_('PDF') };
+    Logger.log('readStoredThumbnailDataUrl_: error fileId=' + fileId + ' msg=' + (e && e.message ? e.message : e));
+    return makePdfSvgPlaceholder_('PDF');
   }
 }
 
@@ -15295,7 +15324,12 @@ function assertPublicPortalIntakeOpen_(ss, kind) {
 
 // v210: 公開ポータルの表示設定（認証不要・公開API）
 function getPublicPortalSettings_() {
-  var db = SpreadsheetApp.openById(DB_SPREADSHEET_ID_FIXED);
+  return JSON.stringify({ success: true, data: buildPublicPortalSettingsData_(SpreadsheetApp.openById(DB_SPREADSHEET_ID_FIXED)) });
+}
+
+function buildPublicPortalSettingsData_(db) {
+  // 公開ポータルの設定の組み立ては、この 1 つだけ（API・完成品 publicSettings・doGet の埋め込みが同じものを使う・docs/332 §14）。
+  // 規程は listRegulations_(db, true)（公開フラグの行だけ・updatedBy を消す）、マスタは許可した表だけを通す。
   var map = getSystemSettingMap_(db);
   apiProfileMark_('publicSettings.map');
   var trainingMenuEnabledRaw = map['PUBLIC_PORTAL_TRAINING_MENU_ENABLED'];
@@ -15404,9 +15438,7 @@ function getPublicPortalSettings_() {
     ? MEMBERSHIP_FEE_DEFAULTS.publicVisible
     : String(ppMembershipFeeVisibleRaw) !== 'false';
   var ppMembershipFeeNote = map['MEMBERSHIP_FEE_NOTE'] == null ? MEMBERSHIP_FEE_DEFAULTS.note : String(map['MEMBERSHIP_FEE_NOTE']);
-  return JSON.stringify({
-    success: true,
-    data: {
+  return {
       regulations: ppRegulations,
       memberTypes: ppMemberTypes,
       masters: masterOptionsForClient_(db, 'PUBLIC'),
@@ -15459,8 +15491,7 @@ function getPublicPortalSettings_() {
       withdrawalDescription: ppWithdrawalDescription,
       withdrawalCtaLabel: ppWithdrawalCtaLabel,
       withdrawalConfirmationItems: ppWithdrawalConfirmationItems,
-    }
-  });
+  };
 }
 
 function getPublicTrainings_() {
@@ -15469,43 +15500,60 @@ function getPublicTrainings_() {
   var rows = getRowsAsObjectsFromSheet_(sheet);
   var result = rows.filter(function(r) {
     return !toBoolean_(r['削除フラグ']) && computeTrainingAvailability_(r).isApplicationOpen;
-  }).map(function(r) {
-    // 2026-10-13: 項目設定で「無効」にした項目は返さない。以前は画面が隠すだけで、講師名・内容・
-    // 使っていない方の問合せ先（電話・メール）まで応答に入っていた。項目設定JSON も丸ごと返していた。
-    var opts = {};
-    try { opts = JSON.parse(String(r['項目設定JSON'] || '') || '{}') || {}; } catch (e) { opts = {}; }
-    var fc = (opts.fieldConfig && typeof opts.fieldConfig === 'object') ? opts.fieldConfig : {};
-    var on = function(key) { return fc[key] !== false; };
-    var publicOptions = {
-      fieldConfig: fc,
-      inquiryPerson: String(opts.inquiryPerson || ''),
-      inquiryContactType: String(opts.inquiryContactType || ''),
-      inquiryContactValue: String(opts.inquiryContactValue || ''),
-    };
-    return {
-      id: String(r['研修ID'] || ''),
-      name: String(r['研修名'] || ''),
-      date: formatDateForApi_(r['開催日']),
-      endTime: formatTimeOnly_(r['開催終了時刻']),
-      capacity: Number(r['定員'] || 0),
-      location: String(r['開催場所'] || ''),
-      summary: String(r['研修概要'] || ''),
-      content: on('description') ? String(r['研修内容'] || '') : '',
-      cost: on('fees') ? String(r['費用JSON'] || '') : '',
-      startDate: on('applicationOpenDate') ? formatDateForApi_(r['申込開始日']) : '',
-      endDate: on('applicationCloseDate') ? formatDateForApi_(r['申込締切日']) : '',
-      instructor: on('instructor') ? String(r['講師'] || '') : '',
-      fileUrl: on('guidePdfUrl') ? String(r['案内状URL'] || '') : '',
-      thumbnailUrl: on('guidePdfUrl') ? String(r['案内状サムネイルURL'] || '') : '',
-      applicationUrl: on('applicationUrl') ? String(r['申込URL'] || '') : '', // v376.30: 外部申込フォーム URL
-      organizer: String(r['主催者'] || ''),
-      fieldConfig: JSON.stringify(publicOptions),
-      // BR-21: 申込フォームに介護支援専門員番号の欄を出すか
-      askMemberNumber: resolveTrainingAsksMemberNumber_(r),
-    };
-  });
+  }).map(function(r) { return publicTrainingFromRow_(r); });
   return JSON.stringify({ success: true, data: result });
 }
+
+function publicTrainingFromRow_(r) {
+  // 公開ポータルへ出す研修 1 件の形（API・完成品 publicTrainings・doGet の埋め込みが同じものを使う・docs/332 §14）。
+  // 2026-10-13: 項目設定で「無効」にした項目は返さない。以前は画面が隠すだけで、講師名・内容・
+  // 使っていない方の問合せ先（電話・メール）まで応答に入っていた。項目設定JSON も丸ごと返していた。
+  // 申込者数・研修状態コードは出さない（受付中かはサーバーが判定済み）。
+  var opts = {};
+  try { opts = JSON.parse(String(r['項目設定JSON'] || '') || '{}') || {}; } catch (e) { opts = {}; }
+  var fc = (opts.fieldConfig && typeof opts.fieldConfig === 'object') ? opts.fieldConfig : {};
+  var on = function(key) { return fc[key] !== false; };
+  var publicOptions = {
+    fieldConfig: fc,
+    inquiryPerson: String(opts.inquiryPerson || ''),
+    inquiryContactType: String(opts.inquiryContactType || ''),
+    inquiryContactValue: String(opts.inquiryContactValue || ''),
+  };
+  return {
+    id: String(r['研修ID'] || ''),
+    name: String(r['研修名'] || ''),
+    date: formatDateForApi_(r['開催日']),
+    endTime: formatTimeOnly_(r['開催終了時刻']),
+    capacity: Number(r['定員'] || 0),
+    location: String(r['開催場所'] || ''),
+    summary: String(r['研修概要'] || ''),
+    content: on('description') ? String(r['研修内容'] || '') : '',
+    cost: on('fees') ? String(r['費用JSON'] || '') : '',
+    startDate: on('applicationOpenDate') ? formatDateForApi_(r['申込開始日']) : '',
+    endDate: on('applicationCloseDate') ? formatDateForApi_(r['申込締切日']) : '',
+    instructor: on('instructor') ? String(r['講師'] || '') : '',
+    fileUrl: on('guidePdfUrl') ? String(r['案内状URL'] || '') : '',
+    thumbnailUrl: on('guidePdfUrl') ? String(r['案内状サムネイルURL'] || '') : '',
+    applicationUrl: on('applicationUrl') ? String(r['申込URL'] || '') : '', // v376.30: 外部申込フォーム URL
+    organizer: String(r['主催者'] || ''),
+    fieldConfig: JSON.stringify(publicOptions),
+    // BR-21: 申込フォームに介護支援専門員番号の欄を出すか
+    askMemberNumber: resolveTrainingAsksMemberNumber_(r),
+  };
+}
+
+
+
+
+
+
+var PUBLIC_BOOT_FORMAT_ = 1;
+
+
+
+var PUBLIC_THUMBNAIL_BATCH_MAX_COUNT_ = 20;
+var PUBLIC_THUMBNAIL_BATCH_MAX_CHARS_ = 4 * 1024 * 1024;
+
 
 // 研修の申込方法: 'none'（申込URL トグル無効＝閲覧のみ）/ 'external'（URL あり）/ 'internal'（URL 空）。
 // 画面の resolveApplyCta（src/shared/trainingOptions.ts）と同じ規則。項目設定JSON が読めなければ既定（有効）。

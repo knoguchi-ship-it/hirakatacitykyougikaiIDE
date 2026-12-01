@@ -285,14 +285,8 @@ function buildAdminBootPayload_(report) {
 }
 
 function adminBootScriptTag_(payload) {
-  // HTML の先頭に差し込む <script>。< と U+2028・U+2029 を逃がす（</script> で HTML を、行区切りで JS を壊させない）
-  // ※ build pruner の罠で正規表現リテラルは使わない（MEMORY: build_pruner_regex_action_traps）
-  // ※ U+2028・U+2029 をソースにそのまま書かない（Apps Script の構文解析が ILLEGAL で拒否する・2026-11-15 push 失敗）
-  var json = JSON.stringify(payload)
-    .split('<').join('\\u003c')
-    .split(String.fromCharCode(0x2028)).join('\\u2028')
-    .split(String.fromCharCode(0x2029)).join('\\u2029');
-  return '<script>window.__ADMIN_BOOT__=' + json + ';</script>';
+  // 差し込みの作り（< と U+2028・U+2029 を逃がす）は公開と共有する embedJsonScriptTag_ の 1 つ
+  return embedJsonScriptTag_('__ADMIN_BOOT__', payload);
 }
 
 function adminInitFromSnapshots_(dash, settings, session) {
@@ -307,42 +301,6 @@ function adminInitFromSnapshots_(dash, settings, session) {
 
 function adminInitVersion_(dash, settings) {
   return String(dash.gen) + ':' + String(settings.gen);
-}
-
-function perfLog_(props, event, fields) {
-  // 常時計測（docs/332 §13.11・TRD §6）: 起動の速さを毎回 Cloud Logging に 1 行の JSON で残す。時間・件数・真偽だけ（個人情報は入れない）。
-  // スクリプトプロパティ PERF_LOG_DISABLED が true なら出さない。props（読んだプロパティの一覧）が無ければ自分で 1 件だけ読む
-  try {
-    var disabled = props ? props.PERF_LOG_DISABLED : PropertiesService.getScriptProperties().getProperty('PERF_LOG_DISABLED');
-    if (String(disabled || '') === 'true') return;
-    var rec = { event: String(event) };
-    Object.keys(fields || {}).forEach(function(k) { rec[k] = fields[k]; });
-    console.log('[perf] ' + JSON.stringify(rec));
-  } catch (e) {
-    // 計測の失敗で本来の処理を止めない
-  }
-}
-
-function sanitizePerfMs_(v) {
-  // 画面から届く計時は数値で 0〜10 分のものだけ使う（任意の値をログに残さない）
-  if (typeof v !== 'number' || !isFinite(v) || v < 0 || v > 600000) return null;
-  return Math.round(v);
-}
-
-function refreshAdminInitSnapshot_(name, maxAgeMs, buildFn, all, dbModifiedMs, report) {
-  // 表示の後の取り直し用。DB の最終更新日時も含めて確かめ（snapshotNeedsRebuild_）、必要なときだけ作り直して置く
-  var snap = readSnapshot_(name, all);
-  if (!snapshotNeedsRebuild_(snap, dbModifiedMs, Date.now(), maxAgeMs)) return snap;
-  if (report) (report.rebuilt = report.rebuilt || []).push(name);
-  var startedAt = Date.now();
-  var data = buildFn();
-  var saved = writeSnapshot_(name, data, { dbModifiedAtMs: dbModifiedMs === null ? -1 : dbModifiedMs, buildStartedAtMs: startedAt });
-  if (saved) {
-    var again = readSnapshot_(name, PropertiesService.getScriptProperties().getProperties());
-    if (again) return again;
-  }
-  // 置けなかった: 作った中身で答える。版は毎回違う値にして、画面に必ず差し替えさせる
-  return { data: data, gen: 'unsaved-' + startedAt, builtAtMs: Date.now(), dbModifiedAtMs: dbModifiedMs === null ? -1 : dbModifiedMs, stale: false };
 }
 
 function buildAdminBootRefresh_(session, knownInitVersion, report) {
@@ -361,8 +319,8 @@ function buildAdminBootRefresh_(session, knownInitVersion, report) {
   var r = report || {};
   r.props = all;
   r.rebuilt = r.rebuilt || [];
-  var dash = refreshAdminInitSnapshot_('dashboard', SNAPSHOT_MAX_AGE_DASHBOARD_MS_, buildDashboardSnapshotData_, all, dbModified, r);
-  var settings = refreshAdminInitSnapshot_('settings', SNAPSHOT_MAX_AGE_SETTINGS_MS_, function() { return getSystemSettings_(); }, all, dbModified, r);
+  var dash = refreshSnapshotIfNeeded_('dashboard', SNAPSHOT_MAX_AGE_DASHBOARD_MS_, buildDashboardSnapshotData_, all, dbModified, r);
+  var settings = refreshSnapshotIfNeeded_('settings', SNAPSHOT_MAX_AGE_SETTINGS_MS_, function() { return getSystemSettings_(); }, all, dbModified, r);
   // 2026-09-27: 定期ジョブの死活は人が開く経路で評価する（getAdminInitData と同じ）
   try { reportOverdueScheduledJobs_(); } catch (jobErr) {
     console.warn('定期ジョブの死活を評価できませんでした: ' + (jobErr && jobErr.message ? jobErr.message : jobErr));

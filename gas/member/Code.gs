@@ -1,4 +1,4 @@
-// BUILD_INPUT_SHA256: 3d13de39e32ea8064acb16f1b9a368b33c0dff88ebcd947d828e4bfeef67cec2
+// BUILD_INPUT_SHA256: 9d1bddce1cf4b5d32faf904cf71333c2853249dd187818b8e3f8f719aaa473d0
 // gas-src/00_core_env.gs — 環境（本番かどうか）・DB の ID・設定のキー。
 // build はこのフォルダの .gs を名前順につなげてから 3 つの split を作る（scripts/lib/gas-source.mjs）。
 
@@ -2063,6 +2063,7 @@ var SNAPSHOT_MAX_AGE_MASTERS_MS_ = 10 * 60 * 1000;
 var SNAPSHOT_MAX_AGE_MASTERS_ADMIN_MS_ = 60 * 60 * 1000;
 var SNAPSHOT_MAX_AGE_SETTINGS_MS_ = 60 * 60 * 1000;
 var SNAPSHOT_MAX_AGE_DASHBOARD_MS_ = 60 * 60 * 1000;
+var SNAPSHOT_MAX_AGE_PUBLIC_SETTINGS_MS_ = 10 * 60 * 1000; // 公開ポータルの設定は最大 10 分遅れてよい（operator 了承 2026-11-12・docs/332 §14）
 
 // 2026-11-15 docs/332 §13.9 A: マスタの完成品の上限。管理はトリガーが DB の最終更新日時で直接編集も拾うので 60 分。
 // 公開・会員はトリガーが無く書き込みを知らないので 10 分。トリガーと表示の読みの両方がここを使う
@@ -2188,6 +2189,11 @@ function getOrBuildSnapshot_(name, maxAgeMs, buildFn) {
   writeSnapshot_(name, data, { dbModifiedAtMs: dbModified === null ? -1 : dbModified, buildStartedAtMs: startedAt });
   return data;
 }
+
+
+// doGet の埋め込み（管理・公開）が共有する。グローバル名は呼ぶ側が渡す（公開の生成物に管理の名前を出さない）。
+
+
 // gas-src/04_core_settings.gs — システム設定・マスタの選択肢・設定のキャッシュ。
 // build はこのフォルダの .gs を名前順につなげてから 3 つの split を作る（scripts/lib/gas-source.mjs）。
 
@@ -2417,17 +2423,16 @@ function invalidateMasterOptionsCache_() {
 // 判断のための読み（getSystemSettings_：保存の競合確認・保存後の応答）は常に正本を読む。キャッシュするのは画面に出す読みだけ。
 var SETTINGS_CACHE_MAX_CHARS_ = 30720; // 上限 90 KB ÷ 3（UTF-8 の日本語 1 文字は最大 3 バイト）
 var ADMIN_SETTINGS_CACHE_TTL_SECONDS_ = 300;
-var PUBLIC_SETTINGS_CACHE_TTL_SECONDS_ = 600; // operator 了承（2026-11-12）: 公開ポータルは最大 10 分遅れてよい
 
 function adminSettingsCacheKey_() { return 'settings_admin_v1:' + DB_SCHEMA_VERSION; }
-function publicSettingsCacheKey_() { return 'settings_public_v1:' + DB_SCHEMA_VERSION; }
 
 // キャッシュにあればそれを、無ければ作って入れて返す。上限を超えうる値は入れずに警告する（黙って毎回作り直さない）。
 
-// 設定の源（T_システム設定・M_*・T_画面文テンプレート）を書き換えたら呼ぶ。このプロジェクトの管理と公開の両方を捨てる。
+// 設定の源（T_システム設定・M_*・T_画面文テンプレート）を書き換えたら呼ぶ。管理の設定のキャッシュを捨て、完成品に古い印を付ける。
+// 公開ポータルの設定は公開プロジェクトの完成品 publicSettings（別プロジェクトのプロパティ）で、DB の最終更新日時と経過時間で追いつく（docs/332 §14）。
 function invalidateSettingsCache_() {
   try {
-    CacheService.getScriptCache().removeAll([adminSettingsCacheKey_(), publicSettingsCacheKey_()]);
+    CacheService.getScriptCache().removeAll([adminSettingsCacheKey_()]);
   } catch (e) {}
   markSnapshotStale_('settings'); // docs/332 S1
 }
@@ -2575,6 +2580,10 @@ function doGet(e) {
   // 2026-11-15 docs/332 §13・TRD §1.3.1: 管理画面は閲覧者を確かめ、完成品を読むだけで初期データを埋め込む（API 0 本で描く）。
   // 公開・会員の build はこの塊ごと削る（removeIfBlock 'adminBootRoute'）。失敗しても今までの API の経路で起動する。
   var adminBootRoute = APP_SECURITY_BOUNDARY === 'admin';
+  
+  // 2026-11-29 docs/332 §14・TRD §1.3.1: 公開ポータルは完成品（設定・研修の候補）を読むだけで埋め込む（API 0 本で描く）。
+  // 管理・会員の build はこの塊ごと削る（removeIfBlock 'publicBootRoute'）。失敗しても今までの API の経路で起動する。
+  var publicBootRoute = APP_SECURITY_BOUNDARY === 'public';
   
   // docs/248 M1 是正（2026-07-05）: ALLOWALL は第三者サイト埋込を想定する公開ポータルのみ。
   // member/admin は clickjacking/UI redressing 面を閉じるため DEFAULT（外部 frame 埋込拒否）。
@@ -3234,6 +3243,11 @@ function processApiRequest(action, payload) {
       return JSON.stringify({ success: true, data: getFileThumbnail_(parsedPayload) });
     }
 
+
+    // 2026-11-29 docs/332 §14・データ・IF §5.7: doGet の埋め込みで描いた後に 1 回だけ。読み取りのみ。
+    // 受け取るのは画面が持つ版と計時だけ（「作り直せ」の指定は受けない）
+
+    // 2026-11-29 docs/338 J4: 研修一覧のサムネイルを 1 回でまとめて返す。対象はサーバーが決め、画面からの指定は受けない
 
 
 
@@ -4573,9 +4587,6 @@ function appendAuditLogEntries_(entries) {
 // ─── 2026-11-15 docs/332 §13: 管理画面の初期データ（TRD §1.3.1・データ・IF §5.6） ─────────────
 // 説明は関数の中に置く（公開・会員の build では関数ごと削られ、外のコメントだけが残るため）。
 var ADMIN_BOOT_FORMAT_ = 1;
-
-
-
 
 
 
@@ -7527,24 +7538,37 @@ function getFileThumbnail_(payload) {
     }
   }
 
+  return { thumbnail: readStoredThumbnailDataUrl_(fileId) };
+}
+
+function readStoredThumbnailDataUrl_(fileId) {
+  // 保存済みのサムネイル PNG（T_研修.案内状サムネイルURL）を data URL で返す。1 時間のキャッシュつき。
+  // 1 枚ずつの取得と、公開の一覧のまとめ取りが共有する（キャッシュのキーも同じ。説明は関数の中に置く: 外のコメントは別の split に残る）。
+  // 呼び出し側で、そのファイルを出してよいか（研修に登録済みか）を確かめてから呼ぶこと。
+  var cache = null;
+  var cacheKey = 'thumb_v358_' + fileId + '_s0';
+  try {
+    cache = CacheService.getScriptCache();
+    var cached = cache.get(cacheKey);
+    if (cached) return cached;
+  } catch (e1) {}
   try {
     var file = DriveApp.getFileById(fileId);
     var blob = file.getBlob();
     var contentType = blob.getContentType() || '';
     if (contentType.indexOf('image/') !== 0) {
       // 受け取ったのが PNG ではなく PDF だった等の異常系
-      Logger.log('getFileThumbnail_: not an image fileId=' + fileId + ' ct=' + contentType);
-      return { thumbnail: makePdfSvgPlaceholder_(file.getName()) };
+      Logger.log('readStoredThumbnailDataUrl_: not an image fileId=' + fileId + ' ct=' + contentType);
+      return makePdfSvgPlaceholder_(file.getName());
     }
-    var base64 = Utilities.base64Encode(blob.getBytes());
-    var dataUrl = 'data:' + contentType + ';base64,' + base64;
-    if (dataUrl.length < 95 * 1024) {
+    var dataUrl = 'data:' + contentType + ';base64,' + Utilities.base64Encode(blob.getBytes());
+    if (cache && dataUrl.length < 95 * 1024) {
       try { cache.put(cacheKey, dataUrl, 3600); } catch (e2) {}
     }
-    return { thumbnail: dataUrl };
+    return dataUrl;
   } catch (e) {
-    Logger.log('getFileThumbnail_: error fileId=' + fileId + ' msg=' + e.message);
-    return { thumbnail: makePdfSvgPlaceholder_('PDF') };
+    Logger.log('readStoredThumbnailDataUrl_: error fileId=' + fileId + ' msg=' + (e && e.message ? e.message : e));
+    return makePdfSvgPlaceholder_('PDF');
   }
 }
 
@@ -7844,6 +7868,21 @@ function seedScreenTextTemplates_(ss) {
 // ─── 公開ポータル API ─────────────────────────────────────────────────────────
 
 // v210: 公開ポータルの表示設定（認証不要・公開API）
+
+
+
+
+
+
+
+
+
+var PUBLIC_BOOT_FORMAT_ = 1;
+
+
+
+var PUBLIC_THUMBNAIL_BATCH_MAX_COUNT_ = 20;
+var PUBLIC_THUMBNAIL_BATCH_MAX_CHARS_ = 4 * 1024 * 1024;
 
 
 // 研修の申込方法: 'none'（申込URL トグル無効＝閲覧のみ）/ 'external'（URL あり）/ 'internal'（URL 空）。

@@ -67,7 +67,7 @@ const SNAP_VARS = ['SNAPSHOT_FORMAT_', 'SNAPSHOT_PREFIX_', 'SNAPSHOT_STALE_PREFI
 const SNAP_FNS = ['utf8ByteLength_', 'encodeSnapshotPayload_', 'decodeSnapshotPayload_', 'writeSnapshot_', 'readSnapshot_',
   'markSnapshotStale_', 'snapshotNeedsRebuild_', 'mastersSnapshotMaxAgeMs_',
   'buildAdminBootPayload_', 'adminBootScriptTag_', 'adminInitFromSnapshots_', 'adminInitVersion_',
-  'refreshAdminInitSnapshot_', 'buildAdminBootRefresh_', 'perfLog_', 'sanitizePerfMs_'];
+  'refreshSnapshotIfNeeded_', 'embedJsonScriptTag_', 'buildAdminBootRefresh_', 'perfLog_', 'sanitizePerfMs_'];
 
 type Session = { loginId: string; canAccessAdminPage: boolean; allowed: string[] };
 type Deps = {

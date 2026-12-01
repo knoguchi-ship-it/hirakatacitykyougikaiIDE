@@ -515,24 +515,37 @@ function getFileThumbnail_(payload) {
     }
   }
 
+  return { thumbnail: readStoredThumbnailDataUrl_(fileId) };
+}
+
+function readStoredThumbnailDataUrl_(fileId) {
+  // 保存済みのサムネイル PNG（T_研修.案内状サムネイルURL）を data URL で返す。1 時間のキャッシュつき。
+  // 1 枚ずつの取得と、公開の一覧のまとめ取りが共有する（キャッシュのキーも同じ。説明は関数の中に置く: 外のコメントは別の split に残る）。
+  // 呼び出し側で、そのファイルを出してよいか（研修に登録済みか）を確かめてから呼ぶこと。
+  var cache = null;
+  var cacheKey = 'thumb_v358_' + fileId + '_s0';
+  try {
+    cache = CacheService.getScriptCache();
+    var cached = cache.get(cacheKey);
+    if (cached) return cached;
+  } catch (e1) {}
   try {
     var file = DriveApp.getFileById(fileId);
     var blob = file.getBlob();
     var contentType = blob.getContentType() || '';
     if (contentType.indexOf('image/') !== 0) {
       // 受け取ったのが PNG ではなく PDF だった等の異常系
-      Logger.log('getFileThumbnail_: not an image fileId=' + fileId + ' ct=' + contentType);
-      return { thumbnail: makePdfSvgPlaceholder_(file.getName()) };
+      Logger.log('readStoredThumbnailDataUrl_: not an image fileId=' + fileId + ' ct=' + contentType);
+      return makePdfSvgPlaceholder_(file.getName());
     }
-    var base64 = Utilities.base64Encode(blob.getBytes());
-    var dataUrl = 'data:' + contentType + ';base64,' + base64;
-    if (dataUrl.length < 95 * 1024) {
+    var dataUrl = 'data:' + contentType + ';base64,' + Utilities.base64Encode(blob.getBytes());
+    if (cache && dataUrl.length < 95 * 1024) {
       try { cache.put(cacheKey, dataUrl, 3600); } catch (e2) {}
     }
-    return { thumbnail: dataUrl };
+    return dataUrl;
   } catch (e) {
-    Logger.log('getFileThumbnail_: error fileId=' + fileId + ' msg=' + e.message);
-    return { thumbnail: makePdfSvgPlaceholder_('PDF') };
+    Logger.log('readStoredThumbnailDataUrl_: error fileId=' + fileId + ' msg=' + (e && e.message ? e.message : e));
+    return makePdfSvgPlaceholder_('PDF');
   }
 }
 

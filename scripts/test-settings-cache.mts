@@ -61,13 +61,11 @@ function buildCacheHelpers(cache: ReturnType<typeof fakeCache>, opts: { throwOnG
     var DB_SCHEMA_VERSION = 'TEST-V1';
     ${extractVar('SETTINGS_CACHE_MAX_CHARS_')}
     ${extractVar('ADMIN_SETTINGS_CACHE_TTL_SECONDS_')}
-    ${extractVar('PUBLIC_SETTINGS_CACHE_TTL_SECONDS_')}
     ${extractFunction('adminSettingsCacheKey_')}
-    ${extractFunction('publicSettingsCacheKey_')}
     ${extractFunction('getOrBuildCachedText_')}
     ${extractFunction('invalidateSettingsCache_')}
-    return { getOrBuild: getOrBuildCachedText_, invalidate: invalidateSettingsCache_, adminKey: adminSettingsCacheKey_, publicKey: publicSettingsCacheKey_,
-      ttlAdmin: ADMIN_SETTINGS_CACHE_TTL_SECONDS_, ttlPublic: PUBLIC_SETTINGS_CACHE_TTL_SECONDS_ };
+    return { getOrBuild: getOrBuildCachedText_, invalidate: invalidateSettingsCache_, adminKey: adminSettingsCacheKey_,
+      ttlAdmin: ADMIN_SETTINGS_CACHE_TTL_SECONDS_ };
   `);
   const marks: Record<string, string> = {};
   return { h: f({ cache, warnings, marks, throwOnGet: !!opts.throwOnGet }), warnings, marks };
@@ -83,13 +81,11 @@ test('③ 2 回目はキャッシュから返し、作り直さない', () => {
   assert.equal(builds, 1);
 });
 
-test('③ 有効期限は管理 5 分・公開 10 分。キーはスキーマの版を含み、管理と公開で別', () => {
+test('③ 有効期限は管理 5 分。キーはスキーマの版を含む（公開の設定は 2026-11-29 から完成品 publicSettings・10 分・docs/332 §14）', () => {
   const { h } = buildCacheHelpers(fakeCache());
   assert.equal(h.ttlAdmin, 300);
-  assert.equal(h.ttlPublic, 600);
   assert.match(h.adminKey(), /TEST-V1/);
-  assert.match(h.publicKey(), /TEST-V1/);
-  assert.notEqual(h.adminKey(), h.publicKey());
+  assert.match(extractVar('SNAPSHOT_MAX_AGE_PUBLIC_SETTINGS_MS_'), /= 10 \* 60 \* 1000;/);
 });
 
 test('③ 上限（90 KB）を超えうる値は入れず、黙らずに警告を出す（それでも値は返す）', () => {
@@ -107,11 +103,10 @@ test('③ キャッシュが使えないときも、作って返す', () => {
   assert.equal(h.getOrBuild(h.adminKey(), h.ttlAdmin, () => 'x'), 'x');
 });
 
-test('③ invalidateSettingsCache_ は管理と公開の両方のキーを消し、設定の完成品に古い印を付ける（docs/332 S1）', () => {
+test('③ invalidateSettingsCache_ は管理のキーを消し、設定の完成品に古い印を付ける（docs/332 S1）', () => {
   const cache = fakeCache();
   const { h, marks } = buildCacheHelpers(cache);
   h.getOrBuild(h.adminKey(), h.ttlAdmin, () => 'A');
-  h.getOrBuild(h.publicKey(), h.ttlPublic, () => 'P');
   h.invalidate();
   assert.equal(cache.store.size, 0);
   assert.ok(marks['SNAPSTALE:settings'], '設定の完成品に古い印');
@@ -158,7 +153,8 @@ test('③ 表示の読みだけをキャッシュし、判断の読み（getSyst
   assert.match(display, /initializeSchemaIfNeeded_\(/, '整備の入口はキャッシュの前に残す');
   assert.match(display, /getOrBuildSnapshot_\('settings', SNAPSHOT_MAX_AGE_SETTINGS_MS_/, '管理の設定は完成品（docs/332 S1）');
   assert.equal(extractFunction('getSystemSettings_').includes('getOrBuildCachedText_'), false, '判断の読みをキャッシュしない');
-  assert.match(extractFunction('getPublicPortalSettingsForDisplay_'), /getOrBuildCachedText_\(publicSettingsCacheKey_\(\), PUBLIC_SETTINGS_CACHE_TTL_SECONDS_/);
+  // 2026-11-29 docs/332 §14: 公開の表示の読みは期限で消えるキャッシュから完成品 publicSettings へ（詳細は test:public-boot）
+  assert.match(extractFunction('getPublicPortalSettingsForDisplay_'), /getOrBuildSnapshot_\('publicSettings', SNAPSHOT_MAX_AGE_PUBLIC_SETTINGS_MS_/);
   const dispatch = extractFunction('processApiRequest');
   const initBlock = dispatch.slice(dispatch.indexOf("action === 'getAdminInitData'"), dispatch.indexOf("action === 'getTrainingManagementData'"));
   assert.match(initBlock, /getSystemSettingsForDisplay_\(\)/);

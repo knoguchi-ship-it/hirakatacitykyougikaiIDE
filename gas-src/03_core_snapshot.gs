@@ -60,6 +60,7 @@ var SNAPSHOT_MAX_AGE_MASTERS_MS_ = 10 * 60 * 1000;
 var SNAPSHOT_MAX_AGE_MASTERS_ADMIN_MS_ = 60 * 60 * 1000;
 var SNAPSHOT_MAX_AGE_SETTINGS_MS_ = 60 * 60 * 1000;
 var SNAPSHOT_MAX_AGE_DASHBOARD_MS_ = 60 * 60 * 1000;
+var SNAPSHOT_MAX_AGE_PUBLIC_SETTINGS_MS_ = 10 * 60 * 1000; // 公開ポータルの設定は最大 10 分遅れてよい（operator 了承 2026-11-12・docs/332 §14）
 
 // 2026-11-15 docs/332 §13.9 A: マスタの完成品の上限。管理はトリガーが DB の最終更新日時で直接編集も拾うので 60 分。
 // 公開・会員はトリガーが無く書き込みを知らないので 10 分。トリガーと表示の読みの両方がここを使う
@@ -190,4 +191,53 @@ function getOrBuildSnapshot_(name, maxAgeMs, buildFn) {
   var data = buildFn();
   writeSnapshot_(name, data, { dbModifiedAtMs: dbModified === null ? -1 : dbModified, buildStartedAtMs: startedAt });
   return data;
+}
+
+function refreshSnapshotIfNeeded_(name, maxAgeMs, buildFn, all, dbModifiedMs, report) {
+  // 表示の後の取り直し用（管理と公開の取り直しの action が共有する。説明は関数の中に置く: 外のコメントは別の split の生成物に残る）。
+  // DB の最終更新日時も含めて確かめ（snapshotNeedsRebuild_）、必要なときだけ作り直して置く
+  var snap = readSnapshot_(name, all);
+  if (!snapshotNeedsRebuild_(snap, dbModifiedMs, Date.now(), maxAgeMs)) return snap;
+  if (report) (report.rebuilt = report.rebuilt || []).push(name);
+  var startedAt = Date.now();
+  var data = buildFn();
+  var saved = writeSnapshot_(name, data, { dbModifiedAtMs: dbModifiedMs === null ? -1 : dbModifiedMs, buildStartedAtMs: startedAt });
+  if (saved) {
+    var again = readSnapshot_(name, PropertiesService.getScriptProperties().getProperties());
+    if (again) return again;
+  }
+  // 置けなかった: 作った中身で答える。版は毎回違う値にして、画面に必ず差し替えさせる
+  return { data: data, gen: 'unsaved-' + startedAt, builtAtMs: Date.now(), dbModifiedAtMs: dbModifiedMs === null ? -1 : dbModifiedMs, stale: false };
+}
+
+// doGet の埋め込み（管理・公開）が共有する。グローバル名は呼ぶ側が渡す（公開の生成物に管理の名前を出さない）。
+function embedJsonScriptTag_(globalName, payload) {
+  // HTML の先頭に差し込む <script>。< と U+2028・U+2029 を逃がす（</script> で HTML を、行区切りで JS を壊させない）
+  // ※ build pruner の罠で正規表現リテラルは使わない（MEMORY: build_pruner_regex_action_traps）
+  // ※ U+2028・U+2029 をソースにそのまま書かない（Apps Script の構文解析が ILLEGAL で拒否する・2026-11-15 push 失敗）
+  var json = JSON.stringify(payload)
+    .split('<').join('\\u003c')
+    .split(String.fromCharCode(0x2028)).join('\\u2028')
+    .split(String.fromCharCode(0x2029)).join('\\u2029');
+  return '<script>window.' + globalName + '=' + json + ';</script>';
+}
+
+function perfLog_(props, event, fields) {
+  // 常時計測（docs/332 §13.11・§14.5・TRD §6）: 起動の速さを毎回 Cloud Logging に 1 行の JSON で残す。時間・件数・真偽だけ（個人情報は入れない）。
+  // スクリプトプロパティ PERF_LOG_DISABLED が true なら出さない。props（読んだプロパティの一覧）が無ければ自分で 1 件だけ読む
+  try {
+    var disabled = props ? props.PERF_LOG_DISABLED : PropertiesService.getScriptProperties().getProperty('PERF_LOG_DISABLED');
+    if (String(disabled || '') === 'true') return;
+    var rec = { event: String(event) };
+    Object.keys(fields || {}).forEach(function(k) { rec[k] = fields[k]; });
+    console.log('[perf] ' + JSON.stringify(rec));
+  } catch (e) {
+    // 計測の失敗で本来の処理を止めない
+  }
+}
+
+function sanitizePerfMs_(v) {
+  // 画面から届く計時は数値で 0〜10 分のものだけ使う（任意の値をログに残さない）
+  if (typeof v !== 'number' || !isFinite(v) || v < 0 || v > 600000) return null;
+  return Math.round(v);
 }
