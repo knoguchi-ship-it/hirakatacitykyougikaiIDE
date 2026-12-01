@@ -1,4 +1,4 @@
-// BUILD_INPUT_SHA256: aec0dd468da437e8431a1aa6439226b13ec577d2cca9cce746bded38fec5ef2c
+// BUILD_INPUT_SHA256: bb1ff5904937ca0dd4ab2285cf3596c83322dfc0aa6f1277cf6fc338f18fed78
 // gas-src/00_core_env.gs — 環境（本番かどうか）・DB の ID・設定のキー。
 // build はこのフォルダの .gs を名前順につなげてから 3 つの split を作る（scripts/lib/gas-source.mjs）。
 
@@ -5432,7 +5432,8 @@ function getPublicTrainings_() {
 
 function syncPublicTrainingsSnapshot_(rows, now, all, startedAt) {
   // 完成品 publicTrainings を正本の行と比べ、無い・中身が違うときだけ書く（docs/332 §14.3・§14.12）。
-  // 取り直し（refreshPublicBoot）と、埋め込みが無いときの getPublicTrainings が共有する唯一の書き口。
+  // 表示の後の取り直しと、埋め込みが無いときの getPublicTrainings が共有する唯一の書き口。
+  // （このコメントは管理の生成物にも残るので、公開専用の action 名を書かない・security:admin-boundary）
   var candidates = buildPublicTrainingCandidates_(rows, now);
   var prev = readSnapshot_('publicTrainings', all);
   var changed = !prev || JSON.stringify(prev.data) !== JSON.stringify(candidates);

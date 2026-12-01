@@ -561,7 +561,8 @@ function getPublicTrainings_() {
 
 function syncPublicTrainingsSnapshot_(rows, now, all, startedAt) {
   // 完成品 publicTrainings を正本の行と比べ、無い・中身が違うときだけ書く（docs/332 §14.3・§14.12）。
-  // 取り直し（refreshPublicBoot）と、埋め込みが無いときの getPublicTrainings が共有する唯一の書き口。
+  // 表示の後の取り直しと、埋め込みが無いときの getPublicTrainings が共有する唯一の書き口。
+  // （このコメントは管理の生成物にも残るので、公開専用の action 名を書かない・security:admin-boundary）
   var candidates = buildPublicTrainingCandidates_(rows, now);
   var prev = readSnapshot_('publicTrainings', all);
   var changed = !prev || JSON.stringify(prev.data) !== JSON.stringify(candidates);
