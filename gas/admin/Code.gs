@@ -1,4 +1,4 @@
-// BUILD_INPUT_SHA256: f328ebe8a707a159be1b245d07ec82f3d0b700e31a8a4c27d87d61f2f8013b8f
+// BUILD_INPUT_SHA256: f955d7ff1a699e7dd1713e12bf34cfdb6ac00c8bf4a91f9786abdb6010f8e120
 // gas-src/00_core_env.gs — 環境（本番かどうか）・DB の ID・設定のキー。
 // build はこのフォルダの .gs を名前順につなげてから 3 つの split を作る（scripts/lib/gas-source.mjs）。
 
@@ -6,6 +6,10 @@
 var API_PROFILE_EVAL_STARTED_AT_MS_ = Date.now();
 var DB_SPREADSHEET_ID_KEY = 'DB_SPREADSHEET_ID';
 var DB_SPREADSHEET_NAME = '枚方市ケアマネ協議会_DB';
+// 2026-12-02（TRD §3）: DB のスプレッドシートの時刻帯。日時のセルはこの時刻帯で解釈されるので、違うと時刻が黙ってずれる
+// （ステージングの DB が未設定で、14:00 の研修が 23:00 と表示された）。実行環境の時刻帯（America/New_York）とは別物
+var DB_TIME_ZONE_EXPECTED_ = 'Asia/Tokyo';
+var DB_TIME_ZONE_CHECKED_KEY_ = 'DB_TIME_ZONE_CHECKED_DATE';
 // AGENTS §3 ハードコーディング原則: 環境識別子は Script Properties の
 // DB_SPREADSHEET_ID_OVERRIDE で上書き可能とし、未設定時のみ現行本番の既定値を使う
 // （環境切替・DB 移行時にコード改変不要）。IIFE 直書きなのは build pruner の
@@ -767,6 +771,7 @@ function getOrCreateDatabase_() {
   }
 
   var created = SpreadsheetApp.create(DB_SPREADSHEET_NAME);
+  created.setSpreadsheetTimeZone(DB_TIME_ZONE_EXPECTED_); // TRD §3: 日時のセルを日本時間で解釈させる
   scriptProperties.setProperty(DB_SPREADSHEET_ID_KEY, created.getId());
   return created;
 }
@@ -4609,6 +4614,10 @@ function processApiRequest(action, payload) {
       // 見張り役が死んだときに誰も気づけないため、人が開く経路に載せる。
       var initScheduledJobs = reportOverdueScheduledJobs_();
       apiProfileMark_('init.scheduledJobs');
+      // 2026-12-02（TRD §3）: DB の時刻帯も同じく人が開く経路で確かめる（1 日 1 回）
+      try { reportDbTimeZoneMismatch_(getOrCreateDatabase_()); } catch (tzErr) {
+        console.warn('DB の時刻帯を確かめられませんでした: ' + (tzErr && tzErr.message ? tzErr.message : tzErr));
+      }
       // docs/330 §3: 未処理件数を同梱する（変更申請の権限があるときだけ）。数えられなければ null（画面は個別に取る）
       // docs/332 S1: 件数はダッシュボードの完成品と一緒に作ってある。権限で絞るのは応答のとき
       var initPendingCount = null;
@@ -7351,6 +7360,10 @@ function buildAdminBootRefresh_(session, knownInitVersion, report) {
   // 2026-09-27: 定期ジョブの死活は人が開く経路で評価する（getAdminInitData と同じ）
   try { reportOverdueScheduledJobs_(); } catch (jobErr) {
     console.warn('定期ジョブの死活を評価できませんでした: ' + (jobErr && jobErr.message ? jobErr.message : jobErr));
+  }
+  // 2026-12-02（TRD §3）: DB の時刻帯も同じく人が開く経路で確かめる（1 日 1 回）
+  try { reportDbTimeZoneMismatch_(ss); } catch (tzErr) {
+    console.warn('DB の時刻帯を確かめられませんでした: ' + (tzErr && tzErr.message ? tzErr.message : tzErr));
   }
   var version = adminInitVersion_(dash, settings);
   result.initVersion = version;
@@ -21325,6 +21338,41 @@ function reportOverdueScheduledJobs_() {
     Logger.log('[reportOverdueScheduledJobs_] failed: ' + notifyError.message);
   }
   return health;
+}
+
+// 2026-12-02（TRD §3）: DB の時刻帯が日本時間かを、管理画面を開いたときに 1 日 1 回だけ確かめる。
+// 定期ジョブの見張りと同じく人が開く経路に載せる。止めはせず、Chat の要確認通知で知らせる。
+// 確かめた日をプロパティに残し、管理画面を開くたびに Spreadsheet を呼ばない（呼び出しの回数が時間を決める）。
+function reportDbTimeZoneMismatch_(ss) {
+  var props = PropertiesService.getScriptProperties();
+  var today = Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyyy-MM-dd');
+  var last = '';
+  try { last = String(props.getProperty(DB_TIME_ZONE_CHECKED_KEY_) || ''); } catch (e) {}
+  if (last === today) return { checked: false };
+  var timeZone = '';
+  var readError = '';
+  try { timeZone = String(ss.getSpreadsheetTimeZone() || ''); } catch (e) { readError = String((e && e.message) || e); }
+  try { props.setProperty(DB_TIME_ZONE_CHECKED_KEY_, today); } catch (e) {}
+  if (timeZone === DB_TIME_ZONE_EXPECTED_) return { checked: true, ok: true, timeZone: timeZone };
+  var detail = readError
+    ? 'DB の時刻帯を読めませんでした（' + readError + '）。'
+    : 'DB の時刻帯が ' + (timeZone || '（未設定）') + ' です。' + DB_TIME_ZONE_EXPECTED_ + ' でないと日時が黙ってずれます。';
+  console.warn('[reportDbTimeZoneMismatch_] ' + detail);
+  try {
+    notifyMembershipChatSafely_(ss, 'ANOMALY', {
+      '手続種別': 'システム設定',
+      '申請ID': '',
+      '日時': new Date().toISOString(),
+      '変更内容': '',
+      '異常内容': [
+        detail,
+        'DB のスプレッドシートを開き、ファイル → 設定 → タイムゾーンを「(GMT+09:00) 東京」にしてください（' + DB_TIME_ZONE_EXPECTED_ + '）。',
+      ].join('\n'),
+    });
+  } catch (notifyError) {
+    console.warn('[reportDbTimeZoneMismatch_] 通知できませんでした: ' + notifyError.message);
+  }
+  return { checked: true, ok: false, timeZone: timeZone };
 }
 
 // operator が editor から引数なしで実行して状態を見る入口。

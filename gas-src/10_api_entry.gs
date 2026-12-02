@@ -607,6 +607,10 @@ function processApiRequest(action, payload) {
       // 見張り役が死んだときに誰も気づけないため、人が開く経路に載せる。
       var initScheduledJobs = reportOverdueScheduledJobs_();
       apiProfileMark_('init.scheduledJobs');
+      // 2026-12-02（TRD §3）: DB の時刻帯も同じく人が開く経路で確かめる（1 日 1 回）
+      try { reportDbTimeZoneMismatch_(getOrCreateDatabase_()); } catch (tzErr) {
+        console.warn('DB の時刻帯を確かめられませんでした: ' + (tzErr && tzErr.message ? tzErr.message : tzErr));
+      }
       // docs/330 §3: 未処理件数を同梱する（変更申請の権限があるときだけ）。数えられなければ null（画面は個別に取る）
       // docs/332 S1: 件数はダッシュボードの完成品と一緒に作ってある。権限で絞るのは応答のとき
       var initPendingCount = null;

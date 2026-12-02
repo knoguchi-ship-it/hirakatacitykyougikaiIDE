@@ -1,4 +1,4 @@
-// BUILD_INPUT_SHA256: bb1ff5904937ca0dd4ab2285cf3596c83322dfc0aa6f1277cf6fc338f18fed78
+// BUILD_INPUT_SHA256: 8478cc75be5140f25ba34fa5c553bf89ef2986928725bb0377f2a123572552d0
 // gas-src/00_core_env.gs — 環境（本番かどうか）・DB の ID・設定のキー。
 // build はこのフォルダの .gs を名前順につなげてから 3 つの split を作る（scripts/lib/gas-source.mjs）。
 
@@ -6,6 +6,10 @@
 var API_PROFILE_EVAL_STARTED_AT_MS_ = Date.now();
 var DB_SPREADSHEET_ID_KEY = 'DB_SPREADSHEET_ID';
 var DB_SPREADSHEET_NAME = '枚方市ケアマネ協議会_DB';
+// 2026-12-02（TRD §3）: DB のスプレッドシートの時刻帯。日時のセルはこの時刻帯で解釈されるので、違うと時刻が黙ってずれる
+// （ステージングの DB が未設定で、14:00 の研修が 23:00 と表示された）。実行環境の時刻帯（America/New_York）とは別物
+var DB_TIME_ZONE_EXPECTED_ = 'Asia/Tokyo';
+var DB_TIME_ZONE_CHECKED_KEY_ = 'DB_TIME_ZONE_CHECKED_DATE';
 // AGENTS §3 ハードコーディング原則: 環境識別子は Script Properties の
 // DB_SPREADSHEET_ID_OVERRIDE で上書き可能とし、未設定時のみ現行本番の既定値を使う
 // （環境切替・DB 移行時にコード改変不要）。IIFE 直書きなのは build pruner の
@@ -742,6 +746,7 @@ function getOrCreateDatabase_() {
   }
 
   var created = SpreadsheetApp.create(DB_SPREADSHEET_NAME);
+  created.setSpreadsheetTimeZone(DB_TIME_ZONE_EXPECTED_); // TRD §3: 日時のセルを日本時間で解釈させる
   scriptProperties.setProperty(DB_SPREADSHEET_ID_KEY, created.getId());
   return created;
 }
@@ -7997,6 +8002,10 @@ var SCHEDULED_JOBS_ = [
 // 見張り役をトリガーにすると、それ自身が死んだときに誰も気づけない。
 // 人が管理画面を開く経路なら、トリガーが全滅していても届く。
 // 同じジョブについては 1 日 1 回までしか流さない。
+
+// 2026-12-02（TRD §3）: DB の時刻帯が日本時間かを、管理画面を開いたときに 1 日 1 回だけ確かめる。
+// 定期ジョブの見張りと同じく人が開く経路に載せる。止めはせず、Chat の要確認通知で知らせる。
+// 確かめた日をプロパティに残し、管理画面を開くたびに Spreadsheet を呼ばない（呼び出しの回数が時間を決める）。
 
 // operator が editor から引数なしで実行して状態を見る入口。
 

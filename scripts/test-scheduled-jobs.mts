@@ -181,3 +181,79 @@ test('死活確認は管理者 split の生成物から引数なしで実行で�
   assert.ok(hasFunction(artifacts.admin, 'checkScheduledJobHealth'), 'operator 用の入口が admin に無い');
   assert.ok(hasFunction(artifacts.admin, 'setupScheduledTriggers'), 'トリガー再作成の入口が admin に無い');
 });
+
+// ── 2026-12-02: DB の時刻帯（TRD §3）────────────────────────────────────────
+// ステージングの DB の時刻帯が未設定で、14:00 の研修が 23:00 と表示された。
+// 管理画面を開いたときに 1 日 1 回確かめ、日本時間でなければ Chat の要確認通知で知らせる。
+
+function extractGasFunction(name: string): string {
+  const start = gasSrc.indexOf(`function ${name}(`);
+  assert.notEqual(start, -1, `${name} が gas-src に見つからない`);
+  let depth = 0;
+  for (let i = gasSrc.indexOf('{', start); i < gasSrc.length; i += 1) {
+    if (gasSrc[i] === '{') depth += 1;
+    else if (gasSrc[i] === '}' && --depth === 0) return gasSrc.slice(start, i + 1);
+  }
+  throw new Error(`${name} の終端が見つからない`);
+}
+
+function extractGasVar(name: string): string {
+  const start = gasSrc.indexOf(`var ${name} = `);
+  assert.notEqual(start, -1, `${name} が gas-src に見つからない`);
+  return gasSrc.slice(start, gasSrc.indexOf(';', start) + 1);
+}
+
+function makeTimeZoneHarness(timeZone: string | Error) {
+  const store: Record<string, string> = {};
+  const notices: string[] = [];
+  const ss = {
+    getSpreadsheetTimeZone: () => {
+      if (timeZone instanceof Error) throw timeZone;
+      return timeZone;
+    },
+  };
+  const fn = new Function('PropertiesService', 'Utilities', 'notifyMembershipChatSafely_', 'console',
+    `${extractGasVar('DB_TIME_ZONE_EXPECTED_')}\n${extractGasVar('DB_TIME_ZONE_CHECKED_KEY_')}\n` +
+    `${extractGasFunction('reportDbTimeZoneMismatch_')}\nreturn reportDbTimeZoneMismatch_;`,
+  )(
+    { getScriptProperties: () => ({ getProperty: (k: string) => store[k] ?? null, setProperty: (k: string, v: string) => { store[k] = v; } }) },
+    { formatDate: () => '2026-12-02' },
+    (_ss: unknown, type: string, ctx: Record<string, string>) => { notices.push(type + ':' + ctx['異常内容']); },
+    { warn: () => {} },
+  );
+  return { run: () => fn(ss), store, notices };
+}
+
+test('DB の時刻帯が日本時間なら知らせず、確かめた日を残す', () => {
+  const h = makeTimeZoneHarness('Asia/Tokyo');
+  const r = h.run();
+  assert.equal(r.ok, true);
+  assert.deepEqual(h.notices, []);
+  assert.equal(h.store.DB_TIME_ZONE_CHECKED_DATE, '2026-12-02');
+});
+
+test('DB の時刻帯が日本時間でなければ Chat の要確認通知で知らせる（同じ日は 2 度目を確かめない）', () => {
+  const h = makeTimeZoneHarness('Etc/GMT');
+  assert.equal(h.run().ok, false);
+  assert.equal(h.notices.length, 1);
+  assert.match(h.notices[0], /^ANOMALY:/);
+  assert.match(h.notices[0], /Etc\/GMT/);
+  assert.match(h.notices[0], /Asia\/Tokyo/);
+  assert.equal(h.run().checked, false, '同じ日に 2 度確かめている（管理画面を開くたびに Spreadsheet を呼ぶ）');
+  assert.equal(h.notices.length, 1);
+});
+
+test('DB の時刻帯を読めないときも知らせる（黙って正常に見せない）', () => {
+  const h = makeTimeZoneHarness(new Error('boom'));
+  assert.equal(h.run().ok, false);
+  assert.equal(h.notices.length, 1);
+});
+
+test('DB の時刻帯は管理画面を開く 2 経路で確かめ、新しく作る DB・ログ DB には最初から設定する', () => {
+  assert.match(extractGasFunction('buildAdminBootRefresh_'), /reportDbTimeZoneMismatch_\(ss\)/);
+  const entry = gasSrc.indexOf("if (action === 'getAdminInitData')");
+  assert.ok(gasSrc.slice(entry, entry + 1500).includes('reportDbTimeZoneMismatch_('), '初期データの経路で確かめていない');
+  assert.match(extractGasFunction('getOrCreateDatabase_'), /created\.setSpreadsheetTimeZone\(DB_TIME_ZONE_EXPECTED_\)/);
+  assert.match(extractGasFunction('setupLogSpreadsheet'), /logSs\.setSpreadsheetTimeZone\(DB_TIME_ZONE_EXPECTED_\)/);
+  assert.ok(hasFunction(artifacts.admin, 'reportDbTimeZoneMismatch_'), '管理者 split の生成物に無い');
+});

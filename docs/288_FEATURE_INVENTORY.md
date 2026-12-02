@@ -223,7 +223,7 @@
 | `saveScreenTextTemplate` |  |  | ● | `saveScreenTextTemplate_` |
 | `deleteScreenTextTemplate` |  |  | ● | `deleteScreenTextTemplate_` |
 | `getAdminDashboardData` |  |  | ● | `getAdminDashboardData_` |
-| `getAdminInitData` |  |  | ● | `getDashboardSnapshotData_`<br>`getSystemSettingsForDisplay_`<br>`reportOverdueScheduledJobs_` |
+| `getAdminInitData` |  |  | ● | `getDashboardSnapshotData_`<br>`getSystemSettingsForDisplay_`<br>`reportOverdueScheduledJobs_`<br>`reportDbTimeZoneMismatch_` |
 | `getPublicPortalSettings` | ● |  |  | `getPublicPortalSettingsForDisplay_` |
 | `refreshPublicBoot` | ● |  |  | `buildPublicBootRefresh_`<br>`sanitizePublicBootVersion_`<br>`perfLog_`<br>`sanitizePerfMs_` |
 | `getSharedMemo` |  |  | ● | `getSharedMemo_` |

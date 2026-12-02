@@ -804,6 +804,7 @@ function setupLogSpreadsheet() {
     return { status: 'already_set', id: existing, message: 'LOG_SPREADSHEET_ID は既に設定済みです。' };
   }
   var logSs = SpreadsheetApp.create('会員システム_ログDB');
+  logSs.setSpreadsheetTimeZone(DB_TIME_ZONE_EXPECTED_); // TRD §3: DB と同じく日本時間
   var logId = logSs.getId();
   PropertiesService.getScriptProperties().setProperty('LOG_SPREADSHEET_ID', logId);
   // デフォルトシートにヘッダーを設定

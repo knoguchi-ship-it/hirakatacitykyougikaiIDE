@@ -704,6 +704,7 @@ function getOrCreateDatabase_() {
   }
 
   var created = SpreadsheetApp.create(DB_SPREADSHEET_NAME);
+  created.setSpreadsheetTimeZone(DB_TIME_ZONE_EXPECTED_); // TRD §3: 日時のセルを日本時間で解釈させる
   scriptProperties.setProperty(DB_SPREADSHEET_ID_KEY, created.getId());
   return created;
 }

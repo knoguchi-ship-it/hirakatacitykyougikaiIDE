@@ -325,6 +325,10 @@ function buildAdminBootRefresh_(session, knownInitVersion, report) {
   try { reportOverdueScheduledJobs_(); } catch (jobErr) {
     console.warn('定期ジョブの死活を評価できませんでした: ' + (jobErr && jobErr.message ? jobErr.message : jobErr));
   }
+  // 2026-12-02（TRD §3）: DB の時刻帯も同じく人が開く経路で確かめる（1 日 1 回）
+  try { reportDbTimeZoneMismatch_(ss); } catch (tzErr) {
+    console.warn('DB の時刻帯を確かめられませんでした: ' + (tzErr && tzErr.message ? tzErr.message : tzErr));
+  }
   var version = adminInitVersion_(dash, settings);
   result.initVersion = version;
   if (knownInitVersion && version === String(knownInitVersion)) {

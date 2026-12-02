@@ -5,6 +5,10 @@
 var API_PROFILE_EVAL_STARTED_AT_MS_ = Date.now();
 var DB_SPREADSHEET_ID_KEY = 'DB_SPREADSHEET_ID';
 var DB_SPREADSHEET_NAME = '枚方市ケアマネ協議会_DB';
+// 2026-12-02（TRD §3）: DB のスプレッドシートの時刻帯。日時のセルはこの時刻帯で解釈されるので、違うと時刻が黙ってずれる
+// （ステージングの DB が未設定で、14:00 の研修が 23:00 と表示された）。実行環境の時刻帯（America/New_York）とは別物
+var DB_TIME_ZONE_EXPECTED_ = 'Asia/Tokyo';
+var DB_TIME_ZONE_CHECKED_KEY_ = 'DB_TIME_ZONE_CHECKED_DATE';
 // AGENTS §3 ハードコーディング原則: 環境識別子は Script Properties の
 // DB_SPREADSHEET_ID_OVERRIDE で上書き可能とし、未設定時のみ現行本番の既定値を使う
 // （環境切替・DB 移行時にコード改変不要）。IIFE 直書きなのは build pruner の

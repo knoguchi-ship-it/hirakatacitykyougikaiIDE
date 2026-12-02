@@ -148,6 +148,41 @@ function reportOverdueScheduledJobs_() {
   return health;
 }
 
+// 2026-12-02（TRD §3）: DB の時刻帯が日本時間かを、管理画面を開いたときに 1 日 1 回だけ確かめる。
+// 定期ジョブの見張りと同じく人が開く経路に載せる。止めはせず、Chat の要確認通知で知らせる。
+// 確かめた日をプロパティに残し、管理画面を開くたびに Spreadsheet を呼ばない（呼び出しの回数が時間を決める）。
+function reportDbTimeZoneMismatch_(ss) {
+  var props = PropertiesService.getScriptProperties();
+  var today = Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyyy-MM-dd');
+  var last = '';
+  try { last = String(props.getProperty(DB_TIME_ZONE_CHECKED_KEY_) || ''); } catch (e) {}
+  if (last === today) return { checked: false };
+  var timeZone = '';
+  var readError = '';
+  try { timeZone = String(ss.getSpreadsheetTimeZone() || ''); } catch (e) { readError = String((e && e.message) || e); }
+  try { props.setProperty(DB_TIME_ZONE_CHECKED_KEY_, today); } catch (e) {}
+  if (timeZone === DB_TIME_ZONE_EXPECTED_) return { checked: true, ok: true, timeZone: timeZone };
+  var detail = readError
+    ? 'DB の時刻帯を読めませんでした（' + readError + '）。'
+    : 'DB の時刻帯が ' + (timeZone || '（未設定）') + ' です。' + DB_TIME_ZONE_EXPECTED_ + ' でないと日時が黙ってずれます。';
+  console.warn('[reportDbTimeZoneMismatch_] ' + detail);
+  try {
+    notifyMembershipChatSafely_(ss, 'ANOMALY', {
+      '手続種別': 'システム設定',
+      '申請ID': '',
+      '日時': new Date().toISOString(),
+      '変更内容': '',
+      '異常内容': [
+        detail,
+        'DB のスプレッドシートを開き、ファイル → 設定 → タイムゾーンを「(GMT+09:00) 東京」にしてください（' + DB_TIME_ZONE_EXPECTED_ + '）。',
+      ].join('\n'),
+    });
+  } catch (notifyError) {
+    console.warn('[reportDbTimeZoneMismatch_] 通知できませんでした: ' + notifyError.message);
+  }
+  return { checked: true, ok: false, timeZone: timeZone };
+}
+
 // operator が editor から引数なしで実行して状態を見る入口。
 function checkScheduledJobHealth() {
   assertMasterOperator_('checkScheduledJobHealth');
