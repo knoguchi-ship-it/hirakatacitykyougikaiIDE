@@ -67,6 +67,8 @@
 | BR-20 | DB の参照整合性（ER 図と実装の一致・入力規則の健全性・強制されない ID 参照 24 箇所の固定）| `npm run test:db-relations` | `入力規則定義` ／ `isKnownMasterCode_` ／ `docs/er-metadata.json` | ✅ |
 | BR-21 | 公開ポータルの研修申込での会員照合（研修ごとに尋ねるか・空白は非会員・氏名＋番号が 1 人に一致で会員・結果は公開側に出さない）| `npm run test:validation-matrix` | `resolveTrainingAsksMemberNumber_` ／ `matchTrainingApplicantMembership_` ／ `applyTrainingExternal_` ／ `src/public-portal/components/ExternalApplyForm.tsx` | ⚠️ 本番未検証 |
 | BR-22 | 研修の受付期間と登録内容の確認（受付・取消とも当日中まで・日本時間で区切る・開始≦締切≦開催日・定員 1 以上と切替・費用・申込URL・誤りをまとめて示す） | `npm run test:training-registration` | `src/shared/trainingRules.mjs` ／ `computeTrainingAvailability_` ／ `saveTraining_` ／ `src/components/TrainingManagement.tsx` | ⚠️ 既存研修の本番調査は未実施 |
+| BR-23 | 外部申込者の同一性（メールアドレスと氏名・一致しなければ断らずに確認待ち・研修担当者がまとめる／別人と確定） | **未検証（未実装）** | `resolveOrCreateExternalApplicant_` ／ `applyTrainingExternal_`（予定・`docs/339`） | ⛔ 2026-12-02 決定・未実装 |
+| BR-24 | 公開ポータルからの研修申込の取消（研修をプルダウン・メールへ届く 1 回限りのリンクで確定・応答は申込の有無で変えない・申込ID での取消は廃止） | **未検証（未実装）** | `cancelTrainingExternal_` の置き換え ／ `src/public-portal/components/CancelForm.tsx`（予定・`docs/339`） | ⛔ 2026-12-02 決定・未実装 |
 
 ## 3. 認証・認可（SOW §4 が正本）
 
