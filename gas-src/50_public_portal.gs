@@ -951,11 +951,11 @@ function applyTrainingExternal_(payload) {
     mail: timing.mailed - timing.cacheCleared, total: timing.mailed - timing.entered,
   };
   console.log('[applyTrainingExternal] ms ' + JSON.stringify(perf));
-  var data = { applyId: applyId, confirmationMailSent: confirmationMailSent };
+  var response = { success: true, data: { applyId: applyId, confirmationMailSent: confirmationMailSent } };
   // 2026-12-19 計測（docs/340 段 2・D2 の判断材料）: 本番でないプロジェクトでだけ、内訳を応答に添える。
   // 公開ポータルの実行ログは匿名の実行のため実行数の画面に出ない。値は所要時間（ミリ秒）だけ
-  if (!isProductionScript_()) data.stagingPerfMs = perf;
-  return JSON.stringify({ success: true, data: data });
+  if (!isProductionScript_()) response.data.stagingPerfMs = perf;
+  return JSON.stringify(response);
 }
 
 

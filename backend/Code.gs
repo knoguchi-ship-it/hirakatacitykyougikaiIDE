@@ -1,4 +1,4 @@
-// BUILD_INPUT_SHA256: dce1d0af02726b8813ead32f448e0de156ac9acfe728aa06047549708a024386
+// BUILD_INPUT_SHA256: 20ee63b454390a54ef16dc71d5ee052b6f7b2728ee31c5b503b845b5317a8132
 // gas-src/00_core_env.gs — 環境（本番かどうか）・DB の ID・設定のキー。
 // build はこのフォルダの .gs を名前順につなげてから 3 つの split を作る（scripts/lib/gas-source.mjs）。
 
@@ -6019,11 +6019,11 @@ function applyTrainingExternal_(payload) {
     mail: timing.mailed - timing.cacheCleared, total: timing.mailed - timing.entered,
   };
   console.log('[applyTrainingExternal] ms ' + JSON.stringify(perf));
-  var data = { applyId: applyId, confirmationMailSent: confirmationMailSent };
+  var response = { success: true, data: { applyId: applyId, confirmationMailSent: confirmationMailSent } };
   // 2026-12-19 計測（docs/340 段 2・D2 の判断材料）: 本番でないプロジェクトでだけ、内訳を応答に添える。
   // 公開ポータルの実行ログは匿名の実行のため実行数の画面に出ない。値は所要時間（ミリ秒）だけ
-  if (!isProductionScript_()) data.stagingPerfMs = perf;
-  return JSON.stringify({ success: true, data: data });
+  if (!isProductionScript_()) response.data.stagingPerfMs = perf;
+  return JSON.stringify(response);
 }
 
 
