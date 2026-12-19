@@ -927,8 +927,10 @@ function applyTrainingExternalMemoized_(payload, timing) {
     var snap = readTrainingApplySnap_(db);
     timing.read = Date.now();
     var nowIso = new Date().toISOString();
+    var recordContext = trainingApplyRecordContext_(snap);
     outcome = runRecordedOperation_({
       ss: db, operationId: operationId, actionName: 'applyTrainingExternal', boundary: 'public', actorId: '', timing: timing,
+      headers: recordContext.headers, operationRows: recordContext.operationRows,
     }, function(tx) {
       planned = planExternalTrainingApplication_(tx, snap, {
         trainingId: trainingId, name: name, kana: furigana, email: email, phone: phone, officeName: office,
@@ -1083,8 +1085,10 @@ function cancelTrainingExternal_(payload) {
   try {
     var db = getOrCreateDatabase_();
     var snap = readTrainingApplySnap_(db);
+    var recordContext = trainingApplyRecordContext_(snap);
     outcome = runRecordedOperation_({
       ss: db, operationId: operationId, actionName: 'cancelTrainingExternal', boundary: 'public', actorId: '',
+      headers: recordContext.headers, operationRows: recordContext.operationRows,
     }, function(tx) {
       planExternalTrainingCancel_(tx, snap, { applyId: applyId, email: email }, new Date().toISOString());
       return { canceled: true };

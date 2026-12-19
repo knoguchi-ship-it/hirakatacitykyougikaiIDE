@@ -88,7 +88,15 @@ function confirmRecordAppliedViaApi_(ss, tableName, id) {
 function runRecordedOperation_(ctx, planFn) {
   // ctx.timing（任意）: 計測用に各段の終わりの時刻を入れる。結果には影響しない
   var marks = ctx.timing || {};
-  var previous = findOperationRecord_(ctx.ss, ctx.operationId);
+  // ctx.operationRows（任意）: 同じ鍵の中で読んだばかりの操作記録の行。あればそれから探す（表を読み直さない）
+  var previous = null;
+  if (ctx.operationRows) {
+    for (var r = 0; r < ctx.operationRows.length; r += 1) {
+      if (String(ctx.operationRows[r]['操作ID'] || '') === ctx.operationId) { previous = ctx.operationRows[r]; break; }
+    }
+  } else {
+    previous = findOperationRecord_(ctx.ss, ctx.operationId);
+  }
   marks.opRecordLookedUp = Date.now();
   if (previous) {
     // 同じ操作ID が別の操作・別の人・別の境界で届いた（画面の不具合か、使い回し）。記録を他人に見せない
@@ -100,6 +108,14 @@ function runRecordedOperation_(ctx, planFn) {
     return { result: operationRecordResult_(previous), alreadyApplied: true, operationId: ctx.operationId };
   }
   var tx = createSheetWriteTx_(ctx.ss);
+  // ctx.headers（任意）: 同じ鍵の中で読んだばかりの見出し（表名 → 見出しの配列）。あれば表ごとに読み直さない
+  if (ctx.headers) {
+    for (var hName in ctx.headers) {
+      if (Object.prototype.hasOwnProperty.call(ctx.headers, hName) && ctx.headers[hName] && ctx.headers[hName].length) {
+        tx.headers[hName] = ctx.headers[hName].slice();
+      }
+    }
+  }
   var result = planFn(tx) || {};
   txRecordOperation_(tx, ctx, result);
   marks.planned = Date.now();

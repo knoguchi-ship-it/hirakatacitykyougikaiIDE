@@ -797,14 +797,31 @@ var TRAINING_APPLY_READ_TABLES_ = ['T_研修', 'T_会員', 'T_事業所職員', 
 // T_研修 は SpreadsheetApp で読む（開催日・申込期間を Date のまま判定に使うため）。
 // 残りの 4 表は Sheets API の 1 回の通信で読む。日付のセルは文字列になるが、計画はこの 4 表の日付を判定に使わず、
 // 差分だけを書く（txUpdateRow_）ので変えないセルは書き戻さない。通信に失敗したら今まで通り 1 表ずつ読む。
-// 戻り値は getRowsAsObjectsBatch_ と同じ（表名 → 行の配列。行の位置 i はシートの i + 2 行目）
+// 戻り値は getRowsAsObjectsBatch_ と同じ（表名 → 行の配列。行の位置 i はシートの i + 2 行目）。
+// 1 回の通信で読めたときは、同じ通信で操作記録（T_操作記録）も読み、見出しと一緒に
+// trainingApplyRecordContext_ で runRecordedOperation_ へ渡す（見出し・操作記録を表ごとに読み直さない）
 function readTrainingApplySnap_(ss) {
-  var restNames = ['T_会員', 'T_事業所職員', 'T_外部申込者', 'T_研修申込'];
+  var restNames = ['T_会員', 'T_事業所職員', 'T_外部申込者', 'T_研修申込', OPERATION_RECORD_TABLE_];
   var values = fetchSheetsValuesBatch_(ss, restNames.map(function(n) { return "'" + n + "'"; }), 'ROWS');
   if (!values) return getRowsAsObjectsBatch_(ss, TRAINING_APPLY_READ_TABLES_);
-  var snap = { 'T_研修': getRowsAsObjects_(ss, 'T_研修') };
-  for (var i = 0; i < restNames.length; i += 1) snap[restNames[i]] = rowsFromValues_(values[i]);
+  var trainingSheet = ss.getSheetByName('T_研修');
+  var trainingValues = trainingSheet ? trainingSheet.getDataRange().getValues() : [];
+  var snap = { 'T_研修': rowsFromValues_(trainingValues) };
+  var headers = { 'T_研修': (trainingValues[0] || []).map(String) };
+  for (var i = 0; i < restNames.length; i += 1) {
+    if (restNames[i] !== OPERATION_RECORD_TABLE_) snap[restNames[i]] = rowsFromValues_(values[i]);
+    headers[restNames[i]] = (values[i][0] || []).map(String);
+  }
+  // 表名 → 行の配列の形を崩さないよう、列挙されない印として持つ
+  Object.defineProperty(snap, '__recordContext', {
+    value: { headers: headers, operationRows: rowsFromValues_(values[restNames.length - 1]) }, enumerable: false,
+  });
   return snap;
+}
+
+// runRecordedOperation_ の ctx に足す見出しと操作記録（1 回の通信で読めなかったときは空・今まで通り表から読む）
+function trainingApplyRecordContext_(snap) {
+  return (snap && snap.__recordContext) || {};
 }
 
 // ── D2: 書いた後に定員を数え直す（2026-12-19 operator 決定・TRD §3.3 W7・docs/340 §6）──────────
@@ -911,8 +928,10 @@ function runMemberTrainingWrite_(payload, actionName, planFn) {
     var ss = getOrCreateDatabase_();
     var snap = readTrainingApplySnap_(ss);
     var nowIso = new Date().toISOString();
+    var recordContext = trainingApplyRecordContext_(snap);
     outcome = runRecordedOperation_({
       ss: ss, operationId: operationId, actionName: actionName, boundary: APP_SECURITY_BOUNDARY, actorId: actorId,
+      headers: recordContext.headers, operationRows: recordContext.operationRows,
     }, function(tx) {
       return planFn(tx, snap, input, nowIso);
     });
@@ -1814,8 +1833,10 @@ function runRosterWrite_(payload, actionName, planFn) {
   try {
     var ss = getOrCreateDatabase_();
     var snap = readTrainingApplySnap_(ss);
+    var recordContext = trainingApplyRecordContext_(snap);
     outcome = runRecordedOperation_({
       ss: ss, operationId: operationId, actionName: actionName, boundary: APP_SECURITY_BOUNDARY, actorId: actorId,
+      headers: recordContext.headers, operationRows: recordContext.operationRows,
     }, function(tx) {
       return planFn(tx, snap, { operatorEmail: operatorEmail }, new Date().toISOString());
     });

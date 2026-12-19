@@ -531,6 +531,7 @@ test('表の読み込み: T_研修 は SpreadsheetApp、残りの 4 表は 1 回
     'T_事業所職員': [['職員ID'], ['S1']],
     'T_外部申込者': [['外部申込者ID', 'メールアドレス'], ['E1', 'a@example.invalid']],
     'T_研修申込': [['申込ID', '研修ID', '備考'], ['A1', 'T1']],
+    'T_操作記録': [['操作ID', 'action', '境界', '実行者', '結果JSON', '実行日時'], ['op-prev-0001', 'applyTrainingExternal', 'public', '', '{}', '']],
   };
   const calls: string[][] = [];
   const env = `
@@ -538,10 +539,13 @@ test('表の読み込み: T_研修 は SpreadsheetApp、残りの 4 表は 1 回
     function fetchSheetsValuesBatch_(ss, ranges, dim) { deps.calls.push(ranges); return deps.api ? ranges.map(function(r) { return deps.apiValues(r); }) : null; }
     function getRowsAsObjects_(ss, name) { deps.calls.push(['SA:' + name]); return rowsFromValues_(deps.sheets[name]); }
     function getRowsAsObjectsBatch_(ss, names) { var o = {}; names.forEach(function(n) { o[n] = getRowsAsObjects_(ss, n); }); return o; }
+    var OPERATION_RECORD_TABLE_ = 'T_操作記録';
+    var spreadsheet = { getSheetByName: function(name) { return deps.sheets[name] ? { getDataRange: function() { deps.calls.push(['SA:' + name]); return { getValues: function() { return deps.sheets[name]; } }; } } : null; } };
     ${fn('rowsFromValues_')}
     ${block(source, 'var TRAINING_APPLY_READ_TABLES_ = ')}
     ${fn('readTrainingApplySnap_')}
-    return readTrainingApplySnap_;`;
+    ${fn('trainingApplyRecordContext_')}
+    return { read: function() { return readTrainingApplySnap_(spreadsheet); }, ctx: trainingApplyRecordContext_ };`;
   // API は末尾の空セルを返さない・日付は文字列
   const apiValues = (range: string) => {
     const name = range.slice(1, -1);
@@ -551,11 +555,19 @@ test('表の読み込み: T_研修 は SpreadsheetApp、残りの 4 表は 1 回
       return r;
     });
   };
-  const viaApi = new Function(env)({ calls, api: true, apiValues, sheets })({});
-  assert.deepEqual(calls, [["'T_会員'", "'T_事業所職員'", "'T_外部申込者'", "'T_研修申込'"], ['SA:T_研修']], '4 表は 1 回の通信、研修は SpreadsheetApp');
+  const apiMod = new Function(env)({ calls, api: true, apiValues, sheets });
+  const viaApi = apiMod.read();
+  assert.deepEqual(calls, [["'T_会員'", "'T_事業所職員'", "'T_外部申込者'", "'T_研修申込'", "'T_操作記録'"], ['SA:T_研修']], '4 表と操作記録は 1 回の通信、研修は SpreadsheetApp');
+  const rc = apiMod.ctx(viaApi);
+  assert.deepEqual(rc.headers['T_研修'], ['研修ID', '開催日'], '見出しも渡す');
+  assert.deepEqual(rc.headers['T_研修申込'], ['申込ID', '研修ID', '備考']);
+  assert.equal(rc.operationRows[0]['操作ID'], 'op-prev-0001', '操作記録の行も渡す');
+  assert.deepEqual(Object.keys(viaApi).sort(), ['T_会員', 'T_事業所職員', 'T_外部申込者', 'T_研修', 'T_研修申込'].sort(), '表名 → 行の形は変えない');
   assert.ok(viaApi['T_研修'][0]['開催日'] instanceof Date, '研修の日付は Date のまま');
   calls.length = 0;
-  const fallback = new Function(env)({ calls, api: false, apiValues, sheets })({});
+  const fbMod = new Function(env)({ calls, api: false, apiValues, sheets });
+  const fallback = fbMod.read();
+  assert.deepEqual(fbMod.ctx(fallback), {}, '1 表ずつ読んだときは見出し・操作記録を渡さない（今まで通り表から読む）');
   assert.equal(calls.filter((c) => String(c[0]).startsWith('SA:')).length, 5, '通信に失敗したら 1 表ずつ読む');
   assert.deepEqual(viaApi, fallback, '行の数・位置（空行を含む）・末尾の空欄は同じ');
   assert.equal(viaApi['T_会員'][2]['会員ID'], 3, '空行の後の行も同じ位置（シートの 4 行目 = 位置 2）');
@@ -632,4 +644,27 @@ test('★D2 の配線: 公開と会員の申込は書いた後に数え直し、
   assert.match(mem, /settleTrainingCapacityAfterCommit_\(/);
   assert.match(mem, /isCapacityOverflowCanceledInSnap_\(/);
   assert.doesNotMatch(fn('runRosterWrite_'), /settleTrainingCapacityAfterCommit_/);
+});
+
+test('操作記録の照会と見出し: 読んだばかりの行と見出しを渡せば、表を読み直さずに同じ結果になる', () => {
+  const db = newDb();
+  const gas = load(db);
+  const first = apply(gas, db, INPUT, 'op-ctx-0001');
+  const readsBefore = db.reads ?? 0;
+  const ops = rowsOf(db, 'T_操作記録');
+  const headers = Object.fromEntries(TABLES.concat(['T_操作記録']).map((t) => [t, db.sheets[t].values[0].map(String)]));
+  const again = gas.runRecordedOperation_({ ss: db, operationId: 'op-ctx-0001', actionName: 'applyTrainingExternal', boundary: 'public', actorId: '', operationRows: ops, headers },
+    () => { throw new Error('計画は呼ばれない'); });
+  assert.equal(again.alreadyApplied, true);
+  assert.equal(again.result.applyId, first.out.result.applyId);
+  // 新しい操作: 見出しを渡すと、計画の中で見出しを読み直さない（表の見出しの読み込みを数える）
+  let headerReads = 0;
+  const origGet = db.getSheetByName.bind(db);
+  db.getSheetByName = (name: string) => { const sh = origGet(name); if (!sh) return sh; return new Proxy(sh, { get(t: any, k) { if (k === 'getRange') headerReads += 1; return t[k]; } }); };
+  gas.runRecordedOperation_({ ss: db, operationId: 'op-ctx-0002', actionName: 'applyTrainingExternal', boundary: 'public', actorId: '', operationRows: rowsOf(db, 'T_操作記録'), headers },
+    (tx: any) => ({ applyId: gas.planExternalTrainingApplication_(tx, snapOf(db), { ...INPUT, email: 'ctx2@example.test' }, NOW).applyId }));
+  db.getSheetByName = origGet;
+  assert.equal(headerReads, 0, '見出しを渡せば getRange で読み直さない');
+  assert.equal(applyRows(db).length, 2);
+  void readsBefore;
 });
