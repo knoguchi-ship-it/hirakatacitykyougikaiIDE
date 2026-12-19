@@ -14,6 +14,7 @@ import OfficerStatusCard from './OfficerStatusCard';
 import { normalizeKana, isValidFullwidthKatakana } from '../utils/kanaNormalize';
 import { formatTrainingDateJa } from '../shared/trainingDate.mjs';
 import { useSubmitGuard } from '../shared/useSubmitGuard';
+import { createSubmitGuard } from '../shared/operationOutcome';
 
 type DraftStaff = Staff & { isNew?: boolean };
 
@@ -93,6 +94,8 @@ const MemberForm: React.FC<MemberFormProps> = ({ initialMember, activeStaffId, a
   const [submittingTrainingId, setSubmittingTrainingId] = useState<string | null>(null);
   // 研修申込の送信中は二重押しを同期的に止める（TRD §3.3 W4・docs/340）
   const { busy: trainingApplyBusy, run: runTrainingApply } = useSubmitGuard();
+  // 会員情報の保存の送信中は、保存ボタン・入力欄・閉じるを止める（UI/UX §7・TRD §3.3 W4・2026-12-20）
+  const { busy: profileSaving, run: runProfileSave } = useSubmitGuard();
   const [expandedTrainingId, setExpandedTrainingId] = useState<string | null>(null);
   const [selectedHistoryTrainingId, setSelectedHistoryTrainingId] = useState<string | null>(null);
   const [passwordForm, setPasswordForm] = useState({ currentPassword: '', nextPassword: '', confirmPassword: '' });
@@ -711,8 +714,12 @@ const MemberForm: React.FC<MemberFormProps> = ({ initialMember, activeStaffId, a
     return newErrors;
   };
 
-  const handleSubmit = async (e: React.FormEvent) => {
+  const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    void runProfileSave(() => saveProfile());
+  };
+
+  const saveProfile = async () => {
     if (isReadOnly && !isBusinessStaffSelfMode) return;
 
     // Step 1: validate against current member state (isNew flags preserved)
@@ -1330,11 +1337,11 @@ const MemberForm: React.FC<MemberFormProps> = ({ initialMember, activeStaffId, a
 
       {profileEditModalOpen && (
       <div className="fixed inset-0 z-50 flex items-start justify-center px-4 py-6 overflow-y-auto">
-        <div className="absolute inset-0 bg-black/40" onClick={() => setProfileEditModalOpen(false)} />
+        <div className="absolute inset-0 bg-black/40" onClick={() => { if (!profileSaving) setProfileEditModalOpen(false); }} />
         <div className="relative w-full max-w-5xl bg-white p-6 rounded-xl shadow-2xl border border-slate-200">
           <div className="flex items-start justify-between mb-2">
             <h2 className="text-xl font-bold text-slate-800">会員情報の確認・変更</h2>
-            <button type="button" onClick={() => setProfileEditModalOpen(false)} className="text-slate-500 hover:text-slate-800">閉じる</button>
+            <button type="button" onClick={() => setProfileEditModalOpen(false)} disabled={profileSaving} className="text-slate-500 hover:text-slate-800 disabled:cursor-not-allowed disabled:opacity-50">閉じる</button>
           </div>
           <div className="max-h-[80vh] overflow-y-auto pr-1">
       <div className="bg-white p-8 rounded-xl border border-slate-200">
@@ -1364,7 +1371,8 @@ const MemberForm: React.FC<MemberFormProps> = ({ initialMember, activeStaffId, a
           </div>
         )}
 
-        <form onSubmit={handleSubmit} className="space-y-10">
+        <form onSubmit={handleSubmit}>
+         <fieldset disabled={profileSaving} className="space-y-10 min-w-0">
           
           {/* Section 1: Basic Info */}
           <div>
@@ -2028,11 +2036,12 @@ const MemberForm: React.FC<MemberFormProps> = ({ initialMember, activeStaffId, a
 
           <div className="pt-6 border-t border-slate-200 flex justify-end">
             {(!isReadOnly || isBusinessStaffSelfMode) && (
-                <button type="submit" className="bg-primary-600 hover:bg-primary-700 text-white font-bold py-3 px-12 rounded-lg shadow-lg transform transition hover:-translate-y-0.5 text-lg">
-                変更を保存する
+                <button type="submit" disabled={profileSaving} className="bg-primary-600 hover:bg-primary-700 text-white font-bold py-3 px-12 rounded-lg shadow-lg transform transition hover:-translate-y-0.5 text-lg disabled:cursor-not-allowed disabled:opacity-60">
+                {profileSaving ? '保存中…' : '変更を保存する'}
                 </button>
             )}
           </div>
+         </fieldset>
         </form>
 
         {/* ── 退会手続きセクション ── */}
@@ -2148,13 +2157,15 @@ const WithdrawalSection: React.FC<WithdrawalSectionProps> = (props) => {
   const fiscalYearEnd = getFiscalYearEndLabel();
   const isScheduled = member.status === 'WITHDRAWAL_SCHEDULED';
 
-  const handleWithdrawSelf = async () => {
+  // 送信中の 2 回目の押下は、再描画を待たない印で止める（UI/UX §7・TRD §3.3 W4）。操作ID は api.withdrawSelf がつける
+  const withdrawGuardRef = React.useRef<ReturnType<typeof createSubmitGuard> | null>(null);
+  if (!withdrawGuardRef.current) withdrawGuardRef.current = createSubmitGuard(setWithdrawalSubmitting);
+  const handleWithdrawSelf = () => withdrawGuardRef.current!.run(async () => {
     if (!withdrawalPassword) {
       setWithdrawalError('パスワードを入力してください。');
       return;
     }
     try {
-      setWithdrawalSubmitting(true);
       setWithdrawalError(null);
       const result = await api.withdrawSelf(loginId, withdrawalPassword, member.id);
       setWithdrawalPassword('');
@@ -2166,10 +2177,8 @@ const WithdrawalSection: React.FC<WithdrawalSectionProps> = (props) => {
       });
     } catch (e) {
       setWithdrawalError(e instanceof Error ? e.message : '退会申請に失敗しました。');
-    } finally {
-      setWithdrawalSubmitting(false);
     }
-  };
+  });
 
   const handleCancelWithdrawal = async () => {
     if (!cancelWithdrawalPassword) {

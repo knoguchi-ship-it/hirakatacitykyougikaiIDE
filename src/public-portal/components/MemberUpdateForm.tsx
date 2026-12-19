@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { callApi } from '../../shared/api-base';
 import { useSubmitGuard } from '../../shared/useSubmitGuard';
+import { createOperationIdKeeper, submitWithOutcomeCheck, type OperationLookup } from '../../shared/operationOutcome';
 import MasterOptionList from '../../components/MasterOptionList';
 import { IdentityVerifyStep, type IdentityPayload } from './IdentityVerifyStep';
 import { publicIdentityErrorMessage, type PublicIdentityMemberType } from '../../shared/publicIdentity';
@@ -265,6 +266,8 @@ const MemberUpdateForm: React.FC<Props> = ({ onBack }) => {
   const [token, setToken] = useState('');
   // 送信中の印（UI/UX §7・TRD §3.3 W4）。二重押しの判定は run の同期的な印、busy は画面を止める表示だけ
   const { busy, run } = useSubmitGuard();
+  // 操作ID: 同じ内容の送り直しは同じ操作ID、受け付けられたら新しくする（データ・IF §15.6・UI/UX §7）
+  const submitOpsRef = useRef(createOperationIdKeeper());
   const [error, setError] = useState<string | null>(null);
   const clearError = () => setError(null);
   // 2026-10-13: エラーは画面上端に出る。スマホ幅で下端の送信ボタンを押すと見えなかったため、
@@ -666,14 +669,14 @@ const MemberUpdateForm: React.FC<Props> = ({ onBack }) => {
         return;
       }
 
-      const res = await callApi<{ success: boolean; requestId?: string; error?: string }>('submitPublicChangeRequest', {
-        token,
-        requestType: 'MEMBER_UPDATE',
-        fields,
-        staffAdd,
-        staffRemove,
-        staffUpdate,
-      });
+      type SubmitResult = { success: boolean; requestId?: string; error?: string };
+      const request = { token, requestType: 'MEMBER_UPDATE', fields, staffAdd, staffRemove, staffUpdate };
+      // 操作ID をつけて送る。通信が途切れたら送り直さずに結果を照会する（申請が 2 件にならない）
+      const res = await submitWithOutcomeCheck<typeof request & { operationId?: string }, SubmitResult>(
+        { ...request, operationId: submitOpsRef.current.idFor(JSON.stringify(request)) }, {
+          send: (p) => callApi<SubmitResult>('submitPublicChangeRequest', p),
+          lookup: (operationId) => callApi<OperationLookup<SubmitResult>>('getOperationResult', { operationId }),
+        });
       if (!res.success) {
         const e = res.error || '';
         if (e === 'token_expired') {
@@ -683,6 +686,7 @@ const MemberUpdateForm: React.FC<Props> = ({ onBack }) => {
         }
         return;
       }
+      submitOpsRef.current.reset();
       setStep('complete');
     } catch (err) {
       const msg = err instanceof Error ? err.message : '';

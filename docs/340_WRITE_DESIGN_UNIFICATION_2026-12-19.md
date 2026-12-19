@@ -1,7 +1,7 @@
 # 340. 書き込みの設計原則の統一（全機能）（2026-12-19）
 
 枚方市介護支援専門員連絡協議会 会員システム
-版数: 1.0 ／ 作成: 2026-12-19 ／ 状態: **設計・仕様書へ反映済み・D1〜D6 決定済み（2026-12-19 operator「推奨通り」）・E1〜E4 決定済み（同日 operator「推奨通り」）・段 1・段 3（公式 LINE）・段 4 の 1 回目（承認のメールの順番・却下・送信中の画面）と 2 回目（退会の承認）はローカルで実装済み（未リリース）**
+版数: 1.0 ／ 作成: 2026-12-19 ／ 状態: **設計・仕様書へ反映済み・D1〜D6 決定済み（2026-12-19 operator「推奨通り」）・E1〜E4 決定済み（同日 operator「推奨通り」）・段 1・段 3（公式 LINE）・段 4 の 1 回目（承認のメールの順番・却下・送信中の画面）〜6 回目（公開の受付 2 本・会員本人の退会申請と情報変更）はローカルで実装済み（未リリース）**
 
 > **本書の位置づけ**: 書き込みの設計原則を、公開ポータル・会員マイページ・管理画面の**全機能**で統一するための経緯・現状の事実・棚卸し・進め方。
 > **原則そのものの正本は TRD §3.3（W1〜W8）**、画面の送信中の扱いは UI/UX 定義書 §7「送信中の操作」。本書には原則の条文を再掲しない。
@@ -59,8 +59,8 @@ operator の指摘（2026-12-19）: **ここまで改修した機能と未改修
 | 研修（申込・取消・名簿） | 公開 `applyTrainingExternal`・`cancelTrainingExternal` ／ 会員 `applyTraining`・`cancelTraining` ／ 管理 `addRosterEntry`・`addGuestRosterEntry`・`cancelRosterEntry`・`updateRosterEntry`・`saveAttendance`・`saveAttendanceBatch` | 未 |
 | 研修（登録・ファイル・メール） | `saveTraining`・`softDeleteTraining`・`restoreTraining`・`uploadTrainingFile`・`regenerateThumbnailForTraining`・`setupTrainingFileFolder`・`sendTrainingReminder`・`sendTrainingMail`・`generateTrainingEmail` | 未 |
 | 公式 LINE | `saveLinePostRequest`・`uploadLinePostAttachment`・`transitionLinePostRequest`・`deleteLinePostRequest`・`setupLinePostAssetsFolder` | **済（段 3・2026-12-19・ローカル・未リリース）**。action ごとの判断は §8 |
-| 入会・変更申請 | 公開 `submitMemberApplication`・`submitPublicChangeRequest`・`sendPublicOtp`・`verifyPublicOtp`・`verifyMemberIdentityForPublic` ／ 管理 `approveAdminChangeRequest`・`rejectAdminChangeRequest` | 未 |
-| 会員本人の操作 | 会員 `memberLogin`・`requestPasswordReset`・`completePasswordReset`・`changePassword`・`updateMemberSelf`・`withdrawSelf`・`cancelWithdrawalSelf`・`saveMyBankAccount`・`submitClaim`・`deleteMyClaim`・`uploadClaimAttachment`・`removeClaimAttachment` | 未 |
+| 入会・変更申請 | 公開 `submitMemberApplication`・`submitPublicChangeRequest`・`sendPublicOtp`・`verifyPublicOtp`・`verifyMemberIdentityForPublic` ／ 管理 `approveAdminChangeRequest`・`rejectAdminChangeRequest` | **済（段 4・2026-12-19〜20・ローカル・未リリース）**: 承認・却下・公開の受付 2 本。OTP・本人確認の 3 本はシートに書かない（§9.1） |
+| 会員本人の操作 | 会員 `memberLogin`・`requestPasswordReset`・`completePasswordReset`・`changePassword`・`updateMemberSelf`・`withdrawSelf`・`cancelWithdrawalSelf`・`saveMyBankAccount`・`submitClaim`・`deleteMyClaim`・`uploadClaimAttachment`・`removeClaimAttachment` | 一部済（段 4 の 6 回目・2026-12-20・ローカル・未リリース）: `updateMemberSelf`・`withdrawSelf`。ログイン・パスワードの 4 本は対象外（§9.2）。残りは未 |
 | 会員・職員の管理 | `updateMember`・`updateStaff`・`updatePersonsBatch`・`removeStaffFromOffice`・`withdrawMember`・`scheduleWithdrawMember`・`cancelScheduledWithdraw`・`executeDeleteMember`・`adminResetMemberPassword`・`adminUnlockMemberAccount`・`adminIssueMemberCredential` | 未 |
 | 年会費・請求・支払い | `saveAnnualFeeRecord`・`saveAnnualFeeRecordsBatch`・`savePayment`・`deletePayment`・`approveClaim`・`rejectClaim`・`adminDeleteClaim`・`saveAdminBankAccount`・`deleteAdminBankAccount` | 未 |
 | 役員・組織 | `assignOfficer`・`resignOfficer`・`updateOfficerLinkage`・`updateOfficerRecord`・`saveOrganization`・`deleteOrganization`・`saveOfficerRole`・`deleteOfficerRole` | 未 |
@@ -80,7 +80,7 @@ operator の指摘（2026-12-19）: **ここまで改修した機能と未改修
 | 1 | 共通部品: `sheetsApiBatchUpdate_` を共通の層へ移す・操作ID の記録と照会を機能に依らない形にする（D1）・送信中の画面の共通部品（W4） | **済（2026-12-19・ローカル・未リリース）**。`T_操作記録`・`gas-src/06_core_operation.gs`・`getOperationResult`（3 境界）・`src/shared/operationOutcome.ts`・`useSubmitGuard.ts`・90 日の削除（日次ジョブ）。公開の `callApi` も通信の失敗を `GasTransportError` にした。会員種別の移行は同じ部品を使う形に寄せた。**本番に出すときはスキーマ整備（`T_操作記録` の作成）が要る** |
 | 2 | 研修の申込・取消・名簿（定員が絡む書き込み） | 1 本目の募集（`docs/338`）の前に要る。D2 の決定が前提。**公開の申込・取消は済（2026-12-19・ローカル・未リリース）**: 読むのは 1 回（`getRowsAsObjectsBatch_`）、外部申込者・申込・申込者数・操作記録を 1 回の一括書き込み、受付メールとキャッシュの消去は鍵の外、毎回の区分の補正をやめた、同じ人の 2 件目を受け付ける（BR-23 v2.8）、取消はメールの大文字小文字を問わず取消日時も残す、画面は `useSubmitGuard`（送信・「戻る」・入力欄を止める）と `submitWithOutcomeCheck`。所要時間の内訳を実行ログに出す（`[applyTrainingExternal] ms`）。検査 `test:training-apply-external`。**会員の申込・取消も済（同日）**: `runMemberTrainingWrite_`（操作ID・本人はセッションから・読むのは 1 回・1 回の一括書き込み）。会員の経路は同じ人の重複を今まで通り作らない。画面は `api.applyTraining`／`cancelTraining` が `submitWithOutcomeCheck`、`TrainingApply.tsx` が `useSubmitGuard`（送信中は「閉じる」「戻る」も止める）。**名簿も済（同日）**: 会員の追加・ゲストの追加・取消は `runRosterWrite_`（鍵・操作ID・読むのは 1 回・1 回の一括書き込み。断るときの `{ error }` は以前と同じ）。取消は申込中だけ（以前は取消済みでも取消日時と備考を書き足していた）。ゲストの外部申込者の解決は公開の申込と同じ `txResolveExternalApplicant_`。出欠の一括は 1 回読んで 1 回の一括書き込み（以前は 1 件ごとに全行を読み直し、途中の失敗で一部だけ保存された）。出欠 1 件と事務局メモは 1 行の上書きなので対象外（§15.1）。画面は `TrainingRoster.tsx` の 3 画面が `useSubmitGuard`。**職員の画面も済（同日）**: `StaffTrainingView`（申込・取消。送信中は閉じない）・`MemberForm`（研修の申込）も `useSubmitGuard`。**残り**: D2（プロジェクトをまたぐ定員）、ステージングでの確認 |
 | 3 | 公式 LINE | operator 指定（2026-12-19）。**済（2026-12-19・ローカル・未リリース）**。判断は §8 |
-| 4 | 入会・変更申請・会員本人の操作（公開・会員の書き込み） | 外から届く書き込み。二重送信が起きやすい。設計と決定は §9（E1〜E4 決定済み）。**1 回目は済（2026-12-19・ローカル・未リリース）**: §9.5 |
+| 4 | 入会・変更申請・会員本人の操作（公開・会員の書き込み） | 外から届く書き込み。二重送信が起きやすい。設計と決定は §9（E1〜E4 決定済み）。**1 回目〜6 回目は済（2026-12-19〜20・ローカル・未リリース）**: §9.5。残りは会員本人の退会の取消・振込口座・立替の請求 |
 | 5 | 会員・職員の管理・年会費・請求・役員 | 複数表に書くものから |
 | 6 | 設定・権限・マスタ・メールの書式 | 1 行の上書き保存が多く、W3 の対象外になるものが多い見込み |
 
@@ -144,7 +144,7 @@ operator の指摘（2026-12-19）: **ここまで改修した機能と未改修
 - 投稿済みの依頼の削除: 画面は出さないが、サーバーは止めていない（今の動きのまま）
 - 添付のアップロードで応答が届かず、もう一度上げると、使われないファイルが公開フォルダに残りうる（W3 の対象外にしたため）
 
-## 9. 段 4 の設計: 入会・変更申請・会員本人の操作（2026-12-19・**E1〜E4 決定済み（同日 operator「推奨通り」）・1 回目と 2 回目（退会の承認）・3 回目（職員の除籍・追加の承認）・4 回目（入会の承認）・5 回目（情報変更の承認）は実装済み（§9.5）。**承認の作り直し（E1）は完了**。公開の受付 2 本と会員本人の操作は未**）
+## 9. 段 4 の設計: 入会・変更申請・会員本人の操作（2026-12-19・**E1〜E4 決定済み（同日 operator「推奨通り」）・1 回目と 2 回目（退会の承認）・3 回目（職員の除籍・追加の承認）・4 回目（入会の承認）・5 回目（情報変更の承認）は実装済み（§9.5）。**承認の作り直し（E1）は完了**。6 回目（公開の受付 2 本・会員本人の退会申請と情報変更）も実装済み。会員本人の退会の取消・振込口座・立替の請求は未**）
 
 ### 9.1 直す前の事実（コードを読んで確かめた）
 
@@ -204,7 +204,7 @@ operator の指摘（2026-12-19）: **ここまで改修した機能と未改修
 
 - ~~入会の承認のし直しで、番号を持たない事業所会員・賛助会員が 2 人作られるか（検査を書いて確かめる）~~ → 4 回目で確かめて塞いだ（§9.5）。直す前は、事業所の申込で代表者がいない・職員数の上限を超えるときも、会員の行を足してから止まっていた
 - ~~`updateStaff_` が呼ぶ役員の自動退任（`autoRetireOfficerByStaffId_`）が別の表に書く範囲~~ → 5 回目で確かめた。職員の状態を `LEFT` に変えたときだけ `T_役員` の現職の行（退任日・更新日時）を書く。情報変更の承認は職員の状態・権限を送らないので、承認からは呼ばれない（直す前も同じ）。計画つきの `updateStaff_` は状態・権限の変更を受け付けない（§9.5 の 5 回目）
-- 公開の 2 本の受付で、今の送信回数の上限（`consumePublicSubmissionQuota_`）と操作ID の順番（研修の公開申込は、操作ID の確認の前に回数を数えている）
+- ~~公開の 2 本の受付で、今の送信回数の上限（`consumePublicSubmissionQuota_`）と操作ID の順番（研修の公開申込は、操作ID の確認の前に回数を数えている）~~ → 6 回目で研修の公開申込にそろえた（回数は入力の確認の前に数え、同じ操作ID の送り直しも数える）。送り直しは通信が失敗した後に利用者がもう一度押したときだけで、画面は自動で送り直さない（照会する）ので、上限（1 時間に 5 回・変更申請は 30 分に 5 回）に届くことはまず無い
 
 ### 9.5 1 回目の実施内容（2026-12-19・ローカル・未リリース）
 
@@ -299,4 +299,22 @@ operator の指摘（2026-12-19）: **ここまで改修した機能と未改修
 - 書けた後の案内メール・Chat は `T_会員`・`T_事業所職員` を読み直して作る。一括書き込みの後に同じ実行で読む（TRD §3.3 W2）が、使うのは事業所名・代表者・会員名と種別。情報変更では事業所名（勤務先名）を変えうるので、古い名前が見えることがある（Chat の会員名・案内メールの事業所名）。直すなら段 5 で `60_mail.gs` 側に「読んでおいた会員」を渡せる形を足す
 - 同じ操作ID の 2 回目の応答は記録した要約なので、`warnings` は件数だけの 1 行になる
 
-残り（次回以降）: 公開の受付 2 本の操作ID、会員本人の操作（E4）。
+#### 6 回目: 公開の受付 2 本と会員本人の退会申請・情報変更（2026-12-20・ローカル・未リリース・E2・E4）
+
+| 対象 | したこと | 検査 |
+|---|---|---|
+| 公開の入会申込 `submitMemberApplication`（W1〜W3・W5） | `operationId` 必須（入力の確認の後に確かめる）。鍵（スクリプトの鍵）の中で操作記録を確かめ、`T_変更申請` の行と操作記録を 1 回の一括書き込みで書く（`runRecordedOperation_`）。同じ操作ID の 2 回目は書かずに最初の受付番号を返す（`alreadyApplied: true`）。申請の中身（`applicationPayload`）に操作ID を入れない。受付メールと Chat は鍵を手放して書けた後、新しく書いたときだけ。受付メールが例外で止まっても受付は失敗にしない（`mailFailed: true`。以前は行が残ったまま失敗を返し、送り直しで 2 件目ができた） | `test:intake-self-write`（新設・直す前のコードで 24 件落ちることを確かめた） |
+| 公開の変更申請・退会申請 `submitPublicChangeRequest`（W1〜W3・W5） | 同上。断るとき（本人確認の期限切れ・入力の誤りなど）は今までどおり何も書かずに `{ success: false, error }`。操作ID の誤り・書き込みの失敗も同じ形で返す | 同上・`test:silent-success`・`test:public-identity`・`test:withdrawal-method` |
+| 会員本人の退会申請 `withdrawSelf`（W1〜W3・W5・E2） | `operationId` 必須。パスワードの再確認は鍵の前（今までどおり）。鍵の中で操作記録を確かめ、会員の状態・代表者（事業所会員）を確かめて（`memberSelfPlanWithdrawal_`）、会員の行の差分セル（会員状態・退会日・更新日時）と操作記録を 1 回で書く。以前は行全体をその場で上書きしていた。同じ操作ID の 2 回目は「既に退会申請済みです」で断らずに最初の結果を返す（応答が届かず押し直した人に、申請できたのに「申請済み」と見せない）。キャッシュの消去・Chat の確定通知は書けた後・鍵の外・新しく書いたときだけ。監査ログは以前も書いていない | 同上 |
+| 会員本人の情報変更 `updateMemberSelf`（W1〜W3・W5・E4） | `operationId` 必須。鍵の中で操作記録を確かめ、本人の照合・許可リスト・職員の扱い（`memberSelfPlanUpdate_`・中身は以前の `updateMemberSelf_` と同じ）を通して、`saveMemberCore_` に書き込み計画を渡す。**職員の同期（`syncBusinessStaffRows_`・`upsertStaffRow_`）も計画を受け取るようにした**（既存の職員は差分セル・新しい職員は行の追加・同じ値）。会員の行・職員の行・操作記録を 1 回で書く。以前は会員の行と職員の行を 1 行ずつその場で書き、途中で止まると一部だけ保存されていた。同じ職員ID が 2 回入った保存は書かずに断る（以前は後の値が勝った）。監査ログは以前も書いていない（`enableAdminAudit` を使わない経路）。キャッシュの消去・Chat の確定通知は書けた後・鍵の外・新しく書いたときだけ | 同上 |
+| 画面（W3・W4） | 新しい部品 `createOperationIdKeeper`（`src/shared/operationOutcome.ts`）: 同じ内容の送り直しには同じ操作ID、内容を変えたら新しい操作ID、受け付けられたら新しくする。入会申込・会員本人の退会申請・情報変更は `api.ts` の中で、変更申請・退会申請（公開）は画面の中で使い、どれも `submitWithOutcomeCheck`（通信が失敗したときだけ `getOperationResult` で照会）。会員マイページの退会申請は再描画を待たない印（`createSubmitGuard`）に、会員情報の保存（`MemberForm`）は `useSubmitGuard` で保存ボタン・入力欄・閉じるを止めた（管理画面の会員の保存も同じ画面なので同じく止まる） | `test:operation-outcome`（部品の動き）・`test:intake-self-write`（配線） |
+| 保守ツールの dryRun（`dryRunApplicationScenarios`） | 入会申込に操作ID を渡すようにした | — |
+
+6 回目で分かったこと・残したこと:
+
+- **dryRun**（`dryRunApplicationScenarios`・廃止の判断待ち）: 入会申込も一括書き込み（Sheets API）になったので、直後の承認が同じ実行の `SpreadsheetApp` で申請を探すと古い内容が見えて「申請が見つかりません」になりうる（docs/317 P0）。4 回目の承認後の確かめと同じ問題。直していない（使うなら読み方を API に変えるか、廃止する）
+- 送信回数の上限（`consumePublicSubmissionQuota_`）は今までどおり入力の確認の前に数え、同じ操作ID の送り直しでも数える（研修の公開申込と同じ・§9.4）
+- 会員本人の情報変更で、代表者・管理者が職員を退職（`LEFT`）にしても、その職員の認証アカウントは止めない（直す前も同じ。`syncBusinessStaffRows_` は認証に触らない）。管理画面の職員の保存（`updateStaff_`）は止める。そろえるかは operator の判断が要る
+- 会員本人の情報変更で `T_事業所職員` の日付の列（入会日・退会日）は、以前は行全体を書き戻していた。今は文字列（yyyy-MM-dd）とセルの日付を別の値として比べるので、送られた職員の行の日付のセルを同じ日付で書き直す（値は同じ・一括書き込みの決まり `docs/316` P5）
+- 書けた後の Chat は `notifyMembershipChatForMember_` が `T_会員` を読み直して会員名を作る。一括書き込みの後なので古い内容が見えうる（TRD §3.3 W2）が、使うのは名前と種別で、本人の情報変更では個人会員の氏名が変わりうる（通知の会員名が古いことがある。中身の確認には影響しない）
+- 残り: 会員本人の退会の取消（`cancelWithdrawalSelf`）・振込口座（`saveMyBankAccount`）・立替の請求（`submitClaim`・`deleteMyClaim`）（§9.2）。役員・請求の書き込みは別の担当が触っている（`gas-src/70_officers_claims.gs`）

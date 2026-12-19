@@ -511,40 +511,69 @@ function enqueueMemberApplicationChangeRequest_(payload) {
   // 重複判定など DB 状態に依存する検査は従来どおり承認時に行う。
   validateMemberApplicationPayload_(payload, memberType);
 
+  // 2026-12-20（docs/340 §9.5・段 4 の 6 回目・TRD §3.3 W1〜W3・W5・データ・IF §15.6）: 操作ID は入力の確認の後で確かめる。
+  // 申請の行と操作記録を鍵の中で 1 回の一括書き込みで書き、同じ操作ID の 2 回目は書かずに最初の受付番号を返す。
+  // 以前は鍵も操作ID も無く、応答が届かずに送り直すと申請が 2 件になった。受付メールと Chat は書けた後・鍵の外で、新しく書いたときだけ
+  var operationId = normalizeOperationId_(payload.operationId);
   var applicantName = memberType === 'BUSINESS'
     ? String(payload.officeName || '事業所会員申込').trim()
     : joinHumanNameParts_(payload.lastName, payload.firstName).trim();
+  // 申請の中身（承認が読む）に操作ID は入れない
+  var applicationPayload = {};
+  Object.keys(payload).forEach(function(k) { if (k !== 'operationId') applicationPayload[k] = payload[k]; });
   var requestId = 'CR' + Date.now() + '_' + generatePublicActionToken_().slice(0, 8);
   var now = new Date().toISOString();
   if (!ss.getSheetByName('T_変更申請')) {
     var newSheet = getOrCreateSheet_(ss, 'T_変更申請');
     writeSheetHeaders_(newSheet, テーブル定義['T_変更申請']);
   }
-  appendRowsByHeaders_(ss, 'T_変更申請', [{
-    申請ID: requestId,
-    会員ID: '',
-    会員種別コード: memberType,
-    申請種別コード: 'MEMBER_APPLICATION',
-    申請状態コード: 'PENDING',
-    申請内容JSON: JSON.stringify({ applicationPayload: payload }),
-    連絡先メールアドレス: contactEmail,
-    申請者表示名: applicantName,
-    申請日時: now,
-    処理日時: '',
-    処理者メールアドレス: '',
-    処理備考: '',
-    作成日時: now,
-    更新日時: now,
-    削除フラグ: false,
-  }]);
-  // v368: 申込受付メールをテンプレ化（システム設定で件名・本文を編集可能）
-  sendApplicationReceiptMail_(ss, {
-    contactEmail: contactEmail,
-    applicantName: applicantName,
-    requestId: requestId,
-    requestType: 'MEMBER_APPLICATION',
-    memberTypeLabel: memberTypeLabel_(memberType),
-  });
+  var outcome;
+  var lock = LockService.getScriptLock();
+  lock.waitLock(LOCK_WAIT_TIMEOUT_MS);
+  try {
+    outcome = runRecordedOperation_({
+      ss: ss, operationId: operationId, actionName: 'submitMemberApplication', boundary: APP_SECURITY_BOUNDARY, actorId: '',
+    }, function(tx) {
+      txAppend_(tx, 'T_変更申請', {
+        申請ID: requestId,
+        会員ID: '',
+        会員種別コード: memberType,
+        申請種別コード: 'MEMBER_APPLICATION',
+        申請状態コード: 'PENDING',
+        申請内容JSON: JSON.stringify({ applicationPayload: applicationPayload }),
+        連絡先メールアドレス: contactEmail,
+        申請者表示名: applicantName,
+        申請日時: now,
+        処理日時: '',
+        処理者メールアドレス: '',
+        処理備考: '',
+        作成日時: now,
+        更新日時: now,
+        削除フラグ: false,
+      });
+      return { queued: true, success: true, requestId: requestId };
+    });
+  } finally {
+    lock.releaseLock();
+  }
+  var answer = { queued: true, success: true, requestId: String((outcome.result && outcome.result.requestId) || ''),
+    operationId: operationId, alreadyApplied: !!outcome.alreadyApplied };
+  // 同じ操作ID の 2 回目は、受付メール・Chat を最初の送信のときに扱った（もう一度出さない）
+  if (outcome.alreadyApplied) return answer;
+  // v368: 申込受付メールをテンプレ化（システム設定で件名・本文を編集可能）。
+  // 送れなくても受付は済んでいる（失敗として返すと送り直しを誘うため、mailFailed で知らせる）
+  try {
+    sendApplicationReceiptMail_(ss, {
+      contactEmail: contactEmail,
+      applicantName: applicantName,
+      requestId: requestId,
+      requestType: 'MEMBER_APPLICATION',
+      memberTypeLabel: memberTypeLabel_(memberType),
+    });
+  } catch (mailErr) {
+    Logger.log('[submitMemberApplication] 受付メールを送れませんでした: ' + (mailErr && mailErr.message ? mailErr.message : String(mailErr)));
+    answer.mailFailed = true;
+  }
   notifyMembershipChatSafely_(ss, 'REQUEST', {
     '手続種別': chatMembershipRequestTypeLabel_('MEMBER_APPLICATION'),
     '会員名': applicantName,
@@ -555,7 +584,7 @@ function enqueueMemberApplicationChangeRequest_(payload) {
     '変更内容': '',
     '異常内容': '',
   });
-  return { queued: true, success: true, requestId: requestId };
+  return answer;
 }
 
 function submitMemberApplication_(payload) {
@@ -2747,6 +2776,10 @@ function convertIndividualToStaff_(ss, payload, tx, logId) {
 // ── 会員セルフ退会申請（年度末退会予約）──────────────────────
 // パスワード再認証 → 会員状態を WITHDRAWAL_SCHEDULED に変更 → 退会日を年度末(3/31)に設定
 // アカウントは無効化しない（年度末までログイン可能）
+// 2026-12-20（docs/340 §9.5・段 4 の 6 回目・TRD §3.3 W1〜W3・W5・データ・IF §15.6）: 操作ID 必須。
+// パスワードの再確認は鍵の前。鍵の中で操作記録を確かめてから会員の状態・代表者を確かめ、会員の行の差分セルと操作記録を
+// 1 回の一括書き込みで書く（以前は行全体をその場で上書きしていた）。同じ操作ID の 2 回目は「申請済み」で断らずに最初の結果を返す。
+// キャッシュの消去は鍵を手放して書けた後、新しく書いたときだけ（Chat は入口が alreadyApplied を見て出す）
 function withdrawSelf_(payload) {
   if (!payload || !payload.loginId || !payload.password || !payload.memberId) {
     throw new Error('退会申請に必要な情報が不足しています。');
@@ -2755,6 +2788,8 @@ function withdrawSelf_(payload) {
   var loginId = String(payload.loginId).trim();
   var password = String(payload.password);
   var memberId = String(payload.memberId).trim();
+  var operationId = normalizeOperationId_(payload.operationId);
+  var actorId = operationActorOf_(payload);
 
   // ── パスワード再認証（changePassword_ と同パターン）──
   var ss = getOrCreateDatabase_();
@@ -2778,7 +2813,34 @@ function withdrawSelf_(payload) {
 
   var withdrawVerify = verifyPassword_(password, storedSalt, storedHash);
   if (!withdrawVerify.match) throw new Error('パスワードが正しくありません。');
+  var staffId = String(authRow[authCols['職員ID']] || '').trim();
 
+  var outcome;
+  var lock = LockService.getScriptLock();
+  lock.waitLock(LOCK_WAIT_TIMEOUT_MS);
+  try {
+    outcome = runRecordedOperation_({
+      ss: ss, operationId: operationId, actionName: 'withdrawSelf', boundary: APP_SECURITY_BOUNDARY, actorId: actorId,
+    }, function(tx) {
+      return memberSelfPlanWithdrawal_(tx, ss, memberId, staffId);
+    });
+  } finally {
+    lock.releaseLock();
+  }
+  if (!outcome.alreadyApplied) {
+    clearAllDataCache_();
+    clearAdminDashboardCache_();
+    clearTrainingManagementCache_();
+  }
+  var answer = {};
+  Object.keys(outcome.result || {}).forEach(function(k) { answer[k] = outcome.result[k]; });
+  answer.operationId = operationId;
+  answer.alreadyApplied = !!outcome.alreadyApplied;
+  return answer;
+}
+
+// 本人の退会申請の計画（鍵の中で読んで確かめ、会員の行の差分セルを積む。DB に直接書かない）
+function memberSelfPlanWithdrawal_(tx, ss, memberId, staffId) {
   // ── 事業所会員の代表者チェック ──
   var memberSheet = ss.getSheetByName('T_会員');
   if (!memberSheet) throw new Error('T_会員 シートが見つかりません。');
@@ -2787,6 +2849,7 @@ function withdrawSelf_(payload) {
   if (!memberFound) throw new Error('対象会員が見つかりません。');
 
   var mCols = memberFound.columns;
+  requireColumns_(mCols, ['会員状態コード', '退会日', '更新日時']);
   var mRow = memberFound.row.slice();
   var memberType = String(mRow[mCols['会員種別コード']] || '');
   var currentStatus = String(mRow[mCols['会員状態コード']] || 'ACTIVE');
@@ -2799,7 +2862,6 @@ function withdrawSelf_(payload) {
   // 見つからない のいずれでも**何も検証せず素通り**していた（docs/294 §2-4）。
   // 代表者であることを確かめられないなら、通さずに止める（fail-closed）。
   if (memberType === 'BUSINESS') {
-    var staffId = String(authRow[authCols['職員ID']] || '').trim();
     if (!staffId) throw new Error('事業所の退会申請は代表者のみ実行できます。');
     var staffSheet = ss.getSheetByName('T_事業所職員');
     if (!staffSheet) throw new Error('職員情報を確認できないため、退会申請を受け付けられません。');
@@ -2819,15 +2881,11 @@ function withdrawSelf_(payload) {
   var fiscalYearEndYear = month >= 4 ? year + 1 : year;
   var withdrawnDate = fiscalYearEndYear + '-03-31';
 
-  // ── T_会員 更新 ──
+  // ── T_会員 の差分セル ──
   mRow[mCols['会員状態コード']] = 'WITHDRAWAL_SCHEDULED';
   mRow[mCols['退会日']] = withdrawnDate;
   mRow[mCols['更新日時']] = new Date().toISOString();
-
-  memberSheet.getRange(memberFound.rowNumber, 1, 1, mRow.length).setValues([mRow]);
-  clearAllDataCache_();
-  clearAdminDashboardCache_();
-  clearTrainingManagementCache_();
+  txUpdateRow_(tx, 'T_会員', memberFound.rowNumber, memberFound.row, mRow);
 
   return {
     scheduled: true,
@@ -3335,12 +3393,43 @@ function updatePersonsBatch_(payload) {
   }
 }
 
+// 2026-12-20（docs/340 §9.5・段 4 の 6 回目・TRD §3.3 W1〜W3・W5・データ・IF §15.6）: 操作ID 必須。
+// 鍵の中で操作記録を確かめ、本人の照合・許可リスト・職員の扱い（今までどおり）を通して、会員の行と職員の行（事業所会員）を
+// 書き込み計画に積み、操作記録と 1 回の一括書き込みで書く。以前は会員の行と職員の行を 1 行ずつその場で書き、途中で止まると一部だけ残った。
+// 同じ操作ID の 2 回目は書かずに最初の結果を返す。キャッシュの消去は鍵を手放して書けた後、新しく書いたときだけ（Chat は入口が alreadyApplied を見て出す）
 function updateMemberSelf_(payload) {
   if (!payload || !payload.loginId) throw new Error('認証情報が不足しています。');
   if (!payload.id) throw new Error('会員IDが未指定です。');
-
-  // 1. loginId → 会員ID の照合（なりすまし防止）+ 職員ロール判定
+  var operationId = normalizeOperationId_(payload.operationId);
+  var actorId = operationActorOf_(payload);
   var ss = getOrCreateDatabase_();
+  var outcome;
+  var lock = LockService.getScriptLock();
+  lock.waitLock(LOCK_WAIT_TIMEOUT_MS);
+  try {
+    outcome = runRecordedOperation_({
+      ss: ss, operationId: operationId, actionName: 'updateMemberSelf', boundary: APP_SECURITY_BOUNDARY, actorId: actorId,
+    }, function(tx) {
+      return memberSelfPlanUpdate_(tx, ss, payload);
+    });
+  } finally {
+    lock.releaseLock();
+  }
+  if (!outcome.alreadyApplied) {
+    clearAllDataCache_();
+    clearAdminDashboardCache_();
+    clearTrainingManagementCache_();
+  }
+  var answer = {};
+  Object.keys(outcome.result || {}).forEach(function(k) { answer[k] = outcome.result[k]; });
+  answer.operationId = operationId;
+  answer.alreadyApplied = !!outcome.alreadyApplied;
+  return answer;
+}
+
+// 本人の情報変更の計画（鍵の中で読んで確かめ、会員の行と職員の行を書き込み計画に積む。DB に直接書かない）
+function memberSelfPlanUpdate_(tx, ss, payload) {
+  // 1. loginId → 会員ID の照合（なりすまし防止）+ 職員ロール判定
   var authSheet = ss.getSheetByName('T_認証アカウント');
   if (!authSheet) throw new Error('認証テーブルが見つかりません。');
   var authRow = findRowByColumnValue_(authSheet, 'ログインID', String(payload.loginId).trim());
@@ -3497,15 +3586,17 @@ function updateMemberSelf_(payload) {
     }
   }
 
-  // 4. 会員セルフサービス専用経路: admin 認証 wrapper を通さず保存 core へ渡す
-  return saveMemberCore_(sanitized, {
+  // 4. 会員セルフサービス専用経路: admin 認証 wrapper を通さず保存 core へ渡す（書き込み計画に積むだけ）
+  saveMemberCore_(sanitized, {
     skipAdminCheck: true,
     ss: ss,
     adminSession: callerStaffId ? {
       staffId: callerStaffId,
       roleCode: callerStaffRole
-    } : null
+    } : null,
+    planTx: tx,
   });
+  return { updated: true, memberId: String(payload.id) };
 }
 
 function updateMember_(payload, options) {
@@ -3575,7 +3666,7 @@ function saveMemberCore_(payload, options) {
   // 2026-12-20（docs/340 §9.5・段 4 の 2 回目・TRD §3.3 W1・W2）: planTx（createSheetWriteTx_ の書き込み計画）を渡すと、
   // 確かめて同じ値を作るところまでは今までどおりで、会員の行をその場で書かずに差分セルを計画に積む。
   // 監査ログとキャッシュの消去もしない（呼ぶ側が一括書き込みの後で、返した auditChanges を使って行う）。
-  // 職員の同期（payload.staff）は計画に積めないので、planTx と一緒には受け付けない。
+  // 2026-12-20（段 4 の 6 回目）: 職員の同期（payload.staff・会員本人の情報変更）も同じ計画に積む（以前は受け付けなかった）。
   var planTx = null;
   if (typeof options === 'boolean') {
     skipAdminCheck = options;
@@ -3588,9 +3679,6 @@ function saveMemberCore_(payload, options) {
     enableAdminAudit = options.enableAdminAudit === true;
     auditActor = String(options.auditActor || '');
     planTx = options.planTx || null;
-  }
-  if (planTx && Object.prototype.hasOwnProperty.call(payload, 'staff')) {
-    throw new Error('職員の同期は書き込み計画に積めません。');
   }
   if (!ss) {
     ss = getOrCreateDatabase_();
@@ -3796,7 +3884,7 @@ function saveMemberCore_(payload, options) {
   if (planTx) txUpdateRow_(planTx, 'T_会員', found.rowNumber, found.row, row);
   else sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
   if (hasOwn.call(payload, 'staff')) {
-    syncBusinessStaffRows_(ss, String(payload.id), memberTypeCode, payload.staff || []);
+    syncBusinessStaffRows_(ss, String(payload.id), memberTypeCode, payload.staff || [], planTx);
   }
 
   // v143: 管理者操作の監査ログ出力
@@ -4336,10 +4424,13 @@ function applyWithdrawalDeletionPolicyIfNeeded_() {
   }
 }
 
-function syncBusinessStaffRows_(ss, memberId, memberTypeCode, staffPayloadList) {
+// 2026-12-20（docs/340 §9.5・段 4 の 6 回目）: planTx（書き込み計画）を渡すと、同じ値で職員の行の差分セル・行の追加を計画に積み、
+// その場では書かない（会員本人の情報変更が、会員の行・操作記録と 1 回の一括書き込みで書くため）。渡さなければ今までどおりその場で書く。
+// 計画では、同じ職員ID が 2 回送られた保存は何も積まずに断る（以前は後の値が勝っていた）
+function syncBusinessStaffRows_(ss, memberId, memberTypeCode, staffPayloadList, planTx) {
   var sheet = ss.getSheetByName('T_事業所職員');
   if (!sheet) return;
-  var nowIso = new Date().toISOString();
+  var nowIso = planTx ? planTxNowIso_(planTx) : new Date().toISOString();
 
   var activeRows = getRowsAsObjects_(ss, 'T_事業所職員').filter(function(r) {
     return !toBoolean_(r['削除フラグ']) && String(r['会員ID'] || '') === String(memberId || '');
@@ -4352,7 +4443,7 @@ function syncBusinessStaffRows_(ss, memberId, memberTypeCode, staffPayloadList) 
   if (memberTypeCode !== 'BUSINESS') {
     for (var k = 0; k < activeRows.length; k += 1) {
       var st = activeRows[k];
-        upsertStaffRow_(ss, {
+        upsertStaffRow_(ss, planTx, {
           職員ID: String(st['職員ID'] || ''),
           会員ID: String(memberId || ''),
           姓: String(st['姓'] || ''),
@@ -4379,6 +4470,7 @@ function syncBusinessStaffRows_(ss, memberId, memberTypeCode, staffPayloadList) 
     var payload = payloadRows[j] || {};
     var staffId = String(payload.id || '').trim();
     if (!staffId) continue;
+    if (planTx && seen[staffId]) throw new Error('同じ職員が 2 回含まれています。画面を開き直してから、もう一度保存してください。');
     seen[staffId] = true;
     var existing = byId[staffId];
     var normalizedStaffNames = normalizeStaffNameFields_({
@@ -4408,7 +4500,7 @@ function syncBusinessStaffRows_(ss, memberId, memberTypeCode, staffPayloadList) 
       withdrawn = Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyyy-MM-dd');
     }
 
-    upsertStaffRow_(ss, {
+    upsertStaffRow_(ss, planTx, {
       職員ID: staffId,
       会員ID: String(memberId || ''),
       姓: normalizedStaffNames.lastName,
@@ -4432,7 +4524,7 @@ function syncBusinessStaffRows_(ss, memberId, memberTypeCode, staffPayloadList) 
     if (!Object.prototype.hasOwnProperty.call(byId, existingId)) continue;
     if (seen[existingId]) continue;
     var rowObj = byId[existingId];
-    upsertStaffRow_(ss, {
+    upsertStaffRow_(ss, planTx, {
       職員ID: existingId,
       会員ID: String(memberId || ''),
       姓: String(rowObj['姓'] || ''),
@@ -4452,14 +4544,15 @@ function syncBusinessStaffRows_(ss, memberId, memberTypeCode, staffPayloadList) 
   }
 }
 
-function upsertStaffRow_(ss, rowObject) {
+// planTx（書き込み計画）を渡すと、行の追加・差分セルを計画に積むだけにする（呼ぶのは職員の同期だけ）
+function upsertStaffRow_(ss, planTx, rowObject) {
   var sheet = ss.getSheetByName('T_事業所職員');
   if (!sheet) return;
   var normalizedNameFields = normalizeStaffNameFields_(rowObject);
   var found = findRowByColumnValue_(sheet, '職員ID', String(rowObject['職員ID'] || ''));
   if (!found) {
     var now = String(rowObject['更新日時'] || new Date().toISOString());
-    appendRowsByHeaders_(ss, 'T_事業所職員', [{
+    var newStaffRow = {
       職員ID: String(rowObject['職員ID'] || ''),
       会員ID: String(rowObject['会員ID'] || ''),
       姓: normalizedNameFields.lastName,
@@ -4479,7 +4572,9 @@ function upsertStaffRow_(ss, rowObject) {
       作成日時: now,
       更新日時: now,
       削除フラグ: toBoolean_(rowObject['削除フラグ']),
-    }]);
+    };
+    if (planTx) txAppend_(planTx, 'T_事業所職員', newStaffRow);
+    else appendRowsByHeaders_(ss, 'T_事業所職員', [newStaffRow]);
     return;
   }
 
@@ -4503,5 +4598,6 @@ function upsertStaffRow_(ss, rowObject) {
   setCol('退会日', normalizeDateInput_(rowObject['退会日']));
   setCol('更新日時', String(rowObject['更新日時'] || new Date().toISOString()));
   setCol('削除フラグ', toBoolean_(rowObject['削除フラグ']));
-  sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
+  if (planTx) txUpdateRow_(planTx, 'T_事業所職員', found.rowNumber, found.row, row);
+  else sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
 }

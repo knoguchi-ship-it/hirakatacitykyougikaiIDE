@@ -540,9 +540,11 @@ function resolveMemberPrincipalPayload_(payload) {
   return resolved;
 }
 
+// 2026-12-20（docs/340 §9.5・段 4 の 6 回目）: Chat の確定通知は書けた後・鍵の外で、新しく書いたときだけ（同じ操作ID の 2 回目は出さない）
 function updateMemberSelfByPrincipal_(payload) {
   var resolved = resolveMemberPrincipalPayload_(payload);
   var result = updateMemberSelf_(resolved);
+  if (result && result.alreadyApplied) return result;
   notifyMembershipChatForMember_(getOrCreateDatabase_(), 'FINAL', resolved.id, {
     '手続種別': '会員情報変更（本人操作）',
     '申請ID': '',
@@ -555,6 +557,7 @@ function updateMemberSelfByPrincipal_(payload) {
 function withdrawSelfByPrincipal_(payload) {
   var resolved = resolveMemberPrincipalPayload_(payload);
   var result = withdrawSelf_(resolved);
+  if (result && result.alreadyApplied) return result;
   notifyMembershipChatForMember_(getOrCreateDatabase_(), 'FINAL', resolved.memberId, {
     '手続種別': '退会申請（年度末）',
     '申請ID': '',

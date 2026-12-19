@@ -26,6 +26,24 @@ export function newOperationId(): string {
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}-${Math.random().toString(36).slice(2, 12)}`;
 }
 
+/**
+ * 同じ送信の送り直しに同じ操作ID を使うための入れ物（データ・IF §15.2・UI/UX §7・2026-12-20 docs/340 §9.5 段 4 の 6 回目）。
+ * 内容（key）が前の送信と同じ間は同じ操作ID を返す。内容を変えたら新しい操作ID。受け付けられたら reset して次は新しくする。
+ * 「結果を確認できませんでした」の後に同じ内容でもう一度押すと、サーバーは最初の送信が書けていればその結果を返す（2 件にならない）。
+ */
+export function createOperationIdKeeper(newId: () => string = newOperationId) {
+  let current: { id: string; key: string } | null = null;
+  return {
+    idFor(key: string): string {
+      if (!current || current.key !== key) current = { id: newId(), key };
+      return current.id;
+    },
+    reset(): void {
+      current = null;
+    },
+  };
+}
+
 export function operationOutcomeUnknownMessage(operationId: string): string {
   return `通信が途切れたため、結果を確認できませんでした（操作ID: ${operationId}）。`
     + '画面を開き直して状態を確かめてから、必要な場合だけもう一度お試しください。';

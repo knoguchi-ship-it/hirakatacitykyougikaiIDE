@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import {
   GasTransportError,
+  createOperationIdKeeper,
   createSubmitGuard,
   newOperationId,
   operationOutcomeUnknownMessage,
@@ -107,4 +108,37 @@ test('★公開・会員の共通 API 呼び出しは、通信の失敗を GasTr
 test('★React の画面は useSubmitGuard（createSubmitGuard を包む）を使える', () => {
   const src = fs.readFileSync('src/shared/useSubmitGuard.ts', 'utf8');
   assert.match(src, /createSubmitGuard/);
+});
+
+test('同じ内容の送り直しは同じ操作ID、内容を変えたら新しい操作ID、受け付けられたら新しくする（2026-12-20・データ・IF §15.6）', () => {
+  let n = 0;
+  const keeper = createOperationIdKeeper(() => `op-keep-${String(++n).padStart(4, '0')}`);
+  const first = keeper.idFor('{"a":1}');
+  assert.equal(keeper.idFor('{"a":1}'), first, '同じ内容の送り直しで操作ID が変わった');
+  const changed = keeper.idFor('{"a":2}');
+  assert.notEqual(changed, first, '内容を変えたのに同じ操作ID');
+  assert.equal(keeper.idFor('{"a":2}'), changed);
+  keeper.reset();
+  assert.notEqual(keeper.idFor('{"a":2}'), changed, '受け付けられた後も同じ操作ID');
+});
+
+test('通信が途切れた後に同じ内容でもう一度押すと、同じ操作ID で送る（サーバーは最初の結果を返せる）', async () => {
+  const keeper = createOperationIdKeeper();
+  const sent: string[] = [];
+  let attempt = 0;
+  const submit = async (payload: { x: number }) => {
+    const operationId = keeper.idFor(JSON.stringify(payload));
+    const res = await submitWithOutcomeCheck<{ x: number; operationId?: string }, R>({ ...payload, operationId }, {
+      send: async (p) => { sent.push(p.operationId); attempt += 1; if (attempt === 1) throw new GasTransportError('切れた'); return { applyId: 'AP-1' }; },
+      lookup: async () => ({ found: false }),
+    });
+    keeper.reset();
+    return res;
+  };
+  await assert.rejects(submit({ x: 1 }), /結果を確認できませんでした/);
+  await submit({ x: 1 });
+  assert.equal(sent.length, 2);
+  assert.equal(sent[0], sent[1], '送り直しで操作ID が変わった');
+  await submit({ x: 1 });
+  assert.notEqual(sent[2], sent[1], '受け付けられた後の次の送信で操作ID を新しくしていない');
 });

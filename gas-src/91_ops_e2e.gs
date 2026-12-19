@@ -939,7 +939,12 @@ function dryRun_runScenario_(state, scenarioName, fn) {
 }
 
 function dryRun_submitAndApprove_(payload, adminSession) {
-  var enqueue = submitMemberApplication_(payload);
+  // 2026-12-20（docs/340 §9.5・段 4 の 6 回目）: 公開の入会申込も操作ID 必須になり、申請の行を 1 回の一括書き込み（Sheets API）で書く。
+  // 直後の承認は同じ実行の SpreadsheetApp で申請を探すので、古い内容が見えて「申請が見つかりません」になることがある（docs/317 P0・直していない）
+  var submitPayload = {};
+  Object.keys(payload || {}).forEach(function(k) { submitPayload[k] = payload[k]; });
+  submitPayload.operationId = Utilities.getUuid();
+  var enqueue = submitMemberApplication_(submitPayload);
   if (!enqueue || !enqueue.requestId) throw new Error('enqueue 失敗: ' + JSON.stringify(enqueue));
   // 鍵は承認の関数の中で取る（2026-12-20・入口と同じ呼び方）。
   // 2026-12-20（docs/340 §9.5・段 4 の 4 回目）: 入会の承認は操作ID 必須になり、1 回の一括書き込み（Sheets API）で書く。

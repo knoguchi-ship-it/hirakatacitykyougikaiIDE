@@ -2,6 +2,7 @@ import React, { useRef, useState } from 'react';
 import { useRevealOnChange } from '../../shared/useRevealOnChange';
 import { callApi } from '../../shared/api-base';
 import { useSubmitGuard } from '../../shared/useSubmitGuard';
+import { createOperationIdKeeper, submitWithOutcomeCheck, type OperationLookup } from '../../shared/operationOutcome';
 import { IdentityVerifyStep, type IdentityPayload } from './IdentityVerifyStep';
 import { publicIdentityErrorMessage, type PublicIdentityMemberType } from '../../shared/publicIdentity';
 import { DEFAULT_WITHDRAWAL_CONFIRMATION_ITEMS, normalizeWithdrawalConfirmationItems, type WithdrawalConfirmationItem, type WithdrawalMethod } from '../../shared/withdrawalConfirmation';
@@ -26,6 +27,8 @@ const WithdrawalRequestForm: React.FC<Props> = ({ onBack, confirmationItems }) =
   const [withdrawalMethod, setWithdrawalMethod] = useState<WithdrawalMethod>('FISCAL_YEAR_END');
   // 送信中の印（UI/UX §7・TRD §3.3 W4）。二重押しの判定は run の同期的な印、busy は画面を止める表示だけ
   const { busy, run } = useSubmitGuard();
+  // 操作ID: 同じ内容の送り直しは同じ操作ID、受け付けられたら新しくする（データ・IF §15.6・UI/UX §7）
+  const submitOpsRef = useRef(createOperationIdKeeper());
   const [error, setError] = useState<string | null>(null);
   const clearError = () => setError(null);
   // 本人確認の段では IdentityVerifyStep がボタンの直前に同じエラーを出す。ここでも出すと二重表示になり、
@@ -65,14 +68,14 @@ const WithdrawalRequestForm: React.FC<Props> = ({ onBack, confirmationItems }) =
     void run(async () => {
       clearError();
       try {
-        const res = await callApi<{ success: boolean; requestId?: string; error?: string }>('submitPublicChangeRequest', {
-          token,
-          requestType: 'WITHDRAWAL',
-          withdrawalMethod,
-          fields: {},
-          staffAdd: [],
-          staffRemove: [],
-        });
+        type SubmitResult = { success: boolean; requestId?: string; error?: string };
+        const request = { token, requestType: 'WITHDRAWAL', withdrawalMethod, fields: {}, staffAdd: [], staffRemove: [] };
+        // 操作ID をつけて送る。通信が途切れたら送り直さずに結果を照会する（申請が 2 件にならない）
+        const res = await submitWithOutcomeCheck<typeof request & { operationId?: string }, SubmitResult>(
+          { ...request, operationId: submitOpsRef.current.idFor(JSON.stringify(request)) }, {
+            send: (p) => callApi<SubmitResult>('submitPublicChangeRequest', p),
+            lookup: (operationId) => callApi<OperationLookup<SubmitResult>>('getOperationResult', { operationId }),
+          });
         if (!res.success) {
           const e = res.error || '';
           if (e === 'token_expired') {
@@ -82,6 +85,7 @@ const WithdrawalRequestForm: React.FC<Props> = ({ onBack, confirmationItems }) =
           }
           return;
         }
+        submitOpsRef.current.reset();
         setStep('complete');
       } catch (err) {
         const msg = err instanceof Error ? err.message : '';

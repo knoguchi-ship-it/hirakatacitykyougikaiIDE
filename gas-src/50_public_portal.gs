@@ -1805,6 +1805,15 @@ function submitPublicChangeRequest_(payload) {
     return { success: false, error: '変更内容が指定されていません。変更したい項目に入力してください。' };
   }
 
+  // 2026-12-20（docs/340 §9.5・段 4 の 6 回目・TRD §3.3 W1〜W3・W5・データ・IF §15.6）: 操作ID は入力の確認の後で確かめる。
+  // 申請の行と操作記録を鍵の中で 1 回の一括書き込みで書き、同じ操作ID の 2 回目は書かずに最初の受付番号を返す。
+  // 以前は鍵も操作ID も無く、応答が届かずに送り直すと申請が 2 件になった。受付メールと Chat は書けた後・鍵の外で、新しく書いたときだけ
+  var operationId;
+  try {
+    operationId = normalizeOperationId_(payload.operationId);
+  } catch (opErr) {
+    return { success: false, error: opErr.message };
+  }
   var requestId = 'CR' + Date.now() + '_' + generatePublicActionToken_().slice(0, 8);
   var now = new Date().toISOString();
 
@@ -1814,39 +1823,66 @@ function submitPublicChangeRequest_(payload) {
     var newSheet = getOrCreateSheet_(ss, 'T_変更申請');
     writeSheetHeaders_(newSheet, テーブル定義['T_変更申請']);
   }
-  appendRowsByHeaders_(ss, 'T_変更申請', [{
-    申請ID: requestId,
-    会員ID: stored.memberId,
-    会員種別コード: stored.memberType,
-    申請種別コード: requestType,
-    申請状態コード: 'PENDING',
-    申請内容JSON: JSON.stringify(changeData),
-    連絡先メールアドレス: stored.contactEmail,
-    申請者表示名: stored.applicantName,
-    申請日時: now,
-    処理日時: '',
-    処理者メールアドレス: '',
-    処理備考: '',
-    作成日時: now,
-    更新日時: now,
-    削除フラグ: false,
-  }]);
+  var outcome;
+  var lock = LockService.getScriptLock();
+  lock.waitLock(LOCK_WAIT_TIMEOUT_MS);
+  try {
+    outcome = runRecordedOperation_({
+      ss: ss, operationId: operationId, actionName: 'submitPublicChangeRequest', boundary: APP_SECURITY_BOUNDARY, actorId: '',
+    }, function(tx) {
+      txAppend_(tx, 'T_変更申請', {
+        申請ID: requestId,
+        会員ID: stored.memberId,
+        会員種別コード: stored.memberType,
+        申請種別コード: requestType,
+        申請状態コード: 'PENDING',
+        申請内容JSON: JSON.stringify(changeData),
+        連絡先メールアドレス: stored.contactEmail,
+        申請者表示名: stored.applicantName,
+        申請日時: now,
+        処理日時: '',
+        処理者メールアドレス: '',
+        処理備考: '',
+        作成日時: now,
+        更新日時: now,
+        削除フラグ: false,
+      });
+      return { success: true, requestId: requestId };
+    });
+  } catch (writeErr) {
+    return { success: false, error: writeErr && writeErr.message ? writeErr.message : String(writeErr) };
+  } finally {
+    lock.releaseLock();
+  }
+  var answer = { success: true, requestId: String((outcome.result && outcome.result.requestId) || ''),
+    operationId: operationId, alreadyApplied: !!outcome.alreadyApplied };
+  // 同じ操作ID の 2 回目は、受付メール・Chat を最初の送信のときに扱った（もう一度出さない）
+  if (outcome.alreadyApplied) return answer;
 
-  // v368: 申請者への受付確認メール（テンプレ化）
-  sendApplicationReceiptMail_(ss, {
-    contactEmail: stored.contactEmail,
-    applicantName: stored.applicantName,
-    requestId: requestId,
-    requestType: requestType,
-    memberTypeLabel: memberTypeLabel_(stored.memberType),
-  });
-  notifyMembershipChatForMember_(ss, 'REQUEST', stored.memberId, {
-    '手続種別': chatMembershipRequestTypeLabel_(requestType, changeData.withdrawalMethod),
-    '申請ID': requestId,
-    '日時': now,
-    '変更内容': buildChangeSummaryText_(changeData, requestType),
-    '異常内容': '',
-  });
+  // v368: 申請者への受付確認メール（テンプレ化）。送れなくても受付は済んでいる（mailFailed で知らせる）
+  try {
+    sendApplicationReceiptMail_(ss, {
+      contactEmail: stored.contactEmail,
+      applicantName: stored.applicantName,
+      requestId: requestId,
+      requestType: requestType,
+      memberTypeLabel: memberTypeLabel_(stored.memberType),
+    });
+  } catch (mailErr) {
+    Logger.log('[submitPublicChangeRequest] 受付メールを送れませんでした: ' + (mailErr && mailErr.message ? mailErr.message : String(mailErr)));
+    answer.mailFailed = true;
+  }
+  try {
+    notifyMembershipChatForMember_(ss, 'REQUEST', stored.memberId, {
+      '手続種別': chatMembershipRequestTypeLabel_(requestType, changeData.withdrawalMethod),
+      '申請ID': requestId,
+      '日時': now,
+      '変更内容': buildChangeSummaryText_(changeData, requestType),
+      '異常内容': '',
+    });
+  } catch (chatErr) {
+    Logger.log('[submitPublicChangeRequest] Chat の受付通知を出せませんでした');
+  }
 
-  return { success: true, requestId: requestId };
+  return answer;
 }

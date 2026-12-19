@@ -1,4 +1,4 @@
-// BUILD_INPUT_SHA256: 1e638be6ff90e064089f1365466b668a469a7082f8a3b4815ff6d4205158aadb
+// BUILD_INPUT_SHA256: d6c7492a40bd1c33c5bfd25ceb18a746d1a3e4bc724d7188415fc962848f98f4
 // gas-src/00_core_env.gs — 環境（本番かどうか）・DB の ID・設定のキー。
 // build はこのフォルダの .gs を名前順につなげてから 3 つの split を作る（scripts/lib/gas-source.mjs）。
 
@@ -3363,6 +3363,7 @@ function processApiRequest(action, payload) {
 
 
 
+// 2026-12-20（docs/340 §9.5・段 4 の 6 回目）: Chat の確定通知は書けた後・鍵の外で、新しく書いたときだけ（同じ操作ID の 2 回目は出さない）
 
 
 
@@ -3843,40 +3844,69 @@ function enqueueMemberApplicationChangeRequest_(payload) {
   // 重複判定など DB 状態に依存する検査は従来どおり承認時に行う。
   validateMemberApplicationPayload_(payload, memberType);
 
+  // 2026-12-20（docs/340 §9.5・段 4 の 6 回目・TRD §3.3 W1〜W3・W5・データ・IF §15.6）: 操作ID は入力の確認の後で確かめる。
+  // 申請の行と操作記録を鍵の中で 1 回の一括書き込みで書き、同じ操作ID の 2 回目は書かずに最初の受付番号を返す。
+  // 以前は鍵も操作ID も無く、応答が届かずに送り直すと申請が 2 件になった。受付メールと Chat は書けた後・鍵の外で、新しく書いたときだけ
+  var operationId = normalizeOperationId_(payload.operationId);
   var applicantName = memberType === 'BUSINESS'
     ? String(payload.officeName || '事業所会員申込').trim()
     : joinHumanNameParts_(payload.lastName, payload.firstName).trim();
+  // 申請の中身（承認が読む）に操作ID は入れない
+  var applicationPayload = {};
+  Object.keys(payload).forEach(function(k) { if (k !== 'operationId') applicationPayload[k] = payload[k]; });
   var requestId = 'CR' + Date.now() + '_' + generatePublicActionToken_().slice(0, 8);
   var now = new Date().toISOString();
   if (!ss.getSheetByName('T_変更申請')) {
     var newSheet = getOrCreateSheet_(ss, 'T_変更申請');
     writeSheetHeaders_(newSheet, テーブル定義['T_変更申請']);
   }
-  appendRowsByHeaders_(ss, 'T_変更申請', [{
-    申請ID: requestId,
-    会員ID: '',
-    会員種別コード: memberType,
-    申請種別コード: 'MEMBER_APPLICATION',
-    申請状態コード: 'PENDING',
-    申請内容JSON: JSON.stringify({ applicationPayload: payload }),
-    連絡先メールアドレス: contactEmail,
-    申請者表示名: applicantName,
-    申請日時: now,
-    処理日時: '',
-    処理者メールアドレス: '',
-    処理備考: '',
-    作成日時: now,
-    更新日時: now,
-    削除フラグ: false,
-  }]);
-  // v368: 申込受付メールをテンプレ化（システム設定で件名・本文を編集可能）
-  sendApplicationReceiptMail_(ss, {
-    contactEmail: contactEmail,
-    applicantName: applicantName,
-    requestId: requestId,
-    requestType: 'MEMBER_APPLICATION',
-    memberTypeLabel: memberTypeLabel_(memberType),
-  });
+  var outcome;
+  var lock = LockService.getScriptLock();
+  lock.waitLock(LOCK_WAIT_TIMEOUT_MS);
+  try {
+    outcome = runRecordedOperation_({
+      ss: ss, operationId: operationId, actionName: 'submitMemberApplication', boundary: APP_SECURITY_BOUNDARY, actorId: '',
+    }, function(tx) {
+      txAppend_(tx, 'T_変更申請', {
+        申請ID: requestId,
+        会員ID: '',
+        会員種別コード: memberType,
+        申請種別コード: 'MEMBER_APPLICATION',
+        申請状態コード: 'PENDING',
+        申請内容JSON: JSON.stringify({ applicationPayload: applicationPayload }),
+        連絡先メールアドレス: contactEmail,
+        申請者表示名: applicantName,
+        申請日時: now,
+        処理日時: '',
+        処理者メールアドレス: '',
+        処理備考: '',
+        作成日時: now,
+        更新日時: now,
+        削除フラグ: false,
+      });
+      return { queued: true, success: true, requestId: requestId };
+    });
+  } finally {
+    lock.releaseLock();
+  }
+  var answer = { queued: true, success: true, requestId: String((outcome.result && outcome.result.requestId) || ''),
+    operationId: operationId, alreadyApplied: !!outcome.alreadyApplied };
+  // 同じ操作ID の 2 回目は、受付メール・Chat を最初の送信のときに扱った（もう一度出さない）
+  if (outcome.alreadyApplied) return answer;
+  // v368: 申込受付メールをテンプレ化（システム設定で件名・本文を編集可能）。
+  // 送れなくても受付は済んでいる（失敗として返すと送り直しを誘うため、mailFailed で知らせる）
+  try {
+    sendApplicationReceiptMail_(ss, {
+      contactEmail: contactEmail,
+      applicantName: applicantName,
+      requestId: requestId,
+      requestType: 'MEMBER_APPLICATION',
+      memberTypeLabel: memberTypeLabel_(memberType),
+    });
+  } catch (mailErr) {
+    Logger.log('[submitMemberApplication] 受付メールを送れませんでした: ' + (mailErr && mailErr.message ? mailErr.message : String(mailErr)));
+    answer.mailFailed = true;
+  }
   notifyMembershipChatSafely_(ss, 'REQUEST', {
     '手続種別': chatMembershipRequestTypeLabel_('MEMBER_APPLICATION'),
     '会員名': applicantName,
@@ -3887,7 +3917,7 @@ function enqueueMemberApplicationChangeRequest_(payload) {
     '変更内容': '',
     '異常内容': '',
   });
-  return { queued: true, success: true, requestId: requestId };
+  return answer;
 }
 
 function submitMemberApplication_(payload) {
@@ -4158,6 +4188,12 @@ var MEMBER_CONVERSION_REQUIRED_COLUMNS_ = [
 // ── 会員セルフ退会申請（年度末退会予約）──────────────────────
 // パスワード再認証 → 会員状態を WITHDRAWAL_SCHEDULED に変更 → 退会日を年度末(3/31)に設定
 // アカウントは無効化しない（年度末までログイン可能）
+// 2026-12-20（docs/340 §9.5・段 4 の 6 回目・TRD §3.3 W1〜W3・W5・データ・IF §15.6）: 操作ID 必須。
+// パスワードの再確認は鍵の前。鍵の中で操作記録を確かめてから会員の状態・代表者を確かめ、会員の行の差分セルと操作記録を
+// 1 回の一括書き込みで書く（以前は行全体をその場で上書きしていた）。同じ操作ID の 2 回目は「申請済み」で断らずに最初の結果を返す。
+// キャッシュの消去は鍵を手放して書けた後、新しく書いたときだけ（Chat は入口が alreadyApplied を見て出す）
+
+// 本人の退会申請の計画（鍵の中で読んで確かめ、会員の行の差分セルを積む。DB に直接書かない）
 
 // ── 退会申請取り消し（年度末前のセルフ取り消し）──────────────
 // パスワード再認証 → WITHDRAWAL_SCHEDULED を ACTIVE に戻す → 退会日クリア
@@ -4238,6 +4274,12 @@ var ADMIN_BATCH_PERSON_WRITABLE_STAFF_ = [
 ];
 
 
+// 2026-12-20（docs/340 §9.5・段 4 の 6 回目・TRD §3.3 W1〜W3・W5・データ・IF §15.6）: 操作ID 必須。
+// 鍵の中で操作記録を確かめ、本人の照合・許可リスト・職員の扱い（今までどおり）を通して、会員の行と職員の行（事業所会員）を
+// 書き込み計画に積み、操作記録と 1 回の一括書き込みで書く。以前は会員の行と職員の行を 1 行ずつその場で書き、途中で止まると一部だけ残った。
+// 同じ操作ID の 2 回目は書かずに最初の結果を返す。キャッシュの消去は鍵を手放して書けた後、新しく書いたときだけ（Chat は入口が alreadyApplied を見て出す）
+
+// 本人の情報変更の計画（鍵の中で読んで確かめ、会員の行と職員の行を書き込み計画に積む。DB に直接書かない）
 
 
 // 2026-11-29（docs/307 S32 前半・RD BR-16）: 事業所の職員数上限（個別上限）を保存する値に決める。
@@ -4264,7 +4306,11 @@ var ADMIN_BATCH_PERSON_WRITABLE_STAFF_ = [
 // 退会予定日を過ぎた WITHDRAWAL_SCHEDULED を WITHDRAWN に昇格 + 認証アカウント無効化。退会にした人数を返す。
 
 
+// 2026-12-20（docs/340 §9.5・段 4 の 6 回目）: planTx（書き込み計画）を渡すと、同じ値で職員の行の差分セル・行の追加を計画に積み、
+// その場では書かない（会員本人の情報変更が、会員の行・操作記録と 1 回の一括書き込みで書くため）。渡さなければ今までどおりその場で書く。
+// 計画では、同じ職員ID が 2 回送られた保存は何も積まずに断る（以前は後の値が勝っていた）
 
+// planTx（書き込み計画）を渡すと、行の追加・差分セルを計画に積むだけにする（呼ぶのは職員の同期だけ）
 // gas-src/31_annual_fee.gs — 会計年度・年会費。
 // build はこのフォルダの .gs を名前順につなげてから 3 つの split を作る（scripts/lib/gas-source.mjs）。
 
@@ -7111,6 +7157,15 @@ function submitPublicChangeRequest_(payload) {
     return { success: false, error: '変更内容が指定されていません。変更したい項目に入力してください。' };
   }
 
+  // 2026-12-20（docs/340 §9.5・段 4 の 6 回目・TRD §3.3 W1〜W3・W5・データ・IF §15.6）: 操作ID は入力の確認の後で確かめる。
+  // 申請の行と操作記録を鍵の中で 1 回の一括書き込みで書き、同じ操作ID の 2 回目は書かずに最初の受付番号を返す。
+  // 以前は鍵も操作ID も無く、応答が届かずに送り直すと申請が 2 件になった。受付メールと Chat は書けた後・鍵の外で、新しく書いたときだけ
+  var operationId;
+  try {
+    operationId = normalizeOperationId_(payload.operationId);
+  } catch (opErr) {
+    return { success: false, error: opErr.message };
+  }
   var requestId = 'CR' + Date.now() + '_' + generatePublicActionToken_().slice(0, 8);
   var now = new Date().toISOString();
 
@@ -7120,41 +7175,68 @@ function submitPublicChangeRequest_(payload) {
     var newSheet = getOrCreateSheet_(ss, 'T_変更申請');
     writeSheetHeaders_(newSheet, テーブル定義['T_変更申請']);
   }
-  appendRowsByHeaders_(ss, 'T_変更申請', [{
-    申請ID: requestId,
-    会員ID: stored.memberId,
-    会員種別コード: stored.memberType,
-    申請種別コード: requestType,
-    申請状態コード: 'PENDING',
-    申請内容JSON: JSON.stringify(changeData),
-    連絡先メールアドレス: stored.contactEmail,
-    申請者表示名: stored.applicantName,
-    申請日時: now,
-    処理日時: '',
-    処理者メールアドレス: '',
-    処理備考: '',
-    作成日時: now,
-    更新日時: now,
-    削除フラグ: false,
-  }]);
+  var outcome;
+  var lock = LockService.getScriptLock();
+  lock.waitLock(LOCK_WAIT_TIMEOUT_MS);
+  try {
+    outcome = runRecordedOperation_({
+      ss: ss, operationId: operationId, actionName: 'submitPublicChangeRequest', boundary: APP_SECURITY_BOUNDARY, actorId: '',
+    }, function(tx) {
+      txAppend_(tx, 'T_変更申請', {
+        申請ID: requestId,
+        会員ID: stored.memberId,
+        会員種別コード: stored.memberType,
+        申請種別コード: requestType,
+        申請状態コード: 'PENDING',
+        申請内容JSON: JSON.stringify(changeData),
+        連絡先メールアドレス: stored.contactEmail,
+        申請者表示名: stored.applicantName,
+        申請日時: now,
+        処理日時: '',
+        処理者メールアドレス: '',
+        処理備考: '',
+        作成日時: now,
+        更新日時: now,
+        削除フラグ: false,
+      });
+      return { success: true, requestId: requestId };
+    });
+  } catch (writeErr) {
+    return { success: false, error: writeErr && writeErr.message ? writeErr.message : String(writeErr) };
+  } finally {
+    lock.releaseLock();
+  }
+  var answer = { success: true, requestId: String((outcome.result && outcome.result.requestId) || ''),
+    operationId: operationId, alreadyApplied: !!outcome.alreadyApplied };
+  // 同じ操作ID の 2 回目は、受付メール・Chat を最初の送信のときに扱った（もう一度出さない）
+  if (outcome.alreadyApplied) return answer;
 
-  // v368: 申請者への受付確認メール（テンプレ化）
-  sendApplicationReceiptMail_(ss, {
-    contactEmail: stored.contactEmail,
-    applicantName: stored.applicantName,
-    requestId: requestId,
-    requestType: requestType,
-    memberTypeLabel: memberTypeLabel_(stored.memberType),
-  });
-  notifyMembershipChatForMember_(ss, 'REQUEST', stored.memberId, {
-    '手続種別': chatMembershipRequestTypeLabel_(requestType, changeData.withdrawalMethod),
-    '申請ID': requestId,
-    '日時': now,
-    '変更内容': buildChangeSummaryText_(changeData, requestType),
-    '異常内容': '',
-  });
+  // v368: 申請者への受付確認メール（テンプレ化）。送れなくても受付は済んでいる（mailFailed で知らせる）
+  try {
+    sendApplicationReceiptMail_(ss, {
+      contactEmail: stored.contactEmail,
+      applicantName: stored.applicantName,
+      requestId: requestId,
+      requestType: requestType,
+      memberTypeLabel: memberTypeLabel_(stored.memberType),
+    });
+  } catch (mailErr) {
+    Logger.log('[submitPublicChangeRequest] 受付メールを送れませんでした: ' + (mailErr && mailErr.message ? mailErr.message : String(mailErr)));
+    answer.mailFailed = true;
+  }
+  try {
+    notifyMembershipChatForMember_(ss, 'REQUEST', stored.memberId, {
+      '手続種別': chatMembershipRequestTypeLabel_(requestType, changeData.withdrawalMethod),
+      '申請ID': requestId,
+      '日時': now,
+      '変更内容': buildChangeSummaryText_(changeData, requestType),
+      '異常内容': '',
+    });
+  } catch (chatErr) {
+    Logger.log('[submitPublicChangeRequest] Chat の受付通知を出せませんでした');
+  }
 
-  return { success: true, requestId: requestId };
+  return answer;
 }
 // gas-src/60_mail.gs — メール（既定の文面・送信・テンプレート・一括メール・Chat 通知）。
 // build はこのフォルダの .gs を名前順につなげてから 3 つの split を作る（scripts/lib/gas-source.mjs）。

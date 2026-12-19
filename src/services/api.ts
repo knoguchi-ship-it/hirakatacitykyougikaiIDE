@@ -20,7 +20,7 @@ import {
 import { EMAIL_PATTERN, PHONE_PATTERN, CARE_MANAGER_NO_PATTERN } from '../shared/validators';
 import { callGcpApi, withPreviewRole } from '../shared/api-base';
 import { GasTransportError, convertWithOutcomeCheck } from '../shared/memberConversionOutcome';
-import { submitWithOutcomeCheck, type OperationLookup } from '../shared/operationOutcome';
+import { createOperationIdKeeper, submitWithOutcomeCheck, type OperationLookup } from '../shared/operationOutcome';
 import { setMasterOptions } from '../shared/masterOptions';
 import type { LinePostNotification } from '../shared/linePostNotice';
 import { AdminDashboardData, AdminPermissionData, AnnualFeeAdminData, AnnualFeeAdminRecord, RoleDefinition, MenuRegistryEntry } from '../types';
@@ -492,6 +492,11 @@ const GAS_RUNTIME_REQUIRED_MESSAGE = 'この画面は Google Apps Script Web ア
 // --- GAS Implementation (Production) ---
 class GasApiClient implements ApiClient {
   private memberSessionToken: string | null = null;
+  // 2026-12-20（データ・IF §15.6・docs/340 §9.5 段 4 の 6 回目）: 公開の入会申込と会員本人の操作の操作ID。
+  // 同じ内容の送り直しには同じ操作ID を使い、受け付けられたら新しくする（サーバーは同じ操作ID の 2 回目を書かない）
+  private readonly memberApplicationOps = createOperationIdKeeper();
+  private readonly withdrawSelfOps = createOperationIdKeeper();
+  private readonly updateMemberSelfOps = createOperationIdKeeper();
 
   setMemberSessionToken(token: string | null): void {
     this.memberSessionToken = token;
@@ -635,7 +640,14 @@ class GasApiClient implements ApiClient {
   }
 
   async updateMemberSelf(member: Member, loginId: string): Promise<void> {
-    return this.callAction('updateMemberSelf', { ...member, loginId, ...this.memberSessionPayload() });
+    type R = { updated: boolean; memberId: string };
+    const request = { ...member, loginId };
+    const operationId = this.updateMemberSelfOps.idFor(JSON.stringify(request));
+    await submitWithOutcomeCheck<typeof request & { operationId?: string }, R>({ ...request, operationId }, {
+      send: (p) => this.callAction<R>('updateMemberSelf', { ...p, ...this.memberSessionPayload() }),
+      lookup: (id) => this.callAction<OperationLookup<R>>('getOperationResult', { operationId: id, ...this.memberSessionPayload() }),
+    });
+    this.updateMemberSelfOps.reset();
   }
 
   async changePassword(loginId: string, currentPassword: string, newPassword: string): Promise<void> {
@@ -1012,7 +1024,13 @@ class GasApiClient implements ApiClient {
     return this.callAction<TrainingStats>('getTrainingStats', { trainingId });
   }
   async submitMemberApplication(payload: any): Promise<any> {
-    return this.callAction('submitMemberApplication', payload);
+    const operationId = this.memberApplicationOps.idFor(JSON.stringify(payload));
+    const result = await submitWithOutcomeCheck<any, any>({ ...payload, operationId }, {
+      send: (p) => this.callAction('submitMemberApplication', p),
+      lookup: (id) => this.callAction<OperationLookup<any>>('getOperationResult', { operationId: id }),
+    });
+    this.memberApplicationOps.reset();
+    return result;
   }
 
   async withdrawMember(memberId: string, withdrawnDate?: string, midYearWithdrawal?: boolean): Promise<{ withdrawn: boolean; memberId: string; withdrawnDate: string }> {
@@ -1020,7 +1038,15 @@ class GasApiClient implements ApiClient {
   }
 
   async withdrawSelf(loginId: string, password: string, memberId: string): Promise<{ scheduled: boolean; memberId: string; withdrawnDate: string }> {
-    return this.callAction('withdrawSelf', { loginId, password, memberId, ...this.memberSessionPayload() });
+    type R = { scheduled: boolean; memberId: string; withdrawnDate: string };
+    // 退会の申請は内容が 1 つなので、パスワードを操作ID の鍵に入れない（同じ会員の送り直しは同じ操作ID）
+    const operationId = this.withdrawSelfOps.idFor(`${loginId}|${memberId}`);
+    const result = await submitWithOutcomeCheck<{ loginId: string; password: string; memberId: string; operationId?: string }, R>({ loginId, password, memberId, operationId }, {
+      send: (p) => this.callAction<R>('withdrawSelf', { ...p, ...this.memberSessionPayload() }),
+      lookup: (id) => this.callAction<OperationLookup<R>>('getOperationResult', { operationId: id, ...this.memberSessionPayload() }),
+    });
+    this.withdrawSelfOps.reset();
+    return result;
   }
 
   async cancelWithdrawalSelf(loginId: string, password: string, memberId: string): Promise<{ canceled: boolean; memberId: string }> {
