@@ -107,20 +107,19 @@ test('会員・管理画面の経路は重複判定を通る。公開の申込�
     '公開の申込が同じ人の 2 件目を断っている（BR-23 v2.8）');
   // 会員の経路は読んだ行で同じ規則（isMemberApplicationRecord_）を使う（2026-12-19 docs/340 段 2）
   assert.ok(entryPoint('planMemberTrainingApplication_').includes('isMemberApplicationRecord_('), '会員の申込が重複を見ていない');
-  for (const fn of ['addRosterEntry_', 'addGuestRosterEntry_']) {
-    assert.ok(
-      entryPoint(fn).includes('findExistingTrainingApplication_('),
-      `${fn} が重複判定を通っていない（どこから登録しても 1 人の申込は 1 人）`,
-    );
-  }
+  // 名簿の追加も読んだ行で重複を見る（2026-12-19 docs/340 段 2。動かして確かめるのは test:training-apply-external）
+  assert.ok(entryPoint('planRosterMemberAdd_').includes('isMemberApplicationRecord_('), '名簿の会員追加が重複を見ていない');
+  assert.match(entryPoint('planRosterGuestAdd_'), /already_applied/, '名簿のゲスト追加が重複を見ていない');
 });
 
 test('外部申込者は毎回作り直さず、同一人物を再利用する', () => {
   // 公開の申込は読んだ行の中からメールアドレスで探す（同じ正規化）。増やさないことは test:training-apply-external が動かして確かめる
-  assert.ok(entryPoint('planExternalTrainingApplication_').includes('normalizeApplicantEmailKey_('));
-  for (const fn of ['addGuestRosterEntry_']) {
+  assert.ok(entryPoint('txResolveExternalApplicant_').includes('normalizeApplicantEmailKey_('));
+  // 公開の申込と名簿のゲスト追加は、同じ解決（txResolveExternalApplicant_）を通る
+  assert.ok(entryPoint('planExternalTrainingApplication_').includes('txResolveExternalApplicant_('));
+  for (const fn of ['planRosterGuestAdd_']) {
     const body = entryPoint(fn);
-    assert.ok(body.includes('resolveOrCreateExternalApplicant_('), `${fn} が同一人物の解決を通っていない`);
+    assert.ok(body.includes('txResolveExternalApplicant_('), `${fn} が同一人物の解決を通っていない`);
     assert.ok(
       !/Utilities\.getUuid\(\)/.test(body),
       `${fn} が外部申込者IDを直接発行している（同じ人が増える）`,
@@ -133,13 +132,13 @@ test('定員判定も 3 経路で共通ルールを使う', () => {
   assert.ok(entryPoint('planMemberTrainingApplication_').includes('appliedRowsInSnap_('));
   // 公開の申込は読んだ行で数える（countAppliedApplicants_ と同じ getTrainingApplicationRows_ の appliedOnly）
   assert.match(entryPoint('planExternalTrainingApplication_'), /getTrainingApplicationRows_\(tx\.ss, \{\s*appliedOnly: true/);
-  for (const fn of ['addRosterEntry_', 'addGuestRosterEntry_']) {
-    assert.ok(entryPoint(fn).includes('evaluateTrainingCapacityForTraining_('), `${fn} が定員を見ていない`);
+  for (const fn of ['planRosterMemberAdd_', 'planRosterGuestAdd_']) {
+    assert.ok(entryPoint(fn).includes('appliedRowsInSnap_('), `${fn} が定員を見ていない`);
   }
 });
 
 test('管理画面からは定員を超えられるが、超えたことを返す', () => {
-  for (const fn of ['addRosterEntry_', 'addGuestRosterEntry_']) {
+  for (const fn of ['planRosterMemberAdd_', 'planRosterGuestAdd_']) {
     const body = entryPoint(fn);
     assert.ok(body.includes('capacityExceeded:'), `${fn} が超過を返していない（画面で気づけない）`);
     assert.ok(

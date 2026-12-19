@@ -1,4 +1,4 @@
-// BUILD_INPUT_SHA256: ca0c4e3bd57681c37de4c1c4de2a11c7ca36be613837e0239e5bdbb2742cc5e9
+// BUILD_INPUT_SHA256: 0f3bb2a03214a1cd848a9d5624dbf2476f8053027766ee0e7fc23e9e9cdd30de
 // gas-src/00_core_env.gs — 環境（本番かどうか）・DB の ID・設定のキー。
 // build はこのフォルダの .gs を名前順につなげてから 3 つの split を作る（scripts/lib/gas-source.mjs）。
 
@@ -7560,21 +7560,38 @@ function computeTrainingAvailability_(trainingRow, options) {
 
 /**
  * 出欠を一括更新（全員出席セット等）。
+ * 2026-12-19 docs/340 段 2（TRD §3.3 W2・W8）: 以前は 1 件ごとに申込表を全部読み直して 1 行ずつ書いていた
+ * （途中で失敗すると一部だけ保存された）。1 回読んで、確かめてから、1 回の一括書き込みで全員分を書く。
+ * 同じ値の上書きなので操作ID は使わない（データ・IF §15.1 の対象外）。結果の形（results）は以前と同じ。
  */
+
+// ── 名簿の書き込み（管理画面・2026-12-19 docs/340 段 2・TRD §3.3 W1〜W8・データ・IF §15）─────────────
+// 以前は鍵を取らず、申込行・外部申込者・申込者数を別々に書き、数え直しのたびに関係表を読み直していた。
+// 追加・ゲスト追加・取消を、読むのは 1 回、申込（と外部申込者）・申込者数・操作記録を 1 回の一括書き込みにする。
+// 同じ操作ID の 2 回目は書かずに前の結果を返す。断るとき（重複・見つからない）は以前と同じ { error } を返す。
+
+
+
+// 外部申込者をメールアドレスで探し、いれば空欄だけ埋め、いなければ作る（書き込み計画に予約するだけ）。
+// メールアドレスが空なら必ず新しく作る（resolveOrCreateExternalApplicant_ と同じ規則）。登録済みの値は上書きしない
 
 /**
  * 管理者による申込者の手動追加（会員・職員）。
- * payload: { trainingId, memberId? | staffId? }
+ * payload: { trainingId, memberId? | staffId?, memo?, operationId }
  */
 
+
 /**
- * 管理者によるゲスト（非会員）申込追加。T_外部申込者 + T_研修申込 を 1 トランザクションで作成。
- * payload: { trainingId, guest: { name, kana?, email?, phone?, officeName? } }
+ * 管理者によるゲスト（非会員）申込追加。外部申込者と申込を 1 回の一括書き込みで作る。
+ * payload: { trainingId, guest: { name, kana?, email?, phone?, officeName? }, memo?, operationId }
  */
+
 
 /**
  * 管理者による申込キャンセル。物理削除はせず、申込状態=CANCELED + 取消日時 を記録。
+ * 2026-12-19: 申込中のものだけ取り消す（以前は取消済みでも取消日時を書き換え、備考に重ねて書いていた）
  */
+
 
 /**
  * 申込レコードの編集（事務局メモのみ変更可能 - データ整合性のため）。

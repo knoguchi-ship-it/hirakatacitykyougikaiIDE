@@ -982,39 +982,9 @@ function planExternalTrainingApplication_(tx, snap, input, nowIso) {
   // 外部申込者はメールアドレスで同じ人とみなす（氏名での見分け・確認待ちは BR-23 の別の改修・docs/339）。
   // 2026-12-19 BR-23 v2.8: 同じ研修・同じ外部申込者の 2 件目も断らない（別のブラウザ・セッションからの申込は止められない）。
   // 同じ画面の二重送信は操作ID で 1 件にまとまる
-  var externals = snap['T_外部申込者'] || [];
-  var emailKey = normalizeApplicantEmailKey_(input.email);
-  var exIndex = -1;
-  for (var x = 0; x < externals.length; x += 1) {
-    if (toBoolean_(externals[x]['削除フラグ'])) continue;
-    if (normalizeApplicantEmailKey_(externals[x]['メールアドレス']) === emailKey) { exIndex = x; break; }
-  }
-  var externalId;
-  if (exIndex >= 0) {
-    externalId = String(externals[exIndex]['外部申込者ID'] || '');
-    // 登録済みの値は上書きしない（空欄だけ埋める・2026-10-13 の乗っ取り対策）
-    var exHeaders = txHeaders_(tx, 'T_外部申込者');
-    var exOrig = exHeaders.map(function(h) { return externals[exIndex][h] === undefined ? '' : externals[exIndex][h]; });
-    var exNext = exOrig.slice();
-    var fills = { '氏名': input.name, 'フリガナ': input.kana, '電話番号': input.phone, '事業所名': input.officeName };
-    var filled = false;
-    Object.keys(fills).forEach(function(h) {
-      var col = exHeaders.indexOf(h);
-      var value = String(fills[h] || '').trim();
-      if (col < 0 || !value || String(exOrig[col] == null ? '' : exOrig[col]).trim() !== '') return;
-      exNext[col] = value;
-      filled = true;
-    });
-    if (filled && exHeaders.indexOf('更新日時') >= 0) exNext[exHeaders.indexOf('更新日時')] = nowIso;
-    if (filled) txUpdateRow_(tx, 'T_外部申込者', exIndex + 2, exOrig, exNext);
-  } else {
-    externalId = 'EXT-' + Utilities.getUuid().slice(0, 8).toUpperCase();
-    txAppend_(tx, 'T_外部申込者', {
-      '外部申込者ID': externalId, '氏名': input.name, 'フリガナ': input.kana, 'メールアドレス': input.email,
-      '電話番号': input.phone, '事業所名': input.officeName,
-      '同意日時': nowIso, '作成日時': nowIso, '更新日時': nowIso, '削除フラグ': false,
-    });
-  }
+  var externalId = txResolveExternalApplicant_(tx, snap, {
+    name: input.name, kana: input.kana, email: input.email, phone: input.phone, officeName: input.officeName,
+  }, nowIso).externalId;
 
   // BR-21: 会員かどうか。尋ねない研修では番号を受け取っても照合も保存もしない。
   var membership = { code: 'NOT_ASKED', memberId: '', staffId: '' };

@@ -971,14 +971,21 @@ class GasApiClient implements ApiClient {
   saveAttendanceBatch(entries: Array<{ applyId: string; status: AttendanceStatus }>) {
     return this.callAction<{ results: any[] }>('saveAttendanceBatch', { entries });
   }
+  // 2026-12-19 docs/340 段 2・データ・IF §15: 名簿の追加・取消は操作ID をつけ、通信が途切れたら送り直さずに照会する
+  private submitRosterWrite<P extends object, R extends object>(action: string, payload: P): Promise<R> {
+    return submitWithOutcomeCheck<P & { operationId?: string }, R>(payload, {
+      send: (p) => this.callAction<R>(action, p),
+      lookup: (operationId) => this.callAction<OperationLookup<R>>('getOperationResult', { operationId }),
+    });
+  }
   addRosterEntry(payload: { trainingId: string; memberId?: string; staffId?: string; memo?: string }) {
-    return this.callAction<{ ok: boolean; applyId?: string; error?: string; capacityExceeded?: boolean; capacity?: number; applicants?: number }>('addRosterEntry', payload);
+    return this.submitRosterWrite<typeof payload, { ok: boolean; applyId?: string; error?: string; capacityExceeded?: boolean; capacity?: number; applicants?: number }>('addRosterEntry', payload);
   }
   addGuestRosterEntry(payload: { trainingId: string; guest: { name: string; kana?: string; email?: string; phone?: string; officeName?: string }; memo?: string }) {
-    return this.callAction<{ ok: boolean; applyId?: string; externalId?: string; error?: string; reusedExternal?: boolean; capacityExceeded?: boolean; capacity?: number; applicants?: number }>('addGuestRosterEntry', payload);
+    return this.submitRosterWrite<typeof payload, { ok: boolean; applyId?: string; externalId?: string; error?: string; reusedExternal?: boolean; capacityExceeded?: boolean; capacity?: number; applicants?: number }>('addGuestRosterEntry', payload);
   }
   cancelRosterEntry(payload: { applyId: string; reason?: string }) {
-    return this.callAction<{ ok: boolean; error?: string }>('cancelRosterEntry', payload);
+    return this.submitRosterWrite<typeof payload, { ok: boolean; error?: string }>('cancelRosterEntry', payload);
   }
   updateRosterEntry(payload: { applyId: string; adminMemo?: string }) {
     return this.callAction<{ ok: boolean; error?: string }>('updateRosterEntry', payload);

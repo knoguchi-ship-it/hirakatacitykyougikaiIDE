@@ -1,4 +1,4 @@
-// BUILD_INPUT_SHA256: 2f705e103531d70c1739b3ee6b4e7e59f8f8b748c81ee098ee66dd87bce97a87
+// BUILD_INPUT_SHA256: 249fdb6d9611073068ae45a68836ffb12bc2309a31618966c67c7b62e975d36e
 // gas-src/00_core_env.gs — 環境（本番かどうか）・DB の ID・設定のキー。
 // build はこのフォルダの .gs を名前順につなげてから 3 つの split を作る（scripts/lib/gas-source.mjs）。
 
@@ -4794,21 +4794,73 @@ function computeTrainingAvailability_(trainingRow, options) {
 
 /**
  * 出欠を一括更新（全員出席セット等）。
+ * 2026-12-19 docs/340 段 2（TRD §3.3 W2・W8）: 以前は 1 件ごとに申込表を全部読み直して 1 行ずつ書いていた
+ * （途中で失敗すると一部だけ保存された）。1 回読んで、確かめてから、1 回の一括書き込みで全員分を書く。
+ * 同じ値の上書きなので操作ID は使わない（データ・IF §15.1 の対象外）。結果の形（results）は以前と同じ。
  */
+
+// ── 名簿の書き込み（管理画面・2026-12-19 docs/340 段 2・TRD §3.3 W1〜W8・データ・IF §15）─────────────
+// 以前は鍵を取らず、申込行・外部申込者・申込者数を別々に書き、数え直しのたびに関係表を読み直していた。
+// 追加・ゲスト追加・取消を、読むのは 1 回、申込（と外部申込者）・申込者数・操作記録を 1 回の一括書き込みにする。
+// 同じ操作ID の 2 回目は書かずに前の結果を返す。断るとき（重複・見つからない）は以前と同じ { error } を返す。
+
+
+
+// 外部申込者をメールアドレスで探し、いれば空欄だけ埋め、いなければ作る（書き込み計画に予約するだけ）。
+// メールアドレスが空なら必ず新しく作る（resolveOrCreateExternalApplicant_ と同じ規則）。登録済みの値は上書きしない
+function txResolveExternalApplicant_(tx, snap, info, nowIso) {
+  var externals = snap['T_外部申込者'] || [];
+  var emailKey = normalizeApplicantEmailKey_(info.email);
+  var exIndex = -1;
+  if (emailKey) {
+    for (var x = 0; x < externals.length; x += 1) {
+      if (toBoolean_(externals[x]['削除フラグ'])) continue;
+      if (normalizeApplicantEmailKey_(externals[x]['メールアドレス']) === emailKey) { exIndex = x; break; }
+    }
+  }
+  if (exIndex >= 0) {
+    var exHeaders = txHeaders_(tx, 'T_外部申込者');
+    var exOrig = exHeaders.map(function(h) { return externals[exIndex][h] === undefined ? '' : externals[exIndex][h]; });
+    var exNext = exOrig.slice();
+    var fills = { '氏名': info.name, 'フリガナ': info.kana, '電話番号': info.phone, '事業所名': info.officeName };
+    var filled = false;
+    Object.keys(fills).forEach(function(h) {
+      var col = exHeaders.indexOf(h);
+      var value = String(fills[h] || '').trim();
+      if (col < 0 || !value || String(exOrig[col] == null ? '' : exOrig[col]).trim() !== '') return;
+      exNext[col] = value;
+      filled = true;
+    });
+    if (filled && exHeaders.indexOf('更新日時') >= 0) exNext[exHeaders.indexOf('更新日時')] = nowIso;
+    if (filled) txUpdateRow_(tx, 'T_外部申込者', exIndex + 2, exOrig, exNext);
+    return { externalId: String(externals[exIndex]['外部申込者ID'] || ''), created: false };
+  }
+  var externalId = 'EXT-' + Utilities.getUuid().slice(0, 8).toUpperCase();
+  txAppend_(tx, 'T_外部申込者', {
+    '外部申込者ID': externalId, '氏名': String(info.name || ''), 'フリガナ': String(info.kana || ''),
+    'メールアドレス': String(info.email || ''), '電話番号': String(info.phone || ''), '事業所名': String(info.officeName || ''),
+    '同意日時': nowIso, '作成日時': nowIso, '更新日時': nowIso, '削除フラグ': false,
+  });
+  return { externalId: externalId, created: true };
+}
 
 /**
  * 管理者による申込者の手動追加（会員・職員）。
- * payload: { trainingId, memberId? | staffId? }
+ * payload: { trainingId, memberId? | staffId?, memo?, operationId }
  */
 
+
 /**
- * 管理者によるゲスト（非会員）申込追加。T_外部申込者 + T_研修申込 を 1 トランザクションで作成。
- * payload: { trainingId, guest: { name, kana?, email?, phone?, officeName? } }
+ * 管理者によるゲスト（非会員）申込追加。外部申込者と申込を 1 回の一括書き込みで作る。
+ * payload: { trainingId, guest: { name, kana?, email?, phone?, officeName? }, memo?, operationId }
  */
+
 
 /**
  * 管理者による申込キャンセル。物理削除はせず、申込状態=CANCELED + 取消日時 を記録。
+ * 2026-12-19: 申込中のものだけ取り消す（以前は取消済みでも取消日時を書き換え、備考に重ねて書いていた）
  */
+
 
 /**
  * 申込レコードの編集（事務局メモのみ変更可能 - データ整合性のため）。
@@ -5986,39 +6038,9 @@ function planExternalTrainingApplication_(tx, snap, input, nowIso) {
   // 外部申込者はメールアドレスで同じ人とみなす（氏名での見分け・確認待ちは BR-23 の別の改修・docs/339）。
   // 2026-12-19 BR-23 v2.8: 同じ研修・同じ外部申込者の 2 件目も断らない（別のブラウザ・セッションからの申込は止められない）。
   // 同じ画面の二重送信は操作ID で 1 件にまとまる
-  var externals = snap['T_外部申込者'] || [];
-  var emailKey = normalizeApplicantEmailKey_(input.email);
-  var exIndex = -1;
-  for (var x = 0; x < externals.length; x += 1) {
-    if (toBoolean_(externals[x]['削除フラグ'])) continue;
-    if (normalizeApplicantEmailKey_(externals[x]['メールアドレス']) === emailKey) { exIndex = x; break; }
-  }
-  var externalId;
-  if (exIndex >= 0) {
-    externalId = String(externals[exIndex]['外部申込者ID'] || '');
-    // 登録済みの値は上書きしない（空欄だけ埋める・2026-10-13 の乗っ取り対策）
-    var exHeaders = txHeaders_(tx, 'T_外部申込者');
-    var exOrig = exHeaders.map(function(h) { return externals[exIndex][h] === undefined ? '' : externals[exIndex][h]; });
-    var exNext = exOrig.slice();
-    var fills = { '氏名': input.name, 'フリガナ': input.kana, '電話番号': input.phone, '事業所名': input.officeName };
-    var filled = false;
-    Object.keys(fills).forEach(function(h) {
-      var col = exHeaders.indexOf(h);
-      var value = String(fills[h] || '').trim();
-      if (col < 0 || !value || String(exOrig[col] == null ? '' : exOrig[col]).trim() !== '') return;
-      exNext[col] = value;
-      filled = true;
-    });
-    if (filled && exHeaders.indexOf('更新日時') >= 0) exNext[exHeaders.indexOf('更新日時')] = nowIso;
-    if (filled) txUpdateRow_(tx, 'T_外部申込者', exIndex + 2, exOrig, exNext);
-  } else {
-    externalId = 'EXT-' + Utilities.getUuid().slice(0, 8).toUpperCase();
-    txAppend_(tx, 'T_外部申込者', {
-      '外部申込者ID': externalId, '氏名': input.name, 'フリガナ': input.kana, 'メールアドレス': input.email,
-      '電話番号': input.phone, '事業所名': input.officeName,
-      '同意日時': nowIso, '作成日時': nowIso, '更新日時': nowIso, '削除フラグ': false,
-    });
-  }
+  var externalId = txResolveExternalApplicant_(tx, snap, {
+    name: input.name, kana: input.kana, email: input.email, phone: input.phone, officeName: input.officeName,
+  }, nowIso).externalId;
 
   // BR-21: 会員かどうか。尋ねない研修では番号を受け取っても照合も保存もしない。
   var membership = { code: 'NOT_ASKED', memberId: '', staffId: '' };

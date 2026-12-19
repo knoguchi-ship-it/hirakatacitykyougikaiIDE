@@ -33,13 +33,16 @@ const fn = (name: string) => block(source, `function ${name}(`);
 const T_H = ['研修ID', '研修名', '定員', '申込者数', '更新日時', '削除フラグ', '__mode', '__asks', '申込開始日', '申込締切日'];
 const EX_H = ['外部申込者ID', '氏名', 'フリガナ', 'メールアドレス', '電話番号', '事業所名', '同意日時', '作成日時', '更新日時', '削除フラグ'];
 const AP_H = ['申込ID', '研修ID', '会員ID', '申込者区分コード', '申込者ID', '職員ID', '申込状態コード', '申込日時', '取消日時', '備考',
-  '作成日時', '更新日時', '削除フラグ', '会員照合結果コード', '照合会員ID', '照合職員ID', '申告介護支援専門員番号'];
+  '作成日時', '更新日時', '削除フラグ', '会員照合結果コード', '照合会員ID', '照合職員ID', '申告介護支援専門員番号',
+  '外部申込者ID', '出欠状態コード', '出欠記録日時', '出欠記録者メール', '事務局メモ'];
 const OP_H = ['操作ID', 'action', '境界', '実行者', '結果JSON', '実行日時'];
 
 const NAMES = ['publicApplyRefusal_', 'planExternalTrainingApplication_', 'planExternalTrainingCancel_',
   'findTrainingInSnap_', 'assertMemberApplicantInSnap_', 'txTrainingApplicantCount_', 'appliedRowsInSnap_',
   'planMemberTrainingApplication_', 'planMemberTrainingCancel_', 'isMemberApplicationRecord_',
-  'getApplicationApplicantType_', 'getApplicationApplicantId_', 'normalizeApplicantEmailKey_',
+  'getApplicationApplicantType_', 'getApplicationApplicantId_',
+  'rosterRefusal_', 'txResolveExternalApplicant_', 'planRosterMemberAdd_', 'planRosterGuestAdd_', 'planRosterCancel_',
+  'saveAttendanceBatch_', 'normalizeApplicantEmailKey_',
   'normalizeOperationId_', 'findOperationRecord_', 'operationRecordResult_', 'txRecordOperation_',
   'confirmRecordAppliedViaApi_', 'runRecordedOperation_',
   'rehearsalCellKey_', 'createSheetWriteTx_', 'txHeaders_', 'txUpdateRow_', 'txAppend_', 'isPlainDateString_', 'isPlainNumberString_',
@@ -69,10 +72,15 @@ function load(db: ReturnType<typeof fakeDb>) {
       });
     }
     function isTrainingCancelable_(row, cols) { return row[cols['__mode']] !== 'nocancel'; }
+    var Session = { getActiveUser: function() { return { getEmail: function() { return 'op@example.test'; } }; } };
+    function checkAdminBySession_() { return true; }
+    function getOrCreateDatabase_() { return deps.db; }
+    function clearAllDataCache_() {}
+    function isKnownMasterCode_(ss, m, code) { return ['PRESENT', 'ABSENT', 'UNRECORDED'].indexOf(code) >= 0; }
     function generateTrainingApplyId_() { deps.applySeq += 1; return 'AP-TEST' + deps.applySeq; }
   `;
   const body = env + NAMES.map(fn).join('\n') + `\nreturn { ${NAMES.map((n) => `${n}: ${n}`).join(', ')} };`;
-  const deps = { rowsOf, uuid: 0, applySeq: 0, batch: (requests: any[]) => applyBatch(db, requests) };
+  const deps = { db, rowsOf, uuid: 0, applySeq: 0, batch: (requests: any[]) => applyBatch(db, requests) };
   return new Function(body)(deps) as Record<string, (...a: any[]) => any>;
 }
 
@@ -355,4 +363,98 @@ test('★会員の配線: 操作ID と本人（セッション）を確かめ、
   assert.match(applyApi, /'getOperationResult'/);
   const ui = fs.readFileSync('src/components/TrainingApply.tsx', 'utf8');
   assert.match(ui, /useSubmitGuard\(\)/);
+});
+
+// ── 管理画面の名簿（追加・ゲスト追加・取消・出欠の一括）────────────────────────────────
+function rosterWrite(gas: any, db: any, plan: string, input: any, operationId = `op-roster-${String(++opSeq).padStart(4, '0')}`) {
+  return gas.runRecordedOperation_({ ss: db, operationId, actionName: plan, boundary: 'admin', actorId: 'A:op' }, (tx: any) =>
+    gas[plan](tx, snapOf(db), { operatorEmail: 'op@example.test', memo: '', ...input }, NOW));
+}
+
+test('名簿の会員追加: 1 回の一括書き込み。重複は { error: already_applied }、定員超えは通して知らせる', () => {
+  const db = newDb({ capacity: 1 });
+  const gas = load(db);
+  const first = rosterWrite(gas, db, 'planRosterMemberAdd_', { trainingId: 'T1', memberId: 'M1', staffId: '' });
+  assert.equal(first.result.ok, true);
+  assert.equal(first.result.capacityExceeded, false);
+  assert.equal(db.batchCalls, 1);
+  assert.equal(db.directWrites.count, 0);
+  assert.throws(() => rosterWrite(gas, db, 'planRosterMemberAdd_', { trainingId: 'T1', memberId: 'M1', staffId: '' }),
+    (e: any) => e.rosterRefusal.error === 'already_applied' && e.rosterRefusal.applyId === first.result.applyId);
+  const over = rosterWrite(gas, db, 'planRosterMemberAdd_', { trainingId: 'T1', memberId: 'M2', staffId: 'S1' });
+  assert.deepEqual([over.result.capacityExceeded, over.result.applicants], [true, 2]);
+  assert.equal(rowsOf(db, 'T_研修')[0]['申込者数'], 2);
+  assert.throws(() => rosterWrite(gas, db, 'planRosterMemberAdd_', { trainingId: 'NOPE', memberId: 'M1', staffId: '' }),
+    (e: any) => e.rosterRefusal.error === 'training not found');
+});
+
+test('名簿のゲスト追加: 同じメールの人を再利用し、同じ研修の 2 件目は断る。メールが空なら新しい人', () => {
+  const db = newDb({ externals: [['EXT-OLD', '★登録 済子', '', 'guest@example.test', '', '', '', '', '', false]] });
+  const gas = load(db);
+  const g = rosterWrite(gas, db, 'planRosterGuestAdd_', { trainingId: 'T1', guest: { name: '★ゲスト', email: 'GUEST@example.test' } });
+  assert.equal(g.result.externalId, 'EXT-OLD');
+  assert.equal(g.result.reusedExternal, true);
+  assert.equal(rowsOf(db, 'T_外部申込者')[0]['氏名'], '★登録 済子', '登録済みの氏名を上書きしない');
+  assert.throws(() => rosterWrite(gas, db, 'planRosterGuestAdd_', { trainingId: 'T1', guest: { name: '★ゲスト', email: 'guest@example.test' } }),
+    (e: any) => e.rosterRefusal.error === 'already_applied');
+  rosterWrite(gas, db, 'planRosterGuestAdd_', { trainingId: 'T1', guest: { name: '★メールなし', email: '' } });
+  assert.equal(rowsOf(db, 'T_外部申込者').length, 2);
+  assert.equal(applyRows(db).length, 2);
+});
+
+test('名簿の取消: 申込中だけ取り消し、取消日時・備考・申込者数を書く。同じ操作ID の 2 回目は何もしない', () => {
+  const db = newDb();
+  const gas = load(db);
+  const add = rosterWrite(gas, db, 'planRosterMemberAdd_', { trainingId: 'T1', memberId: 'M1', staffId: '' });
+  const c1 = rosterWrite(gas, db, 'planRosterCancel_', { applyId: add.result.applyId, reason: '★理由' }, 'op-roster-cancel1');
+  const c2 = rosterWrite(gas, db, 'planRosterCancel_', { applyId: add.result.applyId, reason: '★理由' }, 'op-roster-cancel1');
+  assert.equal(c1.alreadyApplied, false);
+  assert.equal(c2.alreadyApplied, true);
+  const row = applyRows(db)[0];
+  assert.equal(row['申込状態コード'], 'CANCELED');
+  assert.equal(row['取消日時'], NOW);
+  assert.match(String(row['備考']), /管理者キャンセル\(op@example\.test\): ★理由$/);
+  assert.equal(rowsOf(db, 'T_研修')[0]['申込者数'], 0);
+  assert.throws(() => rosterWrite(gas, db, 'planRosterCancel_', { applyId: add.result.applyId, reason: '' }),
+    (e: any) => e.rosterRefusal.error === 'この申込は既に取り消されています');
+  assert.throws(() => rosterWrite(gas, db, 'planRosterCancel_', { applyId: 'AP-NONE', reason: '' }), (e: any) => e.rosterRefusal.error === 'applyId not found');
+});
+
+test('出欠の一括: 1 回読んで 1 回の一括書き込み。不正な行は結果に出し、正しい行だけ書く。拒否なら何も変わらない', () => {
+  const db = newDb();
+  const gas = load(db);
+  const a = rosterWrite(gas, db, 'planRosterMemberAdd_', { trainingId: 'T1', memberId: 'M1', staffId: '' }).result.applyId;
+  const b = rosterWrite(gas, db, 'planRosterMemberAdd_', { trainingId: 'T1', memberId: 'M2', staffId: 'S1' }).result.applyId;
+  const calls = db.batchCalls;
+  const out = gas.saveAttendanceBatch_({ entries: [{ applyId: a, status: 'PRESENT' }, { applyId: b, status: 'NOPE' }, { applyId: 'AP-NONE', status: 'PRESENT' }] });
+  assert.equal(db.batchCalls, calls + 1);
+  assert.deepEqual(out.results.map((r: any) => !!r.ok), [true, false, false]);
+  assert.equal(applyRows(db).find((r) => r['申込ID'] === a)!['出欠状態コード'], 'PRESENT');
+  assert.equal(applyRows(db).find((r) => r['申込ID'] === a)!['出欠記録者メール'], 'op@example.test');
+  db.batchMode = 'reject';
+  assert.throws(() => gas.saveAttendanceBatch_({ entries: [{ applyId: b, status: 'ABSENT' }] }), /データは変わっていません/);
+  assert.notEqual(applyRows(db).find((r) => r['申込ID'] === b)!['出欠状態コード'], 'ABSENT');
+});
+
+test('★名簿の配線: 追加・ゲスト・取消は操作ID と本人を確かめ、鍵の中で読んで一括書き込み。画面は送信中を止める', () => {
+  const run = fn('runRosterWrite_');
+  assert.match(run, /normalizeOperationId_\(payload\.operationId\)/);
+  assert.match(run, /operationActorOf_\(payload\)/);
+  assert.match(run, /LockService\.getScriptLock\(\)/);
+  assert.ok(run.indexOf('clearAllDataCache_()') > run.indexOf('lock.releaseLock()'));
+  for (const name of ['addRosterEntry_', 'addGuestRosterEntry_', 'cancelRosterEntry_']) {
+    const body = fn(name);
+    assert.match(body, /runRosterWrite_\(payload, /);
+    assert.doesNotMatch(body, /appendRowsByHeaders_|updateTrainingApplicantCount_|setValues\(/);
+  }
+  const api = fs.readFileSync('src/services/api.ts', 'utf8');
+  for (const action of ['addRosterEntry', 'addGuestRosterEntry', 'cancelRosterEntry']) {
+    const at = api.lastIndexOf(`  ${action}(payload`);
+    assert.ok(at > 0, action);
+    assert.match(api.slice(at, at + 700), new RegExp(`submitRosterWrite<[^\\n]*>\\('${action}'`), `${action} が操作ID をつけていない`);
+  }
+  assert.match(api.slice(api.indexOf('private submitRosterWrite'), api.indexOf('private submitRosterWrite') + 500), /submitWithOutcomeCheck[\s\S]*'getOperationResult'/);
+  const ui = fs.readFileSync('src/components/TrainingRoster.tsx', 'utf8');
+  assert.equal((ui.match(/useSubmitGuard\(\)/g) || []).length, 3, '名簿・ゲスト追加・会員追加の 3 画面');
+  assert.doesNotMatch(ui, /setBusy\(/);
 });

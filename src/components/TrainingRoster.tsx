@@ -1,6 +1,7 @@
 // v360: 研修名簿管理コンポーネント
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useRevealOnChange } from '../shared/useRevealOnChange';
+import { useSubmitGuard } from '../shared/useSubmitGuard';
 import { api } from '../services/api';
 import { normalizeKana } from '../utils/kanaNormalize';
 import { TrainingRosterRow, TrainingStats, AttendanceStatus, ApplicantType } from '../shared/types';
@@ -55,7 +56,8 @@ const TrainingRoster: React.FC<Props> = ({ trainingId, trainingTitle, trainingDa
   const [filterType, setFilterType] = useState<ApplicantType | 'ALL'>('ALL');
   const [showGuestDialog, setShowGuestDialog] = useState(false);
   const [showAddDialog, setShowAddDialog] = useState(false);
-  const [busy, setBusy] = useState(false);
+  // 送信中は送信・閉じる・入力を止める（同期の印で二重押しを弾く・UI/UX §7・TRD §3.3 W4）
+  const { busy, run } = useSubmitGuard();
   const [notice, setNotice] = useState<string | null>(null);
   // v376.8: 選択ベースの一括操作（誤操作防止）
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
@@ -124,7 +126,7 @@ const TrainingRoster: React.FC<Props> = ({ trainingId, trainingTitle, trainingDa
     const targets = filtered.filter((r) => selectedIds.has(r.applyId) && r.status === 'APPLIED');
     if (targets.length === 0) return;
     if (!confirm(`選択中の ${targets.length} 名を「${attendanceLabel(status)}」に変更します。よろしいですか？`)) return;
-    setBusy(true);
+    await run(async () => {
     try {
       const entries = targets.map((r) => ({ applyId: r.applyId, status }));
       const res = await api.saveAttendanceBatch(entries);
@@ -135,9 +137,8 @@ const TrainingRoster: React.FC<Props> = ({ trainingId, trainingTitle, trainingDa
       if (failed > 0) showError(`${targets.length} 名中 ${failed} 名の出欠を保存できませんでした。一覧を確認してください。`);
     } catch (e) {
       showError(e instanceof Error ? e.message : '一括更新に失敗しました');
-    } finally {
-      setBusy(false);
     }
+    });
   };
 
   // 表示中行の全選択 / 解除（APPLIED のみ対象）
@@ -176,7 +177,7 @@ const TrainingRoster: React.FC<Props> = ({ trainingId, trainingTitle, trainingDa
   const cancel = async (applyId: string, name: string) => {
     const reason = prompt(`${name} の申込をキャンセルします。理由（任意）:`);
     if (reason === null) return;
-    setBusy(true);
+    await run(async () => {
     try {
       // 2026-10-13: サーバは失敗を { error } で返す（例外にならない）。以前は結果を見ずに成功扱いだった。
       const res = await api.cancelRosterEntry({ applyId, reason });
@@ -184,9 +185,8 @@ const TrainingRoster: React.FC<Props> = ({ trainingId, trainingTitle, trainingDa
       await load();
     } catch (e) {
       showError(e instanceof Error ? e.message : 'キャンセルに失敗しました');
-    } finally {
-      setBusy(false);
     }
+    });
   };
 
   const editMemo = async (row: TrainingRosterRow) => {
@@ -194,16 +194,15 @@ const TrainingRoster: React.FC<Props> = ({ trainingId, trainingTitle, trainingDa
     if (memo === null) return;
     // 2026-10-13: サーバは 1000 文字を超えた分を黙って切り詰める。保存する前に知らせる。
     if (memo.length > 1000) { showError(`事務局メモは 1000 文字までです（${memo.length} 文字）。短くしてから保存してください。`); return; }
-    setBusy(true);
+    await run(async () => {
     try {
       const res = await api.updateRosterEntry({ applyId: row.applyId, adminMemo: memo });
       if (!res?.ok) { showError(res?.error || 'メモ保存に失敗しました'); return; }
       await load();
     } catch (e) {
       showError(e instanceof Error ? e.message : 'メモ保存に失敗しました');
-    } finally {
-      setBusy(false);
     }
+    });
   };
 
   // v376.8: 選択状態（filter 切替時に範囲外の選択を保持・visible 制御は selectionCount で判定）
@@ -515,13 +514,14 @@ const GuestAddDialog: React.FC<{ trainingId: string; onClose: () => void; onAdde
   const [phone, setPhone] = useState('');
   const [officeName, setOfficeName] = useState('');
   const [memo, setMemo] = useState('');
-  const [busy, setBusy] = useState(false);
+  // 送信中は送信・閉じる・入力を止める（同期の印で二重押しを弾く・UI/UX §7・TRD §3.3 W4）
+  const { busy, run } = useSubmitGuard();
   const [err, setErr] = useState<string | null>(null);
 
   const submit = async () => {
     if (!name.trim()) { setErr('氏名は必須です'); return; }
-    setBusy(true);
     setErr(null);
+    await run(async () => {
     try {
       const res = await api.addGuestRosterEntry({
         trainingId,
@@ -534,9 +534,8 @@ const GuestAddDialog: React.FC<{ trainingId: string; onClose: () => void; onAdde
       onAdded();
     } catch (e) {
       setErr(e instanceof Error ? e.message : '追加に失敗しました');
-    } finally {
-      setBusy(false);
     }
+    });
   };
 
   return (
@@ -544,14 +543,14 @@ const GuestAddDialog: React.FC<{ trainingId: string; onClose: () => void; onAdde
       <div className="bg-white rounded-lg max-w-lg w-full p-6 max-h-[100dvh] sm:max-h-[90dvh] overflow-y-auto">
         <h3 className="text-lg font-bold mb-4">ゲスト（非会員）を追加</h3>
         {err && <div className="mb-3 p-2 bg-red-50 text-red-800 text-sm rounded">{err}</div>}
-        <div className="space-y-3">
+        <fieldset disabled={busy} className="space-y-3">
           <Field label="氏名 *" value={name} onChange={setName} />
           <Field label="フリガナ" value={kana} onChange={setKana} />
           <Field label="事業所名" value={officeName} onChange={setOfficeName} />
           <Field label="メール" value={email} onChange={setEmail} type="email" />
           <Field label="電話" value={phone} onChange={setPhone} type="tel" />
           <Field label="事務局メモ" value={memo} onChange={setMemo} />
-        </div>
+        </fieldset>
         <div className="flex gap-2 mt-4 justify-end">
           <button onClick={onClose} disabled={busy} className="px-4 py-2 min-h-[44px] border rounded">キャンセル</button>
           <button onClick={submit} disabled={busy || !name.trim()} className="px-4 py-2 min-h-[44px] bg-violet-600 text-white rounded">追加</button>
@@ -566,12 +565,14 @@ const MemberAddDialog: React.FC<{ trainingId: string; onClose: () => void; onAdd
   const [mode, setMode] = useState<'member' | 'staff'>('member');
   const [id, setId] = useState('');
   const [memo, setMemo] = useState('');
-  const [busy, setBusy] = useState(false);
+  // 送信中は送信・閉じる・入力を止める（同期の印で二重押しを弾く・UI/UX §7・TRD §3.3 W4）
+  const { busy, run } = useSubmitGuard();
   const [err, setErr] = useState<string | null>(null);
 
   const submit = async () => {
     if (!id.trim()) { setErr('IDを入力してください'); return; }
-    setBusy(true); setErr(null);
+    setErr(null);
+    await run(async () => {
     try {
       const payload: any = { trainingId, memo: memo.trim() };
       if (mode === 'member') payload.memberId = id.trim();
@@ -582,9 +583,8 @@ const MemberAddDialog: React.FC<{ trainingId: string; onClose: () => void; onAdd
       onAdded();
     } catch (e) {
       setErr(e instanceof Error ? e.message : '追加に失敗しました');
-    } finally {
-      setBusy(false);
     }
+    });
   };
 
   return (
@@ -592,7 +592,7 @@ const MemberAddDialog: React.FC<{ trainingId: string; onClose: () => void; onAdd
       <div className="bg-white rounded-lg max-w-md w-full p-6 max-h-[100dvh] sm:max-h-[90dvh] overflow-y-auto">
         <h3 className="text-lg font-bold mb-4">会員 / 事業所職員を追加</h3>
         {err && <div className="mb-3 p-2 bg-red-50 text-red-800 text-sm rounded">{err}</div>}
-        <div className="space-y-3">
+        <fieldset disabled={busy} className="space-y-3">
           <div className="flex gap-2">
             <label className="flex items-center gap-2 min-h-[44px]"><input type="radio" checked={mode === 'member'} onChange={() => setMode('member')} /> 会員</label>
             <label className="flex items-center gap-2 min-h-[44px]"><input type="radio" checked={mode === 'staff'} onChange={() => setMode('staff')} /> 事業所職員</label>
@@ -600,7 +600,7 @@ const MemberAddDialog: React.FC<{ trainingId: string; onClose: () => void; onAdd
           <Field label={mode === 'member' ? '会員ID' : '職員ID'} value={id} onChange={setId} />
           <Field label="事務局メモ" value={memo} onChange={setMemo} />
           <p className="text-xs text-gray-500">※ 会員一覧から会員 ID を確認のうえ入力してください。検索画面は今後拡張予定です。</p>
-        </div>
+        </fieldset>
         <div className="flex gap-2 mt-4 justify-end">
           <button onClick={onClose} disabled={busy} className="px-4 py-2 min-h-[44px] border rounded">キャンセル</button>
           <button onClick={submit} disabled={busy || !id.trim()} className="px-4 py-2 min-h-[44px] bg-blue-600 text-white rounded">追加</button>

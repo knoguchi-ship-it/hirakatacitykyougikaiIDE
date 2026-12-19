@@ -40,8 +40,8 @@ function extractFunction(name: string): string {
 const APPLY_ENTRY_POINTS = [
   'planMemberTrainingApplication_',  // 会員マイページからの申込（2026-12-19: applyTraining_ から予約部分を分けた）
   'planExternalTrainingApplication_',  // 公開ポータルからの外部申込（2026-12-19: applyTrainingExternal_ から予約部分を分けた）
-  'addRosterEntry_',         // 管理: 名簿へ会員/職員を手動追加
-  'addGuestRosterEntry_',    // 管理: 名簿へゲストを手動追加
+  'planRosterMemberAdd_',    // 管理: 名簿へ会員/職員を手動追加（2026-12-19: addRosterEntry_ から予約部分を分けた）
+  'planRosterGuestAdd_',     // 管理: 名簿へゲストを手動追加（同上・addGuestRosterEntry_）
 ];
 
 test('申込IDの採番実装は generateTrainingApplyId_ の 1 つだけ', () => {
