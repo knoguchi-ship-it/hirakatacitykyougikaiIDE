@@ -566,7 +566,14 @@ function submitMemberApplication_(payload) {
 // v376.73: 入会承認の本体。呼び出し側（approveAdminChangeRequest_）は 1 度に 1 件しか
 // 処理しないが、事務局が複数人で同時に承認すると会員ID・ログインIDの採番が競合するため
 // ScriptLock で直列化する（管理画面の資格情報発行 adminIssueMemberCredential_ と同じ扱い）。
-function createMemberApplicationDirectLocked_(payload) {
+// 2026-12-20（docs/340 §9.5・段 4 の 4 回目・E1・データ・IF §15.6）: 書き込み計画（planTx）に会員・職員・認証アカウントの行を
+// 積むだけにし、その場では書かない（以前は appendRow を 4 か所で行い、途中で止まると「会員はできたのに申請は審査待ち」が残り、
+// 承認し直すと会員がもう 1 人できた）。呼ぶのは入会の承認の計画（changeRequestPlanApproveMemberApplication_）だけで、
+// 計画なしでは呼べない。確かめる内容と書く値は以前と同じ。
+// 戻り値: { result: 操作記録に残してよい要約（会員ID・職員の人数だけ）, credentialMails: 書けた後に送る認証情報メール }。
+// credentialMails は初期パスワードの平文を含む。sendMemberApplicationCredentialMails_ にだけ渡し、記録・応答・ログに出さない。
+function createMemberApplicationDirectLocked_(payload, planTx) {
+  if (!planTx) throw new Error('入会の承認は書き込み計画の中で呼んでください。');
   if (!payload) throw new Error('ペイロードが空です。');
   var memberTypeCode = String(payload.memberType || '');
   var ss = getOrCreateDatabase_();
@@ -615,11 +622,12 @@ function createMemberApplicationDirectLocked_(payload) {
   var memberSheet = ss.getSheetByName('T_会員');
   if (!memberSheet) throw new Error('T_会員 シートが見つかりません。');
   var registrationIndex = buildMemberApplicationRegistrationIndex_(ss);
-  var transitionSummary = [];
   var isBusiness = memberTypeCode === 'BUSINESS';
   // v376.73: 採番の重複回避に使う。この関数の中で払い出すたび push して、
   // 同一申込内（事業所の複数職員）での衝突も防ぐ。
-  var existingLoginIds = collectExistingLoginIds_(ss);
+  // 計画に積んだ行はまだシートに無く collectExistingLoginIds_ に見えないので、同じ計画で先に採番したものも足す
+  var plannedLoginIds = planTx.plannedLoginIds || (planTx.plannedLoginIds = []);
+  var existingLoginIds = collectExistingLoginIds_(ss).concat(plannedLoginIds);
   var businessStaffLimit = resolveDefaultBusinessStaffLimit_(ss);
 
   // 番号の重なりは、会員行を書き込む前に申込全体で確かめる（承認で止める）。
@@ -715,22 +723,22 @@ function createMemberApplicationDirectLocked_(payload) {
       default: return '';
     }
   });
-  memberSheet.appendRow(newMemberRow);
+  // 行はシートの見出しの順に並べる（txAppend_）。以前は テーブル定義 の列順で appendRow していた
+  var rowObject = function(columns, values) {
+    var obj = {};
+    columns.forEach(function(col, k) { obj[col] = values[k]; });
+    return obj;
+  };
+  txAppend_(planTx, 'T_会員', rowObject(memberColumns, newMemberRow));
 
+  // 操作記録に残す要約（個人情報・ログインID・パスワードを入れない・データ・IF §15.4）
   var result = {
     created: true,
     memberId: memberId,
-    loginId: null,
-    staffCredentials: null,
-    // docs/307 S11（2026-10-24）: 送ったものだけを数える。以前は配信停止で抑止されたものも「送信済み」に数えた。
-    emailsSent: 0,
-    emailsSuppressed: 0,
-    transitionSummary: transitionSummary,
+    staffCount: 0,
   };
-  var countMailOutcome = function(outcome) {
-    if (outcome && outcome.sent) result.emailsSent++;
-    else result.emailsSuppressed++;
-  };
+  // 書けた後・鍵の外で送る認証情報メール（初期パスワードの平文を含む。要約に入れない）
+  var credentialMails = [];
 
   if (isBusiness) {
     // 事業所会員: 職員ごとに認証レコード作成 + メール送信（v265: 代表者/メンバー別テンプレート）
@@ -788,9 +796,8 @@ function createMemberApplicationDirectLocked_(payload) {
       normalizeAndValidateKana_(vs.firstKana || '', '職員 ' + (v + 1) + ' のメイ');
     }
 
-    var staffCredentials = [];
-    var staffSheet = ss.getSheetByName('T_事業所職員');
-    var authSheet = ss.getSheetByName('T_認証アカウント');
+    // 職員ID は getUuid の先頭 8 文字。同じ計画の中で重ねない（計画では続けて積むので、書いてから確かめることができない）
+    var plannedStaffIds = {};
 
     for (var i = 0; i < staffList.length; i++) {
       var s = staffList[i];
@@ -820,14 +827,19 @@ function createMemberApplicationDirectLocked_(payload) {
       }
 
       var staffId = Utilities.getUuid().substring(0, 8);
+      for (var idTry = 0; plannedStaffIds[staffId]; idTry++) {
+        if (idTry >= 5) throw new Error('職員IDを採番できませんでした。もう一度お試しください。');
+        staffId = Utilities.getUuid().substring(0, 8);
+      }
+      plannedStaffIds[staffId] = true;
       var staffName = joinHumanNameParts_(s.lastName, s.firstName);
       // v376.73: フリガナ列も正規化後の値から作る（セイ/メイ と表記が食い違わないように）
       var staffKana = joinHumanNameParts_(
         normalizeAndValidateKana_(s.lastKana || '', '職員のセイ'),
         normalizeAndValidateKana_(s.firstKana || '', '職員のメイ'));
 
-      // T_事業所職員に挿入
-      if (staffSheet) {
+      // T_事業所職員に挿入（計画に積む）
+      {
         var staffColumns = テーブル定義.T_事業所職員;
         var staffRow = staffColumns.map(function(col) {
           switch (col) {
@@ -857,7 +869,7 @@ function createMemberApplicationDirectLocked_(payload) {
             default: return '';
           }
         });
-        staffSheet.appendRow(staffRow);
+        txAppend_(planTx, 'T_事業所職員', rowObject(staffColumns, staffRow));
       }
 
       // T_認証アカウントに挿入。
@@ -868,8 +880,9 @@ function createMemberApplicationDirectLocked_(payload) {
       // 管理画面の資格情報発行と同じ generateCmBasedLoginId_ を通して採番する。
       var loginId = generateCmBasedLoginId_(cmNumber, existingLoginIds);
       existingLoginIds.push(loginId);
+      plannedLoginIds.push(loginId);
       var defaultPassword = generateRandomPassword_();
-      if (authSheet) {
+      {
         var salt = generateSalt_();
         var hashed = hashPasswordCurrent_(defaultPassword, salt);
         var authColumns = テーブル定義.T_認証アカウント;
@@ -896,7 +909,7 @@ function createMemberApplicationDirectLocked_(payload) {
             default: return '';
           }
         });
-        authSheet.appendRow(authRow);
+        txAppend_(planTx, 'T_認証アカウント', rowObject(authColumns, authRow));
       }
 
       // v265: 事業所メール送信 — 全体フラグ最優先、代表者/メンバー別テンプレート
@@ -914,30 +927,21 @@ function createMemberApplicationDirectLocked_(payload) {
           年会費: formatAnnualFee_(credEmailOpts.annualFee),
         };
         var fromAddr = credEmailOpts.from || '';
-        try {
-          if (staffRole === 'REPRESENTATIVE') {
-            if (bizEmailSettings.bizRepEmailEnabled) {
-              var repBody = renderMergeTags_(bizEmailSettings.bizRepEmailBody, bizVars);
-              countMailOutcome(deliverMail_('BIZ_REP_EMAIL', staffEmail, bizEmailSettings.bizRepEmailSubject, repBody, { from: fromAddr }));
-            }
-          } else {
-            if (bizEmailSettings.bizStaffEmailEnabled) {
-              var memberBody = renderMergeTags_(bizEmailSettings.bizStaffEmailBody, bizVars);
-              countMailOutcome(deliverMail_('BIZ_STAFF_EMAIL', staffEmail, bizEmailSettings.bizStaffEmailSubject, memberBody, { from: fromAddr }));
-            }
+        // 文面はここで描き、送るのは書けた後（sendMemberApplicationCredentialMails_）
+        if (staffRole === 'REPRESENTATIVE') {
+          if (bizEmailSettings.bizRepEmailEnabled) {
+            credentialMails.push({ mailKind: 'BIZ_REP_EMAIL', to: staffEmail, subject: bizEmailSettings.bizRepEmailSubject,
+              body: renderMergeTags_(bizEmailSettings.bizRepEmailBody, bizVars), from: fromAddr });
           }
-        } catch (e) {
-          Logger.log('biz email send failed for ' + staffEmail + ' (' + staffRole + '): ' + e.message);
+        } else {
+          if (bizEmailSettings.bizStaffEmailEnabled) {
+            credentialMails.push({ mailKind: 'BIZ_STAFF_EMAIL', to: staffEmail, subject: bizEmailSettings.bizStaffEmailSubject,
+              body: renderMergeTags_(bizEmailSettings.bizStaffEmailBody, bizVars), from: fromAddr });
+          }
         }
       }
-
-      staffCredentials.push({
-        name: staffName.trim(),
-        loginId: loginId,
-        email: staffEmail,
-      });
+      result.staffCount++;
     }
-    result.staffCredentials = staffCredentials;
 
   } else {
     // 個人 / 賛助: 会員単体の認証レコード作成
@@ -948,10 +952,10 @@ function createMemberApplicationDirectLocked_(payload) {
     // 個人会員のログインID（＝ 8 桁の専門員番号）と同じ値空間で衝突しても検出できなかった。
     var loginId = generateCmBasedLoginId_(String(payload.careManagerNumber || '').trim(), existingLoginIds);
     existingLoginIds.push(loginId);
+    plannedLoginIds.push(loginId);
     var defaultPassword = generateRandomPassword_();
 
-    var authSheet = ss.getSheetByName('T_認証アカウント');
-    if (authSheet) {
+    {
       var salt = generateSalt_();
       var hashed = hashPasswordCurrent_(defaultPassword, salt);
       var authColumns = テーブル定義.T_認証アカウント;
@@ -978,10 +982,8 @@ function createMemberApplicationDirectLocked_(payload) {
           default: return '';
         }
       });
-      authSheet.appendRow(authRow);
+      txAppend_(planTx, 'T_認証アカウント', rowObject(authColumns, authRow));
     }
-
-    result.loginId = loginId;
 
     // v265: 個人・賛助会員メール送信（全体フラグ + 個別フラグ両方チェック）
     var indSuppEmailEnabledRaw = getSystemSettingValue_(ss, 'IND_SUPP_EMAIL_ENABLED');
@@ -989,18 +991,34 @@ function createMemberApplicationDirectLocked_(payload) {
       ? true : String(indSuppEmailEnabledRaw) !== 'false';
     var email = String(payload.email || '').trim();
     if (email && credEmailEnabled && indSuppEmailEnabled) {
-      try {
-        var memberName = String(payload.lastName || '') + ' ' + String(payload.firstName || '');
-        countMailOutcome(sendCredentialEmail_(email, loginId, defaultPassword, memberName.trim(), credEmailOpts));
-      } catch (e) {
-        Logger.log('sendCredentialEmail_ failed for ' + email + ': ' + e.message);
-      }
+      var memberName = String(payload.lastName || '') + ' ' + String(payload.firstName || '');
+      credentialMails.push({ mailKind: 'CREDENTIAL_EMAIL', to: email, loginId: loginId, password: defaultPassword,
+        memberName: memberName.trim(), opts: credEmailOpts });
     }
   }
 
-  clearAllDataCache_();
-  clearAdminDashboardCache_();
-  return result;
+  // キャッシュの消去は書けた後に呼ぶ側が行う（changeRequestFinishMemberApplicationApproval_）
+  return { result: result, credentialMails: credentialMails };
+}
+
+// 入会の承認が書けた後に、認証情報メール（初期パスワードつき）を送る（鍵の外・新しく書いたときだけ）。
+// 1 通の失敗で残りを止めない。docs/307 S11（2026-10-24）: 送ったものだけを数える（配信停止で抑止されたものを「送信済み」に数えない）。
+// 戻り値: { emailsSent, emailsSuppressed, failed }
+function sendMemberApplicationCredentialMails_(mails) {
+  var outcome = { emailsSent: 0, emailsSuppressed: 0, failed: 0 };
+  (mails || []).forEach(function(m) {
+    try {
+      var sent = m.mailKind === 'CREDENTIAL_EMAIL'
+        ? sendCredentialEmail_(m.to, m.loginId, m.password, m.memberName, m.opts)
+        : deliverMail_(m.mailKind, m.to, m.subject, m.body, { from: m.from });
+      if (sent && sent.sent) outcome.emailsSent++;
+      else outcome.emailsSuppressed++;
+    } catch (e) {
+      Logger.log('member application credential mail failed (' + m.mailKind + ') for ' + m.to + ': ' + e.message);
+      outcome.failed++;
+    }
+  });
+  return outcome;
 }
 
 function isRegisteredMemberForApplication_(row) {

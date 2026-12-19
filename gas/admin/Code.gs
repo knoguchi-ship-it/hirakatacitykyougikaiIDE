@@ -1,4 +1,4 @@
-// BUILD_INPUT_SHA256: 7966ee222f2e514839d16553ca0e4ca6ed4cfcd947ba62c0e77be99fd983fd0f
+// BUILD_INPUT_SHA256: a3d89260197dea8cfcafb95a74b24c8919be1c87bf3c91c71111507faafd1a8d
 // gas-src/00_core_env.gs — 環境（本番かどうか）・DB の ID・設定のキー。
 // build はこのフォルダの .gs を名前順につなげてから 3 つの split を作る（scripts/lib/gas-source.mjs）。
 
@@ -7975,7 +7975,14 @@ function submitMemberApplication_(payload) {
 // v376.73: 入会承認の本体。呼び出し側（approveAdminChangeRequest_）は 1 度に 1 件しか
 // 処理しないが、事務局が複数人で同時に承認すると会員ID・ログインIDの採番が競合するため
 // ScriptLock で直列化する（管理画面の資格情報発行 adminIssueMemberCredential_ と同じ扱い）。
-function createMemberApplicationDirectLocked_(payload) {
+// 2026-12-20（docs/340 §9.5・段 4 の 4 回目・E1・データ・IF §15.6）: 書き込み計画（planTx）に会員・職員・認証アカウントの行を
+// 積むだけにし、その場では書かない（以前は appendRow を 4 か所で行い、途中で止まると「会員はできたのに申請は審査待ち」が残り、
+// 承認し直すと会員がもう 1 人できた）。呼ぶのは入会の承認の計画（changeRequestPlanApproveMemberApplication_）だけで、
+// 計画なしでは呼べない。確かめる内容と書く値は以前と同じ。
+// 戻り値: { result: 操作記録に残してよい要約（会員ID・職員の人数だけ）, credentialMails: 書けた後に送る認証情報メール }。
+// credentialMails は初期パスワードの平文を含む。sendMemberApplicationCredentialMails_ にだけ渡し、記録・応答・ログに出さない。
+function createMemberApplicationDirectLocked_(payload, planTx) {
+  if (!planTx) throw new Error('入会の承認は書き込み計画の中で呼んでください。');
   if (!payload) throw new Error('ペイロードが空です。');
   var memberTypeCode = String(payload.memberType || '');
   var ss = getOrCreateDatabase_();
@@ -8024,11 +8031,12 @@ function createMemberApplicationDirectLocked_(payload) {
   var memberSheet = ss.getSheetByName('T_会員');
   if (!memberSheet) throw new Error('T_会員 シートが見つかりません。');
   var registrationIndex = buildMemberApplicationRegistrationIndex_(ss);
-  var transitionSummary = [];
   var isBusiness = memberTypeCode === 'BUSINESS';
   // v376.73: 採番の重複回避に使う。この関数の中で払い出すたび push して、
   // 同一申込内（事業所の複数職員）での衝突も防ぐ。
-  var existingLoginIds = collectExistingLoginIds_(ss);
+  // 計画に積んだ行はまだシートに無く collectExistingLoginIds_ に見えないので、同じ計画で先に採番したものも足す
+  var plannedLoginIds = planTx.plannedLoginIds || (planTx.plannedLoginIds = []);
+  var existingLoginIds = collectExistingLoginIds_(ss).concat(plannedLoginIds);
   var businessStaffLimit = resolveDefaultBusinessStaffLimit_(ss);
 
   // 番号の重なりは、会員行を書き込む前に申込全体で確かめる（承認で止める）。
@@ -8124,22 +8132,22 @@ function createMemberApplicationDirectLocked_(payload) {
       default: return '';
     }
   });
-  memberSheet.appendRow(newMemberRow);
+  // 行はシートの見出しの順に並べる（txAppend_）。以前は テーブル定義 の列順で appendRow していた
+  var rowObject = function(columns, values) {
+    var obj = {};
+    columns.forEach(function(col, k) { obj[col] = values[k]; });
+    return obj;
+  };
+  txAppend_(planTx, 'T_会員', rowObject(memberColumns, newMemberRow));
 
+  // 操作記録に残す要約（個人情報・ログインID・パスワードを入れない・データ・IF §15.4）
   var result = {
     created: true,
     memberId: memberId,
-    loginId: null,
-    staffCredentials: null,
-    // docs/307 S11（2026-10-24）: 送ったものだけを数える。以前は配信停止で抑止されたものも「送信済み」に数えた。
-    emailsSent: 0,
-    emailsSuppressed: 0,
-    transitionSummary: transitionSummary,
+    staffCount: 0,
   };
-  var countMailOutcome = function(outcome) {
-    if (outcome && outcome.sent) result.emailsSent++;
-    else result.emailsSuppressed++;
-  };
+  // 書けた後・鍵の外で送る認証情報メール（初期パスワードの平文を含む。要約に入れない）
+  var credentialMails = [];
 
   if (isBusiness) {
     // 事業所会員: 職員ごとに認証レコード作成 + メール送信（v265: 代表者/メンバー別テンプレート）
@@ -8197,9 +8205,8 @@ function createMemberApplicationDirectLocked_(payload) {
       normalizeAndValidateKana_(vs.firstKana || '', '職員 ' + (v + 1) + ' のメイ');
     }
 
-    var staffCredentials = [];
-    var staffSheet = ss.getSheetByName('T_事業所職員');
-    var authSheet = ss.getSheetByName('T_認証アカウント');
+    // 職員ID は getUuid の先頭 8 文字。同じ計画の中で重ねない（計画では続けて積むので、書いてから確かめることができない）
+    var plannedStaffIds = {};
 
     for (var i = 0; i < staffList.length; i++) {
       var s = staffList[i];
@@ -8229,14 +8236,19 @@ function createMemberApplicationDirectLocked_(payload) {
       }
 
       var staffId = Utilities.getUuid().substring(0, 8);
+      for (var idTry = 0; plannedStaffIds[staffId]; idTry++) {
+        if (idTry >= 5) throw new Error('職員IDを採番できませんでした。もう一度お試しください。');
+        staffId = Utilities.getUuid().substring(0, 8);
+      }
+      plannedStaffIds[staffId] = true;
       var staffName = joinHumanNameParts_(s.lastName, s.firstName);
       // v376.73: フリガナ列も正規化後の値から作る（セイ/メイ と表記が食い違わないように）
       var staffKana = joinHumanNameParts_(
         normalizeAndValidateKana_(s.lastKana || '', '職員のセイ'),
         normalizeAndValidateKana_(s.firstKana || '', '職員のメイ'));
 
-      // T_事業所職員に挿入
-      if (staffSheet) {
+      // T_事業所職員に挿入（計画に積む）
+      {
         var staffColumns = テーブル定義.T_事業所職員;
         var staffRow = staffColumns.map(function(col) {
           switch (col) {
@@ -8266,7 +8278,7 @@ function createMemberApplicationDirectLocked_(payload) {
             default: return '';
           }
         });
-        staffSheet.appendRow(staffRow);
+        txAppend_(planTx, 'T_事業所職員', rowObject(staffColumns, staffRow));
       }
 
       // T_認証アカウントに挿入。
@@ -8277,8 +8289,9 @@ function createMemberApplicationDirectLocked_(payload) {
       // 管理画面の資格情報発行と同じ generateCmBasedLoginId_ を通して採番する。
       var loginId = generateCmBasedLoginId_(cmNumber, existingLoginIds);
       existingLoginIds.push(loginId);
+      plannedLoginIds.push(loginId);
       var defaultPassword = generateRandomPassword_();
-      if (authSheet) {
+      {
         var salt = generateSalt_();
         var hashed = hashPasswordCurrent_(defaultPassword, salt);
         var authColumns = テーブル定義.T_認証アカウント;
@@ -8305,7 +8318,7 @@ function createMemberApplicationDirectLocked_(payload) {
             default: return '';
           }
         });
-        authSheet.appendRow(authRow);
+        txAppend_(planTx, 'T_認証アカウント', rowObject(authColumns, authRow));
       }
 
       // v265: 事業所メール送信 — 全体フラグ最優先、代表者/メンバー別テンプレート
@@ -8323,30 +8336,21 @@ function createMemberApplicationDirectLocked_(payload) {
           年会費: formatAnnualFee_(credEmailOpts.annualFee),
         };
         var fromAddr = credEmailOpts.from || '';
-        try {
-          if (staffRole === 'REPRESENTATIVE') {
-            if (bizEmailSettings.bizRepEmailEnabled) {
-              var repBody = renderMergeTags_(bizEmailSettings.bizRepEmailBody, bizVars);
-              countMailOutcome(deliverMail_('BIZ_REP_EMAIL', staffEmail, bizEmailSettings.bizRepEmailSubject, repBody, { from: fromAddr }));
-            }
-          } else {
-            if (bizEmailSettings.bizStaffEmailEnabled) {
-              var memberBody = renderMergeTags_(bizEmailSettings.bizStaffEmailBody, bizVars);
-              countMailOutcome(deliverMail_('BIZ_STAFF_EMAIL', staffEmail, bizEmailSettings.bizStaffEmailSubject, memberBody, { from: fromAddr }));
-            }
+        // 文面はここで描き、送るのは書けた後（sendMemberApplicationCredentialMails_）
+        if (staffRole === 'REPRESENTATIVE') {
+          if (bizEmailSettings.bizRepEmailEnabled) {
+            credentialMails.push({ mailKind: 'BIZ_REP_EMAIL', to: staffEmail, subject: bizEmailSettings.bizRepEmailSubject,
+              body: renderMergeTags_(bizEmailSettings.bizRepEmailBody, bizVars), from: fromAddr });
           }
-        } catch (e) {
-          Logger.log('biz email send failed for ' + staffEmail + ' (' + staffRole + '): ' + e.message);
+        } else {
+          if (bizEmailSettings.bizStaffEmailEnabled) {
+            credentialMails.push({ mailKind: 'BIZ_STAFF_EMAIL', to: staffEmail, subject: bizEmailSettings.bizStaffEmailSubject,
+              body: renderMergeTags_(bizEmailSettings.bizStaffEmailBody, bizVars), from: fromAddr });
+          }
         }
       }
-
-      staffCredentials.push({
-        name: staffName.trim(),
-        loginId: loginId,
-        email: staffEmail,
-      });
+      result.staffCount++;
     }
-    result.staffCredentials = staffCredentials;
 
   } else {
     // 個人 / 賛助: 会員単体の認証レコード作成
@@ -8357,10 +8361,10 @@ function createMemberApplicationDirectLocked_(payload) {
     // 個人会員のログインID（＝ 8 桁の専門員番号）と同じ値空間で衝突しても検出できなかった。
     var loginId = generateCmBasedLoginId_(String(payload.careManagerNumber || '').trim(), existingLoginIds);
     existingLoginIds.push(loginId);
+    plannedLoginIds.push(loginId);
     var defaultPassword = generateRandomPassword_();
 
-    var authSheet = ss.getSheetByName('T_認証アカウント');
-    if (authSheet) {
+    {
       var salt = generateSalt_();
       var hashed = hashPasswordCurrent_(defaultPassword, salt);
       var authColumns = テーブル定義.T_認証アカウント;
@@ -8387,10 +8391,8 @@ function createMemberApplicationDirectLocked_(payload) {
           default: return '';
         }
       });
-      authSheet.appendRow(authRow);
+      txAppend_(planTx, 'T_認証アカウント', rowObject(authColumns, authRow));
     }
-
-    result.loginId = loginId;
 
     // v265: 個人・賛助会員メール送信（全体フラグ + 個別フラグ両方チェック）
     var indSuppEmailEnabledRaw = getSystemSettingValue_(ss, 'IND_SUPP_EMAIL_ENABLED');
@@ -8398,18 +8400,34 @@ function createMemberApplicationDirectLocked_(payload) {
       ? true : String(indSuppEmailEnabledRaw) !== 'false';
     var email = String(payload.email || '').trim();
     if (email && credEmailEnabled && indSuppEmailEnabled) {
-      try {
-        var memberName = String(payload.lastName || '') + ' ' + String(payload.firstName || '');
-        countMailOutcome(sendCredentialEmail_(email, loginId, defaultPassword, memberName.trim(), credEmailOpts));
-      } catch (e) {
-        Logger.log('sendCredentialEmail_ failed for ' + email + ': ' + e.message);
-      }
+      var memberName = String(payload.lastName || '') + ' ' + String(payload.firstName || '');
+      credentialMails.push({ mailKind: 'CREDENTIAL_EMAIL', to: email, loginId: loginId, password: defaultPassword,
+        memberName: memberName.trim(), opts: credEmailOpts });
     }
   }
 
-  clearAllDataCache_();
-  clearAdminDashboardCache_();
-  return result;
+  // キャッシュの消去は書けた後に呼ぶ側が行う（changeRequestFinishMemberApplicationApproval_）
+  return { result: result, credentialMails: credentialMails };
+}
+
+// 入会の承認が書けた後に、認証情報メール（初期パスワードつき）を送る（鍵の外・新しく書いたときだけ）。
+// 1 通の失敗で残りを止めない。docs/307 S11（2026-10-24）: 送ったものだけを数える（配信停止で抑止されたものを「送信済み」に数えない）。
+// 戻り値: { emailsSent, emailsSuppressed, failed }
+function sendMemberApplicationCredentialMails_(mails) {
+  var outcome = { emailsSent: 0, emailsSuppressed: 0, failed: 0 };
+  (mails || []).forEach(function(m) {
+    try {
+      var sent = m.mailKind === 'CREDENTIAL_EMAIL'
+        ? sendCredentialEmail_(m.to, m.loginId, m.password, m.memberName, m.opts)
+        : deliverMail_(m.mailKind, m.to, m.subject, m.body, { from: m.from });
+      if (sent && sent.sent) outcome.emailsSent++;
+      else outcome.emailsSuppressed++;
+    } catch (e) {
+      Logger.log('member application credential mail failed (' + m.mailKind + ') for ' + m.to + ': ' + e.message);
+      outcome.failed++;
+    }
+  });
+  return outcome;
 }
 
 function isRegisteredMemberForApplication_(row) {
@@ -12345,7 +12363,7 @@ function getAdminChangeRequests_(payload) {
 // 変更申請の承認・却下は 1 件ずつ順に処理する（2026-10-14・docs/307 SX）。
 // 以前は排他が無く、二人の管理者が同じ申請をほぼ同時に承認すると、どちらも「未処理」を読んで
 // 二重に反映しえた（職員の二重追加・認証アカウントの二重発行）。状態の確認から書き込みまでをロックの中で行う。
-// 入会申込の作成（createMemberApplicationDirectLocked_）は承認からしか呼ばれないので、ロックはここで一度だけ取る
+// 入会申込の作成（入会の承認の計画 changeRequestPlanApproveMemberApplication_ が呼ぶ）は承認からしか呼ばれないので、ロックはここで一度だけ取る
 // （同じスクリプトロックを内側でもう一度取って解放すると、外側のロックまで外れる）。
 function withChangeRequestDecisionLock_(fn) {
   var lock = LockService.getScriptLock();
@@ -12359,24 +12377,25 @@ function withChangeRequestDecisionLock_(fn) {
   }
 }
 
-// 承認の入口（2026-12-20・docs/340 §9.5・段 4 の 2 回目・3 回目）。鍵はここで取り、却下と同じく入口では取らない。
-// 退会・職員の除籍・職員の追加の申請は鍵の中で 1 回の一括書き込みまで済ませ、キャッシュの消去・監査ログ・メール・Chat は
-// 鍵を手放してから行う（W5）。入会・情報変更は、申請種別ごとに作り直すまで今どおり鍵の中ですべて行う（docs/340 §9.2 の順）。
+// 承認の入口（2026-12-20・docs/340 §9.5・段 4 の 2 回目〜4 回目）。鍵はここで取り、却下と同じく入口では取らない。
+// 退会・職員の除籍・職員の追加・入会の申請は鍵の中で 1 回の一括書き込みまで済ませ、キャッシュの消去・監査ログ・メール・Chat は
+// 鍵を手放してから行う（W5）。情報変更は、作り直すまで今どおり鍵の中ですべて行う（docs/340 §9.2 の順）。
 function approveChangeRequestWithLock_(payload) {
   var after = {};
   var answer = withChangeRequestDecisionLock_(function() { return approveAdminChangeRequest_(payload, after); });
   if (after.finish && answer && answer.success === true) {
     if (after.finish.requestType === 'WITHDRAWAL') changeRequestFinishWithdrawalApproval_(after.finish, answer);
+    else if (after.finish.requestType === 'MEMBER_APPLICATION') changeRequestFinishMemberApplicationApproval_(after.finish, answer);
     else changeRequestFinishStaffChangeApproval_(after.finish, answer);
   }
   return answer;
 }
 
 // 計画と 1 回の一括書き込みで承認する申請種別（操作ID 必須・データ・IF §15.6）
-var CHANGE_REQUEST_RECORDED_APPROVAL_TYPES_ = ['WITHDRAWAL', 'STAFF_REMOVE', 'STAFF_ADD'];
+var CHANGE_REQUEST_RECORDED_APPROVAL_TYPES_ = ['WITHDRAWAL', 'STAFF_REMOVE', 'STAFF_ADD', 'MEMBER_APPLICATION'];
 
 // 承認の本体。鍵（withChangeRequestDecisionLock_）の中で approveChangeRequestWithLock_ からだけ呼ぶ。
-// after: 鍵を手放した後に行う作用を受け取る箱（退会・職員の除籍・職員の追加の申請）
+// after: 鍵を手放した後に行う作用を受け取る箱（退会・職員の除籍・職員の追加・入会の申請）
 function approveAdminChangeRequest_(payload, after) {
   var requestId = String(payload.requestId || '').trim();
   if (!requestId) return { success: false, error: '申請IDが必要です' };
@@ -12393,7 +12412,7 @@ function approveAdminChangeRequest_(payload, after) {
 
   var cols = found.columns;
   var row = found.row;
-  // 2026-12-20: 退会・職員の除籍・職員の追加の申請は計画と 1 回の一括書き込みで承認する（操作ID 必須）。
+  // 2026-12-20: 退会・職員の除籍・職員の追加・入会の申請は計画と 1 回の一括書き込みで承認する（操作ID 必須）。
   // 状態の確認は操作記録を見た後で行う（同じ操作ID の 2 回目は、申請がもう APPROVED でも前の結果を返すため）
   var recordedType = String(row[cols['申請種別コード']] || '');
   if (CHANGE_REQUEST_RECORDED_APPROVAL_TYPES_.indexOf(recordedType) >= 0) {
@@ -12429,10 +12448,8 @@ function approveAdminChangeRequest_(payload, after) {
   if (staffPrecheckError) return { success: false, error: staffPrecheckError };
 
   // ── 変更内容の適用 ────────────────────────────────────────────────────────
-  if (requestType === 'MEMBER_APPLICATION') {
-    // 承認のロック（withChangeRequestDecisionLock_）の中で呼ばれる
-    approvalResult = createMemberApplicationDirectLocked_(changeData.applicationPayload || {});
-  } else if (requestType === 'MEMBER_UPDATE') {
+  // 入会の申請（MEMBER_APPLICATION）は changeRequestPlanApproveMemberApplication_ が承認する（2026-12-20）
+  if (requestType === 'MEMBER_UPDATE') {
     var updatePayload = { id: memberId };
     var allowlist = publicUpdateAllowlistFor_(memberType);
     var fields = changeData.fields || {};
@@ -12648,9 +12665,7 @@ function approveAdminChangeRequest_(payload, after) {
     processorName: adminSession.displayName || adminSession.loginId || '事務局',
     changeSummary: buildChangeSummaryText_(changeData, requestType),
   });
-  var finalMemberId = requestType === 'MEMBER_APPLICATION'
-    ? String((approvalResult && approvalResult.memberId) || '')
-    : memberId;
+  var finalMemberId = memberId;
   notifyMembershipChatForMember_(ss, 'FINAL', finalMemberId, {
     memberName: applicantName,
     memberType: memberType,
@@ -12688,7 +12703,8 @@ function changeRequestApproveRecorded_(ss, found, payload, adminSession, after, 
   var actorId = operationActorOf_(payload);
   var input = { requestId: String(payload.requestId || '').trim(), processorLoginId: adminSession.loginId, note: String(payload.note || '') };
   var info = { ss: ss, requestType: requestType, processorName: adminSession.displayName || adminSession.loginId || '事務局' };
-  var planFn = requestType === 'WITHDRAWAL' ? changeRequestPlanApproveWithdrawal_ : changeRequestPlanApproveStaffChange_;
+  var planFn = requestType === 'WITHDRAWAL' ? changeRequestPlanApproveWithdrawal_
+    : (requestType === 'MEMBER_APPLICATION' ? changeRequestPlanApproveMemberApplication_ : changeRequestPlanApproveStaffChange_);
   var ran;
   try {
     ran = runRecordedOperation_({
@@ -12898,6 +12914,91 @@ function changeRequestFinishStaffChangeApproval_(info, answer) {
     if (anomalies.length > 0) notifyMembershipChatForMember_(ss, 'ANOMALY', info.memberId, chatDetails(anomalies.join('\n')));
   } catch (eChat) {
     Logger.log('[approveStaffChange] chat failed: ' + eChat.message);
+  }
+}
+
+// 入会の承認の書き込み計画（2026-12-20・段 4 の 4 回目・docs/340 §9.1）: 申請を確かめ、会員・職員（事業所）・認証アカウントの行と
+// 申請の行の差分セルを予約する（DB には書かない・W1）。会員の値・確かめる内容は createMemberApplicationDirectLocked_ が以前と同じに作る。
+// 以前は会員・職員・認証アカウントを appendRow で 1 行ずつ書いてから APPROVED を書いていたので、途中で止まると会員だけが残り、
+// 承認し直すと会員がもう 1 人できた（番号を持たない事業所・賛助会員は番号の重なりの検査でも止まらない）。
+// 初期パスワードの平文は info.credentialMails にだけ置き、操作記録・応答に入れない（データ・IF §15.4）
+function changeRequestPlanApproveMemberApplication_(tx, ss, found, input, nowIso, info) {
+  var cols = found.columns;
+  requireColumns_(cols, CHANGE_REQUEST_DECISION_COLUMNS_);
+  var row = found.row;
+  var statusVal = String(row[cols['申請状態コード']] || '');
+  if (statusVal !== 'PENDING') {
+    throw operationRefusal_({ success: false, error: 'この申請はすでに処理済みです（' + statusVal + '）' });
+  }
+  var cell = function(name) { return cols[name] == null ? '' : String(row[cols[name]] || ''); };
+  var changeData = {};
+  try { changeData = JSON.parse(cell('申請内容JSON') || '{}'); } catch (e) {}
+  // 確かめて断るときは、以前と同じく例外の文面で止める（まだ何も書いていない）
+  var planned = createMemberApplicationDirectLocked_(changeData.applicationPayload || {}, tx);
+  changeRequestPlanDecisionRow_(tx, found, input, nowIso, 'APPROVED');
+
+  info.requestId = input.requestId;
+  info.memberId = planned.result.memberId;
+  info.memberType = cell('会員種別コード');
+  info.contactEmail = cell('連絡先メールアドレス');
+  info.applicantName = cell('申請者表示名');
+  info.changeData = changeData;
+  info.now = nowIso;
+  info.credentialMails = planned.credentialMails;
+  // 操作記録に残す結果（会員ID と職員の人数だけ。ログインID・パスワード・氏名を入れない・データ・IF §15.4・§15.6）
+  return {
+    success: true,
+    requestId: input.requestId,
+    result: { created: true, memberId: planned.result.memberId, staffCount: planned.result.staffCount },
+    warnings: [],
+    memberMailHeld: false,
+  };
+}
+
+// 入会の承認が書けた後の作用（鍵の外・新しく書いたときだけ）。どれが失敗しても承認は取り消さない（W5）。
+// 入会の承認は以前から監査ログを書かない
+function changeRequestFinishMemberApplicationApproval_(info, answer) {
+  var ss = info.ss;
+  // 以前の入会申込の作成と承認が消していたもの
+  clearAllDataCache_();
+  clearAdminDashboardCache_();
+  // 認証情報メール（初期パスワードつき）。送れなかった分は画面に mailFailed で知らせる（管理画面の資格情報発行で出し直す）
+  var mailOutcome = sendMemberApplicationCredentialMails_(info.credentialMails);
+  info.credentialMails = null;
+  var resultWithMail = {};
+  Object.keys(answer.result || {}).forEach(function(k) { resultWithMail[k] = answer.result[k]; });
+  resultWithMail.emailsSent = mailOutcome.emailsSent;
+  resultWithMail.emailsSuppressed = mailOutcome.emailsSuppressed;
+  answer.result = resultWithMail;
+  if (mailOutcome.failed > 0) answer.mailFailed = true;
+  // v368: 申請者への承認通知メール
+  try {
+    sendApprovalNotificationMail_(ss, {
+      contactEmail: info.contactEmail,
+      applicantName: info.applicantName,
+      requestId: info.requestId,
+      requestType: 'MEMBER_APPLICATION',
+      memberTypeLabel: memberTypeLabel_(info.memberType),
+      processorName: info.processorName,
+      changeSummary: buildChangeSummaryText_(info.changeData, 'MEMBER_APPLICATION'),
+    });
+  } catch (eApproval) {
+    Logger.log('[approveMemberApplication] approval mail failed: ' + eApproval.message);
+    answer.mailFailed = true;
+  }
+  // 新しい会員の行は一括書き込みの後で同じ実行からは見えないことがある（TRD §3.3 W2）。見えなければ申請者名と種別で知らせる
+  try {
+    notifyMembershipChatForMember_(ss, 'FINAL', info.memberId, {
+      memberName: info.applicantName,
+      memberType: info.memberType,
+      '手続種別': chatMembershipRequestTypeLabel_('MEMBER_APPLICATION', info.changeData.withdrawalMethod),
+      '申請ID': info.requestId,
+      '日時': info.now,
+      '変更内容': buildChangeSummaryText_(info.changeData, 'MEMBER_APPLICATION'),
+      '異常内容': '',
+    });
+  } catch (eChat) {
+    Logger.log('[approveMemberApplication] final chat failed: ' + eChat.message);
   }
 }
 
@@ -24937,10 +25038,14 @@ function dryRun_runScenario_(state, scenarioName, fn) {
 function dryRun_submitAndApprove_(payload, adminSession) {
   var enqueue = submitMemberApplication_(payload);
   if (!enqueue || !enqueue.requestId) throw new Error('enqueue 失敗: ' + JSON.stringify(enqueue));
-  // 鍵は承認の関数の中で取る（2026-12-20・入口と同じ呼び方）
+  // 鍵は承認の関数の中で取る（2026-12-20・入口と同じ呼び方）。
+  // 2026-12-20（docs/340 §9.5・段 4 の 4 回目）: 入会の承認は操作ID 必須になり、1 回の一括書き込み（Sheets API）で書く。
+  // その後に同じ実行の SpreadsheetApp で読む下の確かめは、古い内容が見えて落ちることがある（docs/317 P0）。
+  // 応答の result は会員ID と職員の人数だけになった（ログインID は返さない・データ・IF §15.6）
   var approveResult = approveChangeRequestWithLock_({
     requestId: enqueue.requestId,
     note: 'DRYRUN approval',
+    operationId: Utilities.getUuid(),
     __adminSession: adminSession,
   });
   if (!approveResult || approveResult.success !== true) {
@@ -25012,7 +25117,7 @@ function dryRun_scenario_newIndividual_(state, ss, adminSession) {
     assert(auths.length === 1, 'T_認証アカウント 1 行作成 (got ' + auths.length + ')');
     assert(String(auths[0]['ログインID']) === payload.careManagerNumber, 'ログインID=CM番号');
     dryRun_recordAllSideEffects_(state, ss, memberId);
-    return { memberId: memberId, loginId: io.result.loginId };
+    return { memberId: memberId };
   });
 }
 

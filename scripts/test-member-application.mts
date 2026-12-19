@@ -88,7 +88,8 @@ test('承認は ScriptLock で直列化する（ロックは承認の入口で 1
   assert.ok(/releaseLock\(\)/.test(wrapper), 'ロックを解放していない');
   // 内側で同じスクリプトロックを取り直すと、その解放で外側のロックまで外れる
   assert.ok(!/LockService/.test(codeOnly(extractFunction('createMemberApplicationDirectLocked_'))), '入会申込の作成の中でロックを取っている');
-  assert.match(codeOnly(extractFunction('approveAdminChangeRequest_')), /createMemberApplicationDirectLocked_\(/);
+  // 2026-12-20: 入会の承認は計画（changeRequestPlanApproveMemberApplication_）が鍵の中で呼ぶ（docs/340 §9.5・段 4 の 4 回目）
+  assert.match(codeOnly(extractFunction('changeRequestPlanApproveMemberApplication_')), /createMemberApplicationDirectLocked_\(/);
 });
 
 test('事業所は全職員を検証してから書き込む（部分書き込みを避ける）', () => {
@@ -96,7 +97,8 @@ test('事業所は全職員を検証してから書き込む（部分書き込�
   // 事前検証ループ（書き込みを伴わない）が、最初の職員行の書き込みより前にあること。
   // コメント文ではなくコードで位置を見る。
   const validateAt = body.search(/for \(var v = 0; v < staffList\.length; v\+\+\)/);
-  const appendAt = body.indexOf('staffSheet.appendRow');
+  // 2026-12-20: 書き込みは計画に積む（txAppend_）。書くのは承認の 1 回の一括書き込み（scripts/test-change-request-write.mts が実行で確かめる）
+  const appendAt = body.indexOf("txAppend_(planTx, 'T_事業所職員'");
   assert.notEqual(validateAt, -1, '事前検証のループが無い');
   assert.notEqual(appendAt, -1, '職員行の書き込みが見つからない');
   assert.ok(validateAt < appendAt, '検証が書き込みより後になっている');
@@ -217,5 +219,5 @@ test('★入会申込の承認は、相手を示す検査を個人・事業所�
   assert.notEqual(detailedAt, -1, '相手を示す検査が無い');
   assert.notEqual(individualAt, -1, '個人の分岐が見つからない');
   assert.ok(detailedAt < individualAt, '相手を示さない個人の分岐が先に止めてしまう');
-  assert.ok(detailedAt < body.indexOf('memberSheet.appendRow'), '番号の検査が会員行の書き込みより後');
+  assert.ok(detailedAt < body.indexOf("txAppend_(planTx, 'T_会員'"), '番号の検査が会員行の書き込みより後');
 });

@@ -61,7 +61,7 @@ function getAdminChangeRequests_(payload) {
 // 変更申請の承認・却下は 1 件ずつ順に処理する（2026-10-14・docs/307 SX）。
 // 以前は排他が無く、二人の管理者が同じ申請をほぼ同時に承認すると、どちらも「未処理」を読んで
 // 二重に反映しえた（職員の二重追加・認証アカウントの二重発行）。状態の確認から書き込みまでをロックの中で行う。
-// 入会申込の作成（createMemberApplicationDirectLocked_）は承認からしか呼ばれないので、ロックはここで一度だけ取る
+// 入会申込の作成（入会の承認の計画 changeRequestPlanApproveMemberApplication_ が呼ぶ）は承認からしか呼ばれないので、ロックはここで一度だけ取る
 // （同じスクリプトロックを内側でもう一度取って解放すると、外側のロックまで外れる）。
 function withChangeRequestDecisionLock_(fn) {
   var lock = LockService.getScriptLock();
@@ -75,24 +75,25 @@ function withChangeRequestDecisionLock_(fn) {
   }
 }
 
-// 承認の入口（2026-12-20・docs/340 §9.5・段 4 の 2 回目・3 回目）。鍵はここで取り、却下と同じく入口では取らない。
-// 退会・職員の除籍・職員の追加の申請は鍵の中で 1 回の一括書き込みまで済ませ、キャッシュの消去・監査ログ・メール・Chat は
-// 鍵を手放してから行う（W5）。入会・情報変更は、申請種別ごとに作り直すまで今どおり鍵の中ですべて行う（docs/340 §9.2 の順）。
+// 承認の入口（2026-12-20・docs/340 §9.5・段 4 の 2 回目〜4 回目）。鍵はここで取り、却下と同じく入口では取らない。
+// 退会・職員の除籍・職員の追加・入会の申請は鍵の中で 1 回の一括書き込みまで済ませ、キャッシュの消去・監査ログ・メール・Chat は
+// 鍵を手放してから行う（W5）。情報変更は、作り直すまで今どおり鍵の中ですべて行う（docs/340 §9.2 の順）。
 function approveChangeRequestWithLock_(payload) {
   var after = {};
   var answer = withChangeRequestDecisionLock_(function() { return approveAdminChangeRequest_(payload, after); });
   if (after.finish && answer && answer.success === true) {
     if (after.finish.requestType === 'WITHDRAWAL') changeRequestFinishWithdrawalApproval_(after.finish, answer);
+    else if (after.finish.requestType === 'MEMBER_APPLICATION') changeRequestFinishMemberApplicationApproval_(after.finish, answer);
     else changeRequestFinishStaffChangeApproval_(after.finish, answer);
   }
   return answer;
 }
 
 // 計画と 1 回の一括書き込みで承認する申請種別（操作ID 必須・データ・IF §15.6）
-var CHANGE_REQUEST_RECORDED_APPROVAL_TYPES_ = ['WITHDRAWAL', 'STAFF_REMOVE', 'STAFF_ADD'];
+var CHANGE_REQUEST_RECORDED_APPROVAL_TYPES_ = ['WITHDRAWAL', 'STAFF_REMOVE', 'STAFF_ADD', 'MEMBER_APPLICATION'];
 
 // 承認の本体。鍵（withChangeRequestDecisionLock_）の中で approveChangeRequestWithLock_ からだけ呼ぶ。
-// after: 鍵を手放した後に行う作用を受け取る箱（退会・職員の除籍・職員の追加の申請）
+// after: 鍵を手放した後に行う作用を受け取る箱（退会・職員の除籍・職員の追加・入会の申請）
 function approveAdminChangeRequest_(payload, after) {
   var requestId = String(payload.requestId || '').trim();
   if (!requestId) return { success: false, error: '申請IDが必要です' };
@@ -109,7 +110,7 @@ function approveAdminChangeRequest_(payload, after) {
 
   var cols = found.columns;
   var row = found.row;
-  // 2026-12-20: 退会・職員の除籍・職員の追加の申請は計画と 1 回の一括書き込みで承認する（操作ID 必須）。
+  // 2026-12-20: 退会・職員の除籍・職員の追加・入会の申請は計画と 1 回の一括書き込みで承認する（操作ID 必須）。
   // 状態の確認は操作記録を見た後で行う（同じ操作ID の 2 回目は、申請がもう APPROVED でも前の結果を返すため）
   var recordedType = String(row[cols['申請種別コード']] || '');
   if (CHANGE_REQUEST_RECORDED_APPROVAL_TYPES_.indexOf(recordedType) >= 0) {
@@ -145,10 +146,8 @@ function approveAdminChangeRequest_(payload, after) {
   if (staffPrecheckError) return { success: false, error: staffPrecheckError };
 
   // ── 変更内容の適用 ────────────────────────────────────────────────────────
-  if (requestType === 'MEMBER_APPLICATION') {
-    // 承認のロック（withChangeRequestDecisionLock_）の中で呼ばれる
-    approvalResult = createMemberApplicationDirectLocked_(changeData.applicationPayload || {});
-  } else if (requestType === 'MEMBER_UPDATE') {
+  // 入会の申請（MEMBER_APPLICATION）は changeRequestPlanApproveMemberApplication_ が承認する（2026-12-20）
+  if (requestType === 'MEMBER_UPDATE') {
     var updatePayload = { id: memberId };
     var allowlist = publicUpdateAllowlistFor_(memberType);
     var fields = changeData.fields || {};
@@ -364,9 +363,7 @@ function approveAdminChangeRequest_(payload, after) {
     processorName: adminSession.displayName || adminSession.loginId || '事務局',
     changeSummary: buildChangeSummaryText_(changeData, requestType),
   });
-  var finalMemberId = requestType === 'MEMBER_APPLICATION'
-    ? String((approvalResult && approvalResult.memberId) || '')
-    : memberId;
+  var finalMemberId = memberId;
   notifyMembershipChatForMember_(ss, 'FINAL', finalMemberId, {
     memberName: applicantName,
     memberType: memberType,
@@ -404,7 +401,8 @@ function changeRequestApproveRecorded_(ss, found, payload, adminSession, after, 
   var actorId = operationActorOf_(payload);
   var input = { requestId: String(payload.requestId || '').trim(), processorLoginId: adminSession.loginId, note: String(payload.note || '') };
   var info = { ss: ss, requestType: requestType, processorName: adminSession.displayName || adminSession.loginId || '事務局' };
-  var planFn = requestType === 'WITHDRAWAL' ? changeRequestPlanApproveWithdrawal_ : changeRequestPlanApproveStaffChange_;
+  var planFn = requestType === 'WITHDRAWAL' ? changeRequestPlanApproveWithdrawal_
+    : (requestType === 'MEMBER_APPLICATION' ? changeRequestPlanApproveMemberApplication_ : changeRequestPlanApproveStaffChange_);
   var ran;
   try {
     ran = runRecordedOperation_({
@@ -614,6 +612,91 @@ function changeRequestFinishStaffChangeApproval_(info, answer) {
     if (anomalies.length > 0) notifyMembershipChatForMember_(ss, 'ANOMALY', info.memberId, chatDetails(anomalies.join('\n')));
   } catch (eChat) {
     Logger.log('[approveStaffChange] chat failed: ' + eChat.message);
+  }
+}
+
+// 入会の承認の書き込み計画（2026-12-20・段 4 の 4 回目・docs/340 §9.1）: 申請を確かめ、会員・職員（事業所）・認証アカウントの行と
+// 申請の行の差分セルを予約する（DB には書かない・W1）。会員の値・確かめる内容は createMemberApplicationDirectLocked_ が以前と同じに作る。
+// 以前は会員・職員・認証アカウントを appendRow で 1 行ずつ書いてから APPROVED を書いていたので、途中で止まると会員だけが残り、
+// 承認し直すと会員がもう 1 人できた（番号を持たない事業所・賛助会員は番号の重なりの検査でも止まらない）。
+// 初期パスワードの平文は info.credentialMails にだけ置き、操作記録・応答に入れない（データ・IF §15.4）
+function changeRequestPlanApproveMemberApplication_(tx, ss, found, input, nowIso, info) {
+  var cols = found.columns;
+  requireColumns_(cols, CHANGE_REQUEST_DECISION_COLUMNS_);
+  var row = found.row;
+  var statusVal = String(row[cols['申請状態コード']] || '');
+  if (statusVal !== 'PENDING') {
+    throw operationRefusal_({ success: false, error: 'この申請はすでに処理済みです（' + statusVal + '）' });
+  }
+  var cell = function(name) { return cols[name] == null ? '' : String(row[cols[name]] || ''); };
+  var changeData = {};
+  try { changeData = JSON.parse(cell('申請内容JSON') || '{}'); } catch (e) {}
+  // 確かめて断るときは、以前と同じく例外の文面で止める（まだ何も書いていない）
+  var planned = createMemberApplicationDirectLocked_(changeData.applicationPayload || {}, tx);
+  changeRequestPlanDecisionRow_(tx, found, input, nowIso, 'APPROVED');
+
+  info.requestId = input.requestId;
+  info.memberId = planned.result.memberId;
+  info.memberType = cell('会員種別コード');
+  info.contactEmail = cell('連絡先メールアドレス');
+  info.applicantName = cell('申請者表示名');
+  info.changeData = changeData;
+  info.now = nowIso;
+  info.credentialMails = planned.credentialMails;
+  // 操作記録に残す結果（会員ID と職員の人数だけ。ログインID・パスワード・氏名を入れない・データ・IF §15.4・§15.6）
+  return {
+    success: true,
+    requestId: input.requestId,
+    result: { created: true, memberId: planned.result.memberId, staffCount: planned.result.staffCount },
+    warnings: [],
+    memberMailHeld: false,
+  };
+}
+
+// 入会の承認が書けた後の作用（鍵の外・新しく書いたときだけ）。どれが失敗しても承認は取り消さない（W5）。
+// 入会の承認は以前から監査ログを書かない
+function changeRequestFinishMemberApplicationApproval_(info, answer) {
+  var ss = info.ss;
+  // 以前の入会申込の作成と承認が消していたもの
+  clearAllDataCache_();
+  clearAdminDashboardCache_();
+  // 認証情報メール（初期パスワードつき）。送れなかった分は画面に mailFailed で知らせる（管理画面の資格情報発行で出し直す）
+  var mailOutcome = sendMemberApplicationCredentialMails_(info.credentialMails);
+  info.credentialMails = null;
+  var resultWithMail = {};
+  Object.keys(answer.result || {}).forEach(function(k) { resultWithMail[k] = answer.result[k]; });
+  resultWithMail.emailsSent = mailOutcome.emailsSent;
+  resultWithMail.emailsSuppressed = mailOutcome.emailsSuppressed;
+  answer.result = resultWithMail;
+  if (mailOutcome.failed > 0) answer.mailFailed = true;
+  // v368: 申請者への承認通知メール
+  try {
+    sendApprovalNotificationMail_(ss, {
+      contactEmail: info.contactEmail,
+      applicantName: info.applicantName,
+      requestId: info.requestId,
+      requestType: 'MEMBER_APPLICATION',
+      memberTypeLabel: memberTypeLabel_(info.memberType),
+      processorName: info.processorName,
+      changeSummary: buildChangeSummaryText_(info.changeData, 'MEMBER_APPLICATION'),
+    });
+  } catch (eApproval) {
+    Logger.log('[approveMemberApplication] approval mail failed: ' + eApproval.message);
+    answer.mailFailed = true;
+  }
+  // 新しい会員の行は一括書き込みの後で同じ実行からは見えないことがある（TRD §3.3 W2）。見えなければ申請者名と種別で知らせる
+  try {
+    notifyMembershipChatForMember_(ss, 'FINAL', info.memberId, {
+      memberName: info.applicantName,
+      memberType: info.memberType,
+      '手続種別': chatMembershipRequestTypeLabel_('MEMBER_APPLICATION', info.changeData.withdrawalMethod),
+      '申請ID': info.requestId,
+      '日時': info.now,
+      '変更内容': buildChangeSummaryText_(info.changeData, 'MEMBER_APPLICATION'),
+      '異常内容': '',
+    });
+  } catch (eChat) {
+    Logger.log('[approveMemberApplication] final chat failed: ' + eChat.message);
   }
 }
 

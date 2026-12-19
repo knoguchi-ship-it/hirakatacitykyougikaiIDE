@@ -941,10 +941,14 @@ function dryRun_runScenario_(state, scenarioName, fn) {
 function dryRun_submitAndApprove_(payload, adminSession) {
   var enqueue = submitMemberApplication_(payload);
   if (!enqueue || !enqueue.requestId) throw new Error('enqueue 失敗: ' + JSON.stringify(enqueue));
-  // 鍵は承認の関数の中で取る（2026-12-20・入口と同じ呼び方）
+  // 鍵は承認の関数の中で取る（2026-12-20・入口と同じ呼び方）。
+  // 2026-12-20（docs/340 §9.5・段 4 の 4 回目）: 入会の承認は操作ID 必須になり、1 回の一括書き込み（Sheets API）で書く。
+  // その後に同じ実行の SpreadsheetApp で読む下の確かめは、古い内容が見えて落ちることがある（docs/317 P0）。
+  // 応答の result は会員ID と職員の人数だけになった（ログインID は返さない・データ・IF §15.6）
   var approveResult = approveChangeRequestWithLock_({
     requestId: enqueue.requestId,
     note: 'DRYRUN approval',
+    operationId: Utilities.getUuid(),
     __adminSession: adminSession,
   });
   if (!approveResult || approveResult.success !== true) {
@@ -1016,7 +1020,7 @@ function dryRun_scenario_newIndividual_(state, ss, adminSession) {
     assert(auths.length === 1, 'T_認証アカウント 1 行作成 (got ' + auths.length + ')');
     assert(String(auths[0]['ログインID']) === payload.careManagerNumber, 'ログインID=CM番号');
     dryRun_recordAllSideEffects_(state, ss, memberId);
-    return { memberId: memberId, loginId: io.result.loginId };
+    return { memberId: memberId };
   });
 }
 

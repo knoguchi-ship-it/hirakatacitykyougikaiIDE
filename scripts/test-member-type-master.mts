@@ -80,7 +80,8 @@ function runUntilPassed(fnName: string, nextCall: string, payload: Record<string
   const fn = new Function('マスタ定義', 'toBoolean_', 'getOrCreateDatabase_', nextCall,
     `${INJECTED}\n${SHARED}\n${extractFunction(fnName)}\nreturn ${fnName};`,
   )(マスタ定義, toBoolean, () => ss, () => { throw new Error('PASSED'); });
-  try { fn(payload); } catch (e) { return (e as Error).message; }
+  // 2 つ目は書き込み計画の代わり（入会の承認は計画の中でだけ呼ぶ・2026-12-20）。種別の検査は何かを積む前に止まる
+  try { fn(payload, {}); } catch (e) { return (e as Error).message; }
   return 'NO_THROW';
 }
 

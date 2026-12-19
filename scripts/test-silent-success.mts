@@ -157,9 +157,10 @@ test('S42: 無効にした件数を返し、シート・列が無ければ止め
 
 // ── S11・E6: 数え方（関数が大きく外部依存が多いので、数える場所の配線を見る） ─────────────
 test('★S11: 抑止されたメールを「送信済み」に数えない', () => {
-  const body = extractFunction(admin, 'createMemberApplicationDirectLocked_');
+  // 2026-12-20: 入会の承認の認証情報メールは書けた後に送る（sendMemberApplicationCredentialMails_・docs/340 §9.5）
+  const body = extractFunction(admin, 'sendMemberApplicationCredentialMails_');
   assert.equal(body.split('emailsSent++').length - 1, 1, 'deliverMail_ の結果を見ずに数える箇所がある');
-  assert.ok(body.includes('if (outcome && outcome.sent) result.emailsSent++;'));
+  assert.ok(body.includes('if (sent && sent.sent) outcome.emailsSent++;'));
   assert.ok(body.includes('emailsSuppressed: 0'));
   assert.ok(extractFunction(admin, 'sendCredentialEmail_').includes("return deliverMail_('CREDENTIAL_EMAIL'"), '送信の結果を返していない');
 });
