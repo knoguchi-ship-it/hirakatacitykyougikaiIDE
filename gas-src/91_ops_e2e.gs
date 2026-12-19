@@ -941,12 +941,11 @@ function dryRun_runScenario_(state, scenarioName, fn) {
 function dryRun_submitAndApprove_(payload, adminSession) {
   var enqueue = submitMemberApplication_(payload);
   if (!enqueue || !enqueue.requestId) throw new Error('enqueue 失敗: ' + JSON.stringify(enqueue));
-  var approveResult = withChangeRequestDecisionLock_(function() {
-    return approveAdminChangeRequest_({
-      requestId: enqueue.requestId,
-      note: 'DRYRUN approval',
-      __adminSession: adminSession,
-    });
+  // 鍵は承認の関数の中で取る（2026-12-20・入口と同じ呼び方）
+  var approveResult = approveChangeRequestWithLock_({
+    requestId: enqueue.requestId,
+    note: 'DRYRUN approval',
+    __adminSession: adminSession,
   });
   if (!approveResult || approveResult.success !== true) {
     throw new Error('approve 失敗: ' + JSON.stringify(approveResult));

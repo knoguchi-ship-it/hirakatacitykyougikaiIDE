@@ -305,13 +305,21 @@ const ChangeRequestConsole: React.FC = () => {
     return next;
   });
 
-  // 承認は止めるだけ。操作ID は承認を 1 回の一括書き込みに作り直すときに当てる（docs/340 §9.3 E1）
+  // 承認も操作ID をつけて送り、通信が失敗したときだけ結果を照会する（データ・IF §15.6・TRD §3.3 W3）。
+  // サーバーは退会の申請で操作ID を使い、ほかの申請種別では受け取るだけ（作り直すまで・docs/340 §9.5）
   const handleApprove = (req: ChangeRequest) => run(async () => {
     if (!window.confirm(`申請 ${req.requestId} を承認しますか？\n変更内容がDBに即時反映されます。`)) return;
     setBusyId(req.requestId);
     setActionError(prev => ({ ...prev, [req.requestId]: '' }));
     try {
-      const result = await callApi<any>('approveAdminChangeRequest', { requestId: req.requestId, note: note[req.requestId] || '' });
+      type ApproveResult = { success?: boolean; error?: string; warnings?: string[]; memberMailHeld?: boolean; mailFailed?: boolean; auditLogFailed?: boolean };
+      const result = await submitWithOutcomeCheck<{ requestId: string; note: string; operationId?: string }, ApproveResult>(
+        { requestId: req.requestId, note: note[req.requestId] || '' },
+        {
+          send: (p) => callApi<ApproveResult>('approveAdminChangeRequest', p),
+          lookup: (operationId) => callApi<OperationLookup<ApproveResult>>('getOperationResult', { operationId }),
+        },
+      );
       // v367: inner success が false の場合は失敗として扱う
       if (result && result.success === false) {
         setActionError(prev => ({ ...prev, [req.requestId]: result.error || '承認に失敗しました' }));
@@ -324,7 +332,12 @@ const ChangeRequestConsole: React.FC = () => {
         setApprovalNotice({ requestId: req.requestId, warnings, memberMailHeld: !!result?.memberMailHeld });
       } else {
         setApprovalNotice(null);
-        window.alert(`承認処理が完了しました。\n申請ID: ${req.requestId}`);
+        // 承認は済んでいる。書けた後の作用（メール・監査ログ）が失敗したときはそれも伝える（TRD §3.3 W5）
+        const followUps = [
+          result?.mailFailed ? '申請者へのメールを送れませんでした。必要なら個別に連絡してください。' : '',
+          result?.auditLogFailed ? '監査ログを書けませんでした（Chat の要確認にも知らせています）。' : '',
+        ].filter(Boolean);
+        window.alert([`承認処理が完了しました。\n申請ID: ${req.requestId}`, ...followUps].join('\n'));
       }
       await load();
     } catch (e) {

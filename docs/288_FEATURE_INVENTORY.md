@@ -39,7 +39,7 @@
 |---|:--:|:--:|:--:|---|
 | `submitMemberApplication` | ● |  |  | `submitMemberApplication_` |
 | `getAdminChangeRequests` |  |  | ● | `getAdminChangeRequests_` |
-| `approveAdminChangeRequest` |  |  | ● | `withChangeRequestDecisionLock_`<br>`approveAdminChangeRequest_` |
+| `approveAdminChangeRequest` |  |  | ● | `approveChangeRequestWithLock_` |
 | `rejectAdminChangeRequest` |  |  | ● | `rejectAdminChangeRequest_` |
 
 ### 会員情報の照会・更新
