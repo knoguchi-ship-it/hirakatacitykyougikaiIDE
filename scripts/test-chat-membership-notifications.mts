@@ -61,9 +61,14 @@ test('申請IDを共通キーにして、受付と処理完了を同じスレッ
 test('受付・確定・要確認の各通知が会員手続きの正本フローから呼ばれる', () => {
   assert.match(extractFunction(gas, 'enqueueMemberApplicationChangeRequest_'), /notifyMembershipChatSafely_\(ss, 'REQUEST'/);
   assert.match(extractFunction(gas, 'submitPublicChangeRequest_'), /notifyMembershipChatForMember_\(ss, 'REQUEST'/);
-  const approve = extractFunction(gas, 'approveAdminChangeRequest_');
-  assert.match(approve, /notifyMembershipChatForMember_\(ss, 'FINAL'/);
-  assert.match(approve, /notifyMembershipChatForMember_\(ss, 'ANOMALY'/);
+  // 2026-12-20（docs/340 §9.5）: 承認の確定・要確認の通知は、申請種別ごとの書けた後の作用（鍵の外）が出す
+  for (const name of ['changeRequestFinishMemberUpdateApproval_', 'changeRequestFinishStaffChangeApproval_']) {
+    const approve = extractFunction(gas, name);
+    assert.match(approve, /notifyMembershipChatForMember_\(ss, 'FINAL'/, name);
+    assert.match(approve, /notifyMembershipChatForMember_\(ss, 'ANOMALY'/, name);
+  }
+  assert.match(extractFunction(gas, 'changeRequestFinishWithdrawalApproval_'), /notifyMembershipChatForMember_\(ss, 'FINAL'/);
+  assert.match(extractFunction(gas, 'changeRequestFinishMemberApplicationApproval_'), /notifyMembershipChatForMember_\(ss, 'FINAL'/);
   assert.match(extractFunction(gas, 'updateMemberSelfByPrincipal_'), /notifyMembershipChatForMember_/);
   assert.match(extractFunction(gas, 'withdrawSelfByPrincipal_'), /notifyMembershipChatForMember_/);
   const dispatch = extractFunction(gas, 'processApiRequest');

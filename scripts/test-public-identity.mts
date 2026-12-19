@@ -358,11 +358,11 @@ test('★職員の変更申請は画面から職員IDを受け取らず、サー
 });
 
 test('★職員数の上限は承認時に、何かを書き込む前に申請全体で確かめる', () => {
-  // 2026-12-20: 確認は changeRequestStaffPrecheckError_ にまとめ、情報変更の承認と職員の除籍・追加の計画の両方が適用の前に呼ぶ
+  // 2026-12-20: 確認は changeRequestStaffPrecheckError_ にまとめ、情報変更の計画と職員の除籍・追加の計画の両方が適用の前に呼ぶ
   assert.ok(extractFunction(gas, 'changeRequestStaffPrecheckError_').includes('getBusinessStaffLimitInfo_(ss, memberId)'), '申請全体の上限を確かめていない');
-  const approve = extractFunction(gas, 'approveAdminChangeRequest_');
-  const check = approve.indexOf('changeRequestStaffPrecheckError_(ss, memberId, requestType, changeData)');
-  const firstWrite = approve.indexOf('// ── 変更内容の適用');
+  const approve = extractFunction(gas, 'changeRequestPlanApproveMemberUpdate_');
+  const check = approve.indexOf("changeRequestStaffPrecheckError_(ss, memberId, 'MEMBER_UPDATE', changeData)");
+  const firstWrite = approve.indexOf('updateMember_(');
   assert.ok(check !== -1 && firstWrite !== -1 && check < firstWrite, '上限の確認が適用より後にある');
   const plan = extractFunction(gas, 'changeRequestPlanApproveStaffChange_');
   const planCheck = plan.indexOf('changeRequestStaffPrecheckError_(ss, memberId, requestType, changeData)');
@@ -431,20 +431,23 @@ test('★職員の追加も事業所会員だけが申請できる', () => {
 });
 
 test('★承認時に職員の追加・除籍ができなかったら黙って飛ばさない', () => {
-  const approve = extractFunction(gas, 'approveAdminChangeRequest_');
+  // 2026-12-20: 情報変更の承認も書き込み計画（changeRequestPlanApproveMemberUpdate_）。作用は書けた後（changeRequestFinishMemberUpdateApproval_）
+  const approve = extractFunction(gas, 'changeRequestPlanApproveMemberUpdate_');
+  const finish = extractFunction(gas, 'changeRequestFinishMemberUpdateApproval_');
   const plan = extractFunction(gas, 'changeRequestPlanApproveStaffChange_');
-  // 追加は混在申請（登録情報変更）・STAFF_ADD（2026-12-20 から計画）の両方とも共通関数を通る
-  assert.equal((approve.match(/applyApprovedStaffAdds_\(ss, memberId, applicantName, changeData\.staffAdd \|\| \[\], approvalResult, chatAnomalies\)/g) || []).length, 1,
+  // 追加は混在申請（登録情報変更）・STAFF_ADD の両方とも共通関数を通る
+  assert.equal((approve.match(/applyApprovedStaffAdds_\(ss, memberId, applicantName, staffAdd, addApproval, chatAnomalies, tx\)/g) || []).length, 1,
     '登録情報変更の職員追加が共通関数を通っていない');
   assert.match(plan, /applyApprovedStaffAdds_\(ss, memberId, applicantName, staffAdd, approvalResult, chatAnomalies, tx\)/, '職員追加の申請が共通関数を通っていない');
   // 除籍は混在申請・STAFF_REMOVE の両方とも共通関数を通り、対象が特定できないときは知らせる
-  assert.match(approve, /changeRequestRemoveStaff_\(ss, memberId, changeData\.staffRemove \|\| \[\], chatAnomalies\)/);
+  assert.match(approve, /changeRequestRemoveStaff_\(ss, memberId, staffRemove, chatAnomalies, tx\)/);
   assert.match(plan, /changeRequestRemoveStaff_\(ss, memberId, staffRemove, chatAnomalies, tx\)/);
   assert.equal((extractFunction(gas, 'changeRequestRemoveStaff_').match(/除籍する職員を特定できなかったため/g) || []).length, 1,
     '除籍の対象が見つからないときに知らせていない');
   // 反映できなかった内容は画面へ返し、申請者への承認メールを止める
-  assert.match(approve, /warnings: chatAnomalies, memberMailHeld: memberMailHeld/);
-  assert.match(approve, /if \(!memberMailHeld\) sendApprovalNotificationMail_\(/);
+  assert.match(finish, /answer\.warnings = anomalies;/);
+  assert.match(finish, /answer\.memberMailHeld = memberMailHeld;/);
+  assert.match(finish, /if \(!memberMailHeld\) \{\s+try \{\s+sendApprovalNotificationMail_\(/);
 });
 
 /** 管理生成物の applyApprovedStaffAdds_ を、追加結果とメール送信だけ模擬して実行する */

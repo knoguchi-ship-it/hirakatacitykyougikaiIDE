@@ -1299,6 +1299,15 @@ function withdrawMember_(payload) {
   return { withdrawn: true, memberId: String(payload.memberId), withdrawnDate: withdrawnDate };
 }
 
+// 書き込み計画の中で使う更新日時（2026-12-20・docs/340 §9.5・段 4 の 5 回目）。計画が無ければ今の時刻。
+// 計画では 1 つの計画で同じ時刻を使う。同じ行を 2 つの関数が変える計画（例: 認証アカウントのログインID の変更と、同じ行の停止）で、
+// 更新日時が 1 ミリ秒ずれると txUpdateRow_ が「同じセルに異なる値」として計画ごと止めるため
+function planTxNowIso_(planTx) {
+  if (!planTx) return new Date().toISOString();
+  if (!planTx.nowIso) planTx.nowIso = new Date().toISOString();
+  return planTx.nowIso;
+}
+
 // ── 事業所職員の除籍処理 ──────────────────────────────────────
 // T_事業所職員の状態を LEFT に変更し、T_認証アカウントの有効フラグを false にする
 // 2026-12-20（docs/340 §9.5・段 4 の 3 回目）: planTx（書き込み計画）を渡すと、同じ確認と同じ値で差分セルを計画に積み、
@@ -1334,7 +1343,7 @@ function removeStaffFromOffice_(payload, planTx) {
     throw new Error('代表者は除籍できません。先に代表者を変更してください。');
   }
 
-  var nowIso = new Date().toISOString();
+  var nowIso = planTxNowIso_(planTx);
   var today = Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyyy-MM-dd');
 
   sRow[sCols['職員状態コード']] = 'LEFT';
@@ -1415,7 +1424,12 @@ function disableAuthAccountsByMemberId_(ss, memberId, planTx) {
 // 空を返すか before と同じなら何もしない。
 // 返したIDが他の行と衝突する場合は **書き換えない**（同じログインIDが 2 つできると
 // どちらもログインできなくなる。v376.73 で実際に起きた）。衝突は collision で返す。
-function updateAuthAccountLoginId_(ss, matchColumn, matchValue, resolveNewLoginId) {
+//
+// 2026-12-20（docs/340 §9.5・段 4 の 5 回目）: planTx（書き込み計画）を渡すと、その場で書かずに差分セルを計画に積む
+// （情報変更の承認が 1 回の一括書き込みで書くため）。同じ計画で先に採番・変更したログインID（planTx.plannedLoginIds）とも重ねず、
+// 変えたログインID をそこへ足す。同じ計画でログインIDをもう変えた行をもう一度変えようとしたら、何も積まずに止める
+// （計画の中の 2 つの変更はどちらかしか書けない）。渡さなければ今までどおりその場で書く。
+function updateAuthAccountLoginId_(ss, matchColumn, matchValue, resolveNewLoginId, planTx) {
   var result = { changed: false, before: '', after: '', collision: false };
   var target = String(matchValue || '').trim();
   if (!target) return result;
@@ -1435,6 +1449,10 @@ function updateAuthAccountLoginId_(ss, matchColumn, matchValue, resolveNewLoginI
     var lid = String(data[e][cols['ログインID']] || '');
     if (lid) allLoginIds.push(lid);
   }
+  // 計画の中の行はまだシートに無い（変えたログインID も見えない）ので、計画が持つ一覧も足す
+  var plannedLoginIds = planTx ? (planTx.plannedLoginIds || (planTx.plannedLoginIds = [])) : [];
+  if (plannedLoginIds.length > 0) allLoginIds = allLoginIds.concat(plannedLoginIds);
+  var plannedLoginRows = planTx ? (planTx.plannedAuthLoginIdRows || (planTx.plannedAuthLoginIdRows = {})) : null;
 
   for (var r = 0; r < data.length; r++) {
     if (String(data[r][cols[matchColumn]] || '') !== target) continue;
@@ -1452,9 +1470,19 @@ function updateAuthAccountLoginId_(ss, matchColumn, matchValue, resolveNewLoginI
       return result;
     }
 
+    if (plannedLoginRows && plannedLoginRows[r + 2]) {
+      throw new Error('この認証アカウントのログインIDは、同じ操作の中でもう変えています。');
+    }
+    var originalRow = data[r].slice();
     data[r][cols['ログインID']] = after;
-    if (cols['更新日時'] != null) data[r][cols['更新日時']] = new Date().toISOString();
-    sheet.getRange(r + 2, 1, 1, data[r].length).setValues([data[r]]);
+    if (cols['更新日時'] != null) data[r][cols['更新日時']] = planTxNowIso_(planTx);
+    if (planTx) {
+      txUpdateRow_(planTx, 'T_認証アカウント', r + 2, originalRow, data[r]);
+      plannedLoginRows[r + 2] = true;
+      plannedLoginIds.push(after);
+    } else {
+      sheet.getRange(r + 2, 1, 1, data[r].length).setValues([data[r]]);
+    }
     result.changed = true;
     result.before = before;
     result.after = after;
@@ -1463,13 +1491,14 @@ function updateAuthAccountLoginId_(ss, matchColumn, matchValue, resolveNewLoginI
   return result;
 }
 
-function syncStaffLoginIdToCmNumber_(ss, staffId, newCmNumber) {
+// planTx を渡すと書き込み計画に積む（updateAuthAccountLoginId_ を参照・情報変更の承認）
+function syncStaffLoginIdToCmNumber_(ss, staffId, newCmNumber, planTx) {
   var cm = String(newCmNumber || '').trim();
   if (!cm) return { changed: false, before: '', after: '', staffEmail: '' };
   // 採番の方針だけをここに残す。CM 番号は 8 桁で、衝突したら先頭に 1〜9 を付けて避ける。
   var updated = updateAuthAccountLoginId_(ss, '職員ID', staffId, function(before, others) {
     return generateCmBasedLoginId_(cm, others);
-  });
+  }, planTx);
   return { changed: updated.changed, before: updated.before, after: updated.after, staffEmail: '' };
 }
 
@@ -1488,7 +1517,7 @@ function disableAuthAccountsByStaffId_(ss, staffId, planTx) {
     if (String(data[r][cols['職員ID']] || '') === staffId) {
       var nextAuthRow = data[r].slice();
       nextAuthRow[cols['アカウント有効フラグ']] = false;
-      nextAuthRow[cols['更新日時']] = new Date().toISOString();
+      nextAuthRow[cols['更新日時']] = planTxNowIso_(planTx);
       if (planTx) txUpdateRow_(planTx, 'T_認証アカウント', r + 2, data[r], nextAuthRow);
       else authSheet.getRange(r + 2, 1, 1, nextAuthRow.length).setValues([nextAuthRow]);
     }
@@ -1580,8 +1609,22 @@ function cancelScheduledWithdraw_(payload) {
 }
 
 // ── v127: 職員個別更新（status/role 変更対応拡張）──
-function updateStaff_(payload) {
+// 2026-12-20（docs/340 §9.5・段 4 の 5 回目）: planTx（書き込み計画）を渡すと、同じ検証・同じ値で職員の行の差分セルを計画に積み、
+// その場では書かずキャッシュも消さない（情報変更の承認が 1 回の一括書き込みで書くため。消すのは呼ぶ側が書けた後）。
+// 計画では氏名・フリガナ・メール・介護支援専門員番号・日付・メール配信だけを扱い、権限（role）・状態（status）の変更は受け付けない
+// （権限の変更は旧代表者の行を、状態の変更は認証アカウントの停止・復旧と役員の自動退任 autoRetireOfficerByStaffId_ を書くため。承認は送らない）。
+// 同じ計画で除籍を積んだ職員・もう変更を積んだ職員も受け付けない（同じ行を 2 回変える計画にしない）。
+// 検証はすべて計画に積む前に済ませるので、止まったときは何も積まれていない。渡さなければ今までどおりその場で書く（管理画面の職員の保存）。
+function updateStaff_(payload, planTx) {
   if (!payload || !payload.staffId) throw new Error('職員IDが未指定です。');
+  if (planTx && (payload.role != null || payload.status != null)) {
+    throw new Error('職員の権限・状態の変更は書き込み計画に積めません。');
+  }
+  var plannedStaffUpdates = planTx ? (planTx.plannedStaffUpdates || (planTx.plannedStaffUpdates = {})) : null;
+  if (planTx && (plannedStaffUpdates[String(payload.staffId)]
+      || (planTx.plannedStaffRemovals && planTx.plannedStaffRemovals[String(payload.staffId)]))) {
+    throw new Error('この職員は同じ操作の中でもう変更しています。');
+  }
   var ss = getOrCreateDatabase_();
   var staffSheet = ss.getSheetByName('T_事業所職員');
   if (!staffSheet) throw new Error('T_事業所職員 シートが見つかりません。');
@@ -1599,7 +1642,7 @@ function updateStaff_(payload) {
   }
 
   // 更新可能フィールド（Allowlist）
-  var nowIso = new Date().toISOString();
+  var nowIso = planTxNowIso_(planTx);
   var today = Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyyy-MM-dd');
   // v147: 除籍済み職員は氏名・フリガナ必須チェックをスキップ
   var staffCurrentStatus = String(row[cols['職員状態コード']] || 'ENROLLED');
@@ -1739,6 +1782,18 @@ function updateStaff_(payload) {
     row[cols['メール配信希望コード']] = (mp === 'NO') ? 'NO' : 'YES';
   }
   row[cols['更新日時']] = nowIso;
+  if (planTx) {
+    txUpdateRow_(planTx, 'T_事業所職員', found.rowNumber, found.row, row);
+    plannedStaffUpdates[String(payload.staffId)] = true;
+    return {
+      updated: true,
+      planned: true,
+      staffId: String(payload.staffId),
+      memberId: memberId,
+      status: String(row[cols['職員状態コード']] || ''),
+      role: String(row[cols['職員権限コード']] || ''),
+    };
+  }
   staffSheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
 
   // ── status 変更時の認証アカウント連動 ──

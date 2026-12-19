@@ -2,26 +2,30 @@
  * 2026-12-19 変更申請の承認・却下の書き込みを、全機能共通の原則（TRD §3.3 W1〜W8）に寄せる 1 回目（docs/340 §9.5・段 4）。
  *
  * 1. 承認（E3・W5）: 職員のログインID 変更・連絡先メール変更のメールは、申請を APPROVED に書いてキャッシュを消した後に送る。
- *    宛先と本文は変えない。APPROVED を書けなかったら送らない
+ *    宛先と本文は変えない。APPROVED を書けなかったら送らない（5 回目で情報変更の承認を作り直したので、7 の検査に移した）
  * 2. 却下（W2・W3・W5）: operationId 必須。申請の行と操作記録を 1 回の一括書き込みで書く。却下メールは書けた後・鍵の外。
  *    同じ操作ID の 2 回目は前の結果を返しメールを送らない。処理済み・見つからない・鍵が取れないは今までどおり { success:false, error }
  * 3. 配線: 却下の入口は鍵を却下の関数の中で取る。画面は useSubmitGuard（W4）、却下は submitWithOutcomeCheck と getOperationResult（W3）
  * 4. 退会の承認（2026-12-20・段 4 の 2 回目・E1・E2）: operationId 必須。会員の行（saveMemberCore_ が保存するのと同じ値）・
  *    認証アカウントの停止（即時退会）・申請の APPROVED・操作記録を 1 回の一括書き込みで書く。キャッシュの消去・監査ログ・
  *    退会の確認メール・承認メール・Chat は書けた後・鍵の外。監査ログを書けなくても承認は取り消さず Chat の要確認で知らせる。
- *    入会・情報変更の承認は operationId を受け取るが使わない
+ *    （このときほかの申請種別は operationId を受け取るが使わなかった。5 回目でその扱いを無くした）
  * 5. 職員の除籍・追加の承認（2026-12-20・段 4 の 3 回目・E1）: operationId 必須。職員の行・認証アカウント（除籍は停止・追加は作成）・
  *    申請の APPROVED・操作記録を 1 回の一括書き込みで書く。職員数の上限・番号の重なり・代表者の除籍は今どおり書く前に断る。
  *    同じ申請で追加する職員どうしのログインID・職員ID・番号は重ねない。案内メール・承認メール・Chat・キャッシュの消去は書けた後・鍵の外
  * 6. 入会の承認（2026-12-20・段 4 の 4 回目・E1）: operationId 必須。会員の行・職員の行（事業所）・認証アカウント・申請の APPROVED・
  *    操作記録を 1 回の一括書き込みで書く。一括書き込みが拒否されたら会員は作られず申請は審査待ちのまま（承認し直しても 2 人にならない）。
  *    初期パスワードを載せた認証情報メール・承認メール・Chat は書けた後・鍵の外。操作記録と応答にパスワード・ログインID・個人情報を入れない
+ * 7. 情報変更の承認（2026-12-20・段 4 の 5 回目・E1・E2）: operationId 必須。会員の行・会員のログインID・職員の追加・除籍・情報変更
+ *    （職員のログインID を含む）・申請の APPROVED・操作記録を 1 回の一括書き込みで書く。反映できない職員の項目は書く前に飛ばして知らせ、
+ *    残りを書く（本人への確認・承認メールは止める）。拒否されたら何も変わらない。メール・Chat・監査ログは書けた後・鍵の外。
+ *    知らない申請種別は書かずに断る。計画つきの updateStaff_ は権限・状態の変更を受け付けない
  *
  * GAS_SOURCE_ROOT を渡すと、そのディレクトリの gas-src で動かす（直す前のコードで落ちることの確認用）。
  *
  * gas-src の実関数を取り出して、偽のスプレッドシートと偽の Sheets API（全部反映か、何も反映しないか）で動かす。
- * ミラー実装にしない（AGENTS L3.1）。承認が呼ぶ周りの書き込み（職員の更新・ログインID の同期）は記録するだけの偽物に差し替え、
- * 承認の関数そのものの順番を確かめる。配線（入口・画面）だけ文字列で確かめる。
+ * ミラー実装にしない（AGENTS L3.1）。会員・職員・認証アカウントを書く関数は本物を動かす（メール・Chat・設定・パスワードは記録するだけの偽物）。
+ * 配線（入口・画面）だけ文字列で確かめる。
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -127,7 +131,7 @@ function newDb(crRows: unknown[][], opts: { crHeaders?: string[]; members?: unkn
 
 type Ev = { kind: string; detail?: any };
 
-type LoadOpts = { lockOk?: boolean; failAudit?: boolean; settings?: Record<string, string>; uuids?: string[]; secrets?: boolean; failMailKinds?: string[] };
+type LoadOpts = { tickingClock?: boolean; lockOk?: boolean; failAudit?: boolean; settings?: Record<string, string>; uuids?: string[]; secrets?: boolean; failMailKinds?: string[] };
 function load(db: ReturnType<typeof newDb>, opts: LoadOpts = {}) {
   const events: Ev[] = [];
   const lock = { held: false };
@@ -140,6 +144,8 @@ function load(db: ReturnType<typeof newDb>, opts: LoadOpts = {}) {
     failMailKinds: opts.failMailKinds || [],
     lockOk: opts.lockOk !== false,
     failAudit: !!opts.failAudit,
+    // tickingClock: new Date() を呼ぶたびに 1 ミリ秒進む時計（本物は計画の途中で時刻が進みうる）
+    tickingClock: !!opts.tickingClock, clock: 0, RealDate: Date,
     batch: (requests: any[]) => { const r = applyBatch(db, requests); events.push({ kind: 'batch' }); return r; },
     crStatus: () => String((rowsOf(db, 'T_変更申請')[0] || {})['申請状態コード'] || ''),
   };
@@ -158,6 +164,17 @@ function load(db: ReturnType<typeof newDb>, opts: LoadOpts = {}) {
   };
   const env = `
     var deps = arguments[0];
+    var Date = !deps.tickingClock ? deps.RealDate : (function(R) {
+      function D() {
+        if (arguments.length) return new (Function.prototype.bind.apply(R, [null].concat([].slice.call(arguments))))();
+        deps.clock += 1;
+        return new R(R.now() + deps.clock);
+      }
+      D.UTC = R.UTC;
+      D.now = function() { deps.clock += 1; return R.now() + deps.clock; };
+      D.prototype = R.prototype;
+      return D;
+    })(deps.RealDate);
     var APP_SECURITY_BOUNDARY = 'admin';
     ${block(source, 'var TEXT_FORMAT_COLUMNS_ = ')};
     ${(source.match(/^var OPERATION_RECORD_TABLE_ = .*;$/m) || [''])[0]}
@@ -165,10 +182,16 @@ function load(db: ReturnType<typeof newDb>, opts: LoadOpts = {}) {
     var LOGIN_ID_CHANGED_DEFAULT_SUBJECT = 'LID-S'; var LOGIN_ID_CHANGED_DEFAULT_BODY = 'LID-B';
     var CONTACT_EMAIL_CHANGED_DEFAULT_SUBJECT = 'CEC-S'; var CONTACT_EMAIL_CHANGED_DEFAULT_BODY = 'CEC-B';
     var WITHDRAWAL_CONFIRM_DEFAULT_SUBJECT = ''; var WITHDRAWAL_CONFIRM_DEFAULT_BODY = '';
-    var MEMBER_UPDATE_CONFIRM_DEFAULT_SUBJECT = ''; var MEMBER_UPDATE_CONFIRM_DEFAULT_BODY = '';
+    var MEMBER_UPDATE_CONFIRM_DEFAULT_SUBJECT = 'MUC-S'; var MEMBER_UPDATE_CONFIRM_DEFAULT_BODY = 'MUC-B';
     var CARE_MANAGER_CONFLICT_GUIDANCE_ = '';
     ${(source.match(/^var NO_OFFICE_AFFILIATION_LABEL_ = .*;$/m) || [''])[0]}
     ${(source.match(/^var CM_NUMBER_RELAXED_RE_ = .*;$/m) || [''])[0]}
+    ${(source.match(/^var CM_NUMBER_STRICT_RE_ = .*;$/m) || [''])[0]}
+    // 情報変更の承認が通す種別ごとの許可リスト（本物）
+    ${block(source, 'var PUBLIC_INDIVIDUAL_UPDATE_ALLOWLIST_ = ')};
+    ${block(source, 'var PUBLIC_BUSINESS_UPDATE_ALLOWLIST_ = ')};
+    ${(source.match(/^var PUBLIC_SUPPORT_UPDATE_ALLOWLIST_ = [\s\S]*?^\}\);$/m) || [''])[0]}
+    ${block(source, 'var PUBLIC_UPDATE_ALLOWLIST_BY_TYPE_ = ')};
     var SpreadsheetApp = { flush: function() {} };
     var ScriptApp = { getOAuthToken: function() { return 'token'; } };
     var Logger = { log: function() {} };
@@ -189,7 +212,6 @@ function load(db: ReturnType<typeof newDb>, opts: LoadOpts = {}) {
     function sheetsApiBatchUpdate_(id, requests) { return deps.batch(requests); }
     function clearAllDataCache_() { deps.events.push({ kind: 'clearAllDataCache_' }); }
     function clearAdminDashboardCache_() { deps.events.push({ kind: 'clearAdminDashboardCache_' }); }
-    function publicUpdateAllowlistFor_() { return []; }
     function clearTrainingManagementCache_() { deps.events.push({ kind: 'clearTrainingManagementCache_' }); }
     // マスタは偽物（会員状態・発送方法・郵送先区分の実在だけを見る）
     function isKnownMasterCode_(ss, masterName, code) { return !!code; }
@@ -201,11 +223,8 @@ function load(db: ReturnType<typeof newDb>, opts: LoadOpts = {}) {
       deps.events.push({ kind: 'audit', detail: { entries: entries, status: deps.crStatus(), locked: deps.lock.held } });
       return entries.length;
     }
-    function updateStaff_(p) { deps.events.push({ kind: 'updateStaff_', detail: p.staffId }); }
-    function syncStaffLoginIdToCmNumber_(ss, staffId, cm) {
-      deps.events.push({ kind: 'syncLoginId' });
-      return { changed: true, before: '12345678', after: cm };
-    }
+    // 情報変更の承認は職員の状態を変えないので、役員の自動退任は呼ばれない（呼んだら落とす）
+    function autoRetireOfficerByStaffId_() { throw new Error('情報変更の承認で役員を退任させてはいけない'); }
     function renderConfiguredMail_(ss, sk, bk, ds, db, vars) { return { subject: ds, body: db + ':' + JSON.stringify(vars) }; }
     function deliverMail_(kind, to, subject, body) {
       if (deps.failMailKinds.indexOf(kind) >= 0) throw new Error('メールを送れない（偽物）');
@@ -222,7 +241,9 @@ function load(db: ReturnType<typeof newDb>, opts: LoadOpts = {}) {
     function notifyMembershipChatForMember_(ss, type, memberId, details) {
       deps.events.push({ kind: 'chat', detail: { type: type, memberId: memberId, anomaly: details && details['異常内容'], status: deps.crStatus(), locked: deps.lock.held } });
     }
-    function notifyMailFailureToChat_() {}
+    function notifyMailFailureToChat_(kind, ctx, err) {
+      deps.events.push({ kind: 'failureChat', detail: { type: kind, message: err && err.message, status: deps.crStatus(), locked: deps.lock.held } });
+    }
     // 職員の追加が使う周り（設定・パスワード・案内メールの文面）は偽物。採番・照合・上限・番号の重なりは本物
     var テーブル定義 = { T_認証アカウント: deps.AUTH_H, T_会員: deps.MEMBER_H, T_事業所職員: deps.STAFF_REAL_H };
     var MEMBER_PORTAL_URL = 'https://example.invalid/member';
@@ -259,6 +280,9 @@ function load(db: ReturnType<typeof newDb>, opts: LoadOpts = {}) {
     'resolveMemberStaffLimitForSave_', 'assertMemberMailingCodes_', 'getAnyPasswordLoginIdByMemberId_', 'normalizeDateInput_',
     'normalizeAndValidateKana_', 'normalizeKana_', 'isValidFullwidthKatakana_', 'isAllowedRelaxedCmNumber_', 'isValidCmNumberRelaxed_',
     'normalizeCmNumberForStorage_', 'isNoOfficeAffiliation_',
+    // 情報変更の承認が使う本物（会員の許可リスト・ログインID の変更・職員の更新）
+    'publicUpdateAllowlistFor_', 'updateAuthAccountLoginId_', 'syncStaffLoginIdToCmNumber_', 'updateStaff_', 'enableAuthAccountsByStaffId_',
+    'planTxNowIso_', 'normalizeStaffNameFields_', 'splitName_', 'isValidCmNumberStrict_',
     // 職員の除籍・追加の承認が使う本物
     'removeStaffFromOffice_', 'disableAuthAccountsByStaffId_', 'addApprovedStaffMember_', 'ensureStaffAuthAccount_', 'getBusinessStaffLimitInfo_',
     'findPublicEnrolledStaffByIdentity_', 'normalizeCmNumberForKey_', 'buildMemberApplicationRegistrationIndex_', 'findCareManagerRegistrationConflicts_',
@@ -284,51 +308,6 @@ function load(db: ReturnType<typeof newDb>, opts: LoadOpts = {}) {
 const crRows = (db: any) => rowsOf(db, 'T_変更申請');
 const opRows = (db: any) => rowsOf(db, 'T_操作記録');
 const idx = (events: Ev[], kind: string) => events.findIndex((e) => e.kind === kind);
-
-// ── 1. 承認: 職員のメールは APPROVED の後（E3・W5） ─────────────────────────────
-const staffUpdateRequest = () => crRow({
-  申請内容JSON: JSON.stringify({ fields: {}, staffUpdate: [{ staffId: 'S1', email: NEW_STAFF, careManagerNumber: '12345679' }] }),
-});
-
-test('★承認: 職員のログインID 変更・連絡先変更のメールは、APPROVED を書いてキャッシュを消した後に送る（E3・W5）', () => {
-  const db = newDb([staffUpdateRequest()]);
-  const { gas, deps } = load(db);
-  const out = gas.approveAdminChangeRequest_({ requestId: 'CR-1', note: '', __adminSession: adminSession });
-  assert.equal(out.success, true);
-  const ev = deps.events;
-  const staffMails = ev.filter((e) => e.kind === 'mail' && (e.detail.kind === 'LOGIN_ID_CHANGED' || e.detail.kind === 'CONTACT_EMAIL_CHANGED'));
-  assert.equal(staffMails.length, 4, 'ログインID 変更 2 通（職員の新アドレス・代表者）と連絡先変更 2 通（旧・新）');
-  const written = idx(ev, 'write:T_変更申請');
-  const cleared = Math.max(idx(ev, 'clearAllDataCache_'), idx(ev, 'clearAdminDashboardCache_'));
-  assert.ok(written >= 0, 'APPROVED を書いていない');
-  for (const m of staffMails) {
-    assert.equal(m.detail.status, 'APPROVED', `${m.detail.kind} → ${m.detail.to} を APPROVED の前に送った`);
-    assert.ok(ev.indexOf(m) > written && ev.indexOf(m) > cleared, `${m.detail.kind} をキャッシュの消去の前に送った`);
-  }
-});
-
-test('★承認: メールの宛先と本文は変えない', () => {
-  const db = newDb([staffUpdateRequest()]);
-  const { gas, deps } = load(db);
-  gas.approveAdminChangeRequest_({ requestId: 'CR-1', note: '', __adminSession: adminSession });
-  const mails = deps.events.filter((e) => e.kind === 'mail').map((e) => ({ kind: e.detail.kind, to: e.detail.to, subject: e.detail.subject, body: e.detail.body }));
-  const lid = { 氏名: '★職員 太郎', 旧ログインID: '12345678', 新ログインID: '12345679' };
-  const cec = (kind: string) => ({ 氏名: '★職員 太郎', 旧メールアドレス: OLD_STAFF, 新メールアドレス: NEW_STAFF, 宛先区分: kind });
-  assert.deepEqual(mails.filter((m) => m.kind !== 'MEMBER_UPDATE_CONFIRM'), [
-    { kind: 'LOGIN_ID_CHANGED', to: NEW_STAFF, subject: 'LID-S', body: 'LID-B:' + JSON.stringify(lid) },
-    { kind: 'LOGIN_ID_CHANGED', to: REP, subject: 'LID-S', body: 'LID-B:' + JSON.stringify(lid) },
-    { kind: 'CONTACT_EMAIL_CHANGED', to: OLD_STAFF, subject: 'CEC-S', body: 'CEC-B:' + JSON.stringify(cec('旧アドレス')) },
-    { kind: 'CONTACT_EMAIL_CHANGED', to: NEW_STAFF, subject: 'CEC-S', body: 'CEC-B:' + JSON.stringify(cec('新アドレス')) },
-  ]);
-});
-
-test('★承認: APPROVED を書けなかったら、職員のメールを送らない（W5）', () => {
-  const db = newDb([staffUpdateRequest()]);
-  const { gas, deps } = load(db);
-  (deps as any).failCrWrite = true;
-  assert.throws(() => gas.approveAdminChangeRequest_({ requestId: 'CR-1', note: '', __adminSession: adminSession }), /書き込みに失敗/);
-  assert.equal(deps.events.filter((e) => e.kind === 'mail').length, 0, '申請が審査待ちのまま、変更のお知らせを送った');
-});
 
 // ── 2. 却下: 操作ID・1 回の一括書き込み・メールは後で鍵の外（W2・W3・W5） ───────────────
 const rejectPayload = (over: Record<string, unknown> = {}) => ({ requestId: 'CR-1', note: '★内容相違', __adminSession: adminSession, ...over });
@@ -648,15 +627,6 @@ test('退会の承認: 会員の検証に通らない・会員が見つからな
     assert.equal(snapshot(db), before);
     assert.equal(db.batchCalls, 0);
   }
-});
-
-test('情報変更の承認は操作ID を受け取るが使わない（今どおり・記録しない）', () => {
-  const db = newDb([staffUpdateRequest()]);
-  const { gas } = load(db);
-  const out = approve(gas, approvePayload({ operationId: 'not-used' }));
-  assert.equal(out.success, true);
-  assert.equal(opRows(db).length, 0, '作り直していない申請種別で操作記録を書いた');
-  assert.equal(crRows(db)[0]['申請状態コード'], 'APPROVED');
 });
 
 // ── 2c. 職員の除籍・追加の承認: 職員・認証・申請・操作記録を 1 回で、作用は後で鍵の外（2026-12-20・段 4 の 3 回目・E1・W2・W3・W5） ──
@@ -1264,6 +1234,356 @@ test('入会の承認: 操作ID が無い・形が違うときは受け付けず
     assert.equal(deps.events.filter((e) => APP_EFFECTS.includes(e.kind)).length, 0);
     assert.equal(deps.lock.held, false);
   }
+});
+
+// ── 2e. 情報変更の承認: 会員・ログインID・職員の追加・除籍・情報変更・申請・操作記録を 1 回で、作用は後で鍵の外（2026-12-20・段 4 の 5 回目・E1・E2・W2・W3・W5） ──
+// 事業所 B1: 代表者 R1・職員 S1・職員 S2。個人会員 M1（ログインID 12345678）。ログインID 33333333 は別の会員（M2）が使っている
+const STAFF2 = 'staff2-old@example.invalid';
+function muDb(crRowsIn: unknown[][], opts: { m2Login?: string } = {}) {
+  const db = staffDb(crRowsIn);
+  db.sheets['T_事業所職員'].values.push(realStaffRow({ 職員ID: 'S2', 姓: '★職員', 名: '次郎', メールアドレス: STAFF2, 介護支援専門員番号: '55555555' }));
+  const auth = db.sheets['T_認証アカウント'].values;
+  auth.push(authRow('A-S2', 'B1', true, { 職員ID: 'S2', ログインID: '55555555' }));
+  auth.push(authRow('A-M1', 'M1', true, { ログインID: '12345678' }));
+  if (opts.m2Login) auth[3] = authRow('A-M2', 'M2', true, { ログインID: opts.m2Login });
+  return db;
+}
+const muRequest = (data: Record<string, unknown>, over: Record<string, unknown> = {}) => crRow({
+  会員ID: 'B1', 会員種別コード: 'BUSINESS', 申請種別コード: 'MEMBER_UPDATE', 申請内容JSON: JSON.stringify(data), ...over,
+});
+const OFFICE_NO = '2712345678';
+// 会員の項目・事業所番号（ログインID）・職員の追加・除籍・情報変更（番号とメール）をまとめた申請
+const FULL_UPDATE = {
+  fields: { officeName: '★新事業所', officeNumber: OFFICE_NO },
+  staffAdd: [newStaff('★追加', '一郎', '44444444', 'add1@example.invalid')],
+  staffRemove: [{ lastName: '★職員', firstName: '次郎', careManagerNumber: '55555555' }],
+  staffUpdate: [{ staffId: 'S1', email: NEW_STAFF, careManagerNumber: '66666666' }],
+};
+const muSnapshot = (db: any) => JSON.stringify(['T_会員', 'T_事業所職員', 'T_認証アカウント', 'T_変更申請', 'T_操作記録'].map((n) => db.sheets[n].values));
+const MU_EFFECTS = ['mail', 'approvalMail', 'chat', 'failureChat', 'audit', 'clearAllDataCache_', 'clearAdminDashboardCache_', 'clearTrainingManagementCache_'];
+const MU_PII = ['example.invalid', '★', OFFICE_NO, '44444444', '55555555', '66666666', '22222222', '11111111'];
+
+test('★情報変更の承認: 会員の行・ログインID・職員の追加・除籍・情報変更・申請の APPROVED・操作記録を 1 回の一括書き込みで書く（E1・W2・W3）', () => {
+  const db = muDb([muRequest(FULL_UPDATE)]);
+  const { gas } = load(db);
+  const id = opId();
+  const out = approve(gas, approvePayload({ operationId: id }));
+  assert.equal(out.success, true, JSON.stringify(out));
+  assert.equal(db.batchCalls, 1, '一括書き込みは 1 回');
+  assert.equal(db.directWrites.count, 0, 'その場の書き込みは 0');
+  const b1 = memberOf(db, 'B1');
+  assert.equal(b1['勤務先名'], '★新事業所');
+  assert.equal(b1['事業所番号'], OFFICE_NO, '事業所番号は書式なしテキストのまま');
+  // 事業所番号のログインID は、会員ID が一致する最初の認証アカウント（今どおり）
+  assert.equal(authOf(db, 'A-R1')['ログインID'], OFFICE_NO);
+  // 職員の追加（3 回目と同じ計画）
+  const added = rowsOf(db, 'T_事業所職員').slice(3);
+  assert.deepEqual(added.map((r) => [r['会員ID'], r['姓'], r['名'], r['介護支援専門員番号'], r['職員状態コード']]), [['B1', '★追加', '一郎', '44444444', 'ENROLLED']]);
+  const newAuth = rowsOf(db, 'T_認証アカウント').slice(5);
+  assert.deepEqual(newAuth.map((r) => [r['職員ID'], r['ログインID'], r['アカウント有効フラグ']]), [[added[0]['職員ID'], '44444444', true]]);
+  // 職員の除籍
+  assert.equal(staffOf(db, 'S2')['職員状態コード'], 'LEFT');
+  assert.equal(authOf(db, 'A-S2')['アカウント有効フラグ'], false);
+  // 職員の情報変更（updateStaff_ と同じ値）と、番号に追従したログインID
+  const s1 = staffOf(db, 'S1');
+  assert.equal(s1['メールアドレス'], NEW_STAFF);
+  assert.equal(s1['介護支援専門員番号'], '66666666');
+  assert.notEqual(s1['更新日時'], '2020-04-01T00:00:00.000Z');
+  assert.equal(s1['入会日'], '2020-04-01', '変わらない列は書かない');
+  assert.equal(authOf(db, 'A-S1')['ログインID'], '66666666');
+  assert.equal(staffOf(db, 'R1')['介護支援専門員番号'], '11111111', '申請に無い職員を変えた');
+  // 申請と操作記録
+  const cr = crRows(db)[0];
+  assert.equal(cr['申請状態コード'], 'APPROVED');
+  assert.equal(cr['処理者メールアドレス'], ADMIN);
+  const rec = opRows(db);
+  assert.equal(rec.length, 1);
+  assert.equal(rec[0]['action'], 'approveAdminChangeRequest');
+  const summary = {
+    memberUpdated: true, loginIdChanged: true, staffAdded: 1, staffAddSkipped: 0, staffRemoved: 1, staffRemoveSkipped: 0,
+    staffUpdateCount: 1, staffUpdateSkipped: 0, staffLoginIdChanges: 1, staffEmailNotifications: 1,
+  };
+  assert.deepEqual(JSON.parse(String(rec[0]['結果JSON'])), { success: true, requestId: 'CR-1', result: summary, warnings: [], memberMailHeld: false });
+  const recText = String(rec[0]['結果JSON']);
+  for (const pii of MU_PII) assert.ok(!recText.includes(pii), `操作記録に個人情報・番号（${pii}）が入った`);
+  assert.equal(out.operationId, id);
+  assert.equal(out.alreadyApplied, false);
+  assert.deepEqual(out.result, summary);
+  assert.deepEqual(out.warnings, []);
+  assert.equal(out.memberMailHeld, false);
+});
+
+test('★情報変更の承認: メール・Chat・キャッシュの消去は書けた後に鍵の外で出し、宛先と本文は以前と同じ（W5・E3）', () => {
+  const db = muDb([muRequest(FULL_UPDATE)]);
+  const { gas, deps } = load(db);
+  approve(gas, approvePayload({ operationId: opId() }));
+  const ev = deps.events;
+  const batchAt = idx(ev, 'batch');
+  const unlockAt = idx(ev, 'unlock');
+  assert.ok(batchAt >= 0 && idx(ev, 'lock') < batchAt && batchAt < unlockAt, '鍵の中で書いていない');
+  for (const kind of MU_EFFECTS.filter((k) => k !== 'failureChat' && k !== 'audit')) {
+    const list = ev.filter((e) => e.kind === kind);
+    assert.ok(list.length >= 1, `${kind} を出していない`);
+    for (const e of list) {
+      assert.ok(ev.indexOf(e) > unlockAt, `${kind} を書き込みの前か鍵の中で出した`);
+      if (e.detail && 'status' in e.detail) assert.equal(e.detail.status, 'APPROVED', `${kind} を APPROVED の前に出した`);
+      if (e.detail && 'locked' in e.detail) assert.equal(e.detail.locked, false, `${kind} を鍵の中で出した`);
+    }
+  }
+  const lid = { 氏名: '★職員 太郎', 旧ログインID: '22222222', 新ログインID: '66666666' };
+  const cec = (kind: string) => ({ 氏名: '★職員 太郎', 旧メールアドレス: OLD_STAFF, 新メールアドレス: NEW_STAFF, 宛先区分: kind });
+  const mails = ev.filter((e) => e.kind === 'mail').map((e) => [e.detail.kind, e.detail.to, e.detail.body]);
+  assert.deepEqual(mails, [
+    ['STAFF_ADD_STAFF_EMAIL', 'add1@example.invalid', 'ID=44444444'],
+    ['STAFF_ADD_REP_EMAIL', STAFF_REP, '★追加 一郎'],
+    ['LOGIN_ID_CHANGED', NEW_STAFF, 'LID-B:' + JSON.stringify(lid)],
+    ['LOGIN_ID_CHANGED', REP, 'LID-B:' + JSON.stringify(lid)],
+    ['CONTACT_EMAIL_CHANGED', OLD_STAFF, 'CEC-B:' + JSON.stringify(cec('旧アドレス'))],
+    ['CONTACT_EMAIL_CHANGED', NEW_STAFF, 'CEC-B:' + JSON.stringify(cec('新アドレス'))],
+    ['MEMBER_UPDATE_CONFIRM', REP, 'MUC-B:' + JSON.stringify({ 氏名: '★代表者' })],
+    ['LOGIN_ID_CHANGED', REP, 'LID-B:' + JSON.stringify({ 氏名: '★代表者', 旧ログインID: '11111111', 新ログインID: OFFICE_NO })],
+  ]);
+  assert.equal(ev.filter((e) => e.kind === 'approvalMail').length, 1);
+  assert.deepEqual(ev.filter((e) => e.kind === 'chat').map((e) => e.detail.type), ['FINAL']);
+  assert.equal(ev.filter((e) => e.kind === 'failureChat').length, 0);
+});
+
+test('★情報変更の承認: 一括書き込みが拒否されたら会員・職員・認証・申請のどれも変わらず、審査待ちのまま。作用は出さず、鍵は手放す（W2・W5）', () => {
+  for (const mode of ['reject', 'noResponse']) {
+    const db = muDb([muRequest(FULL_UPDATE)]);
+    (db as any).batchMode = mode;
+    const { gas, deps } = load(db);
+    const before = muSnapshot(db);
+    assert.throws(() => approve(gas, approvePayload({ operationId: opId() })));
+    assert.equal(muSnapshot(db), before, `${mode}: 何かが書かれた`);
+    assert.equal(crRows(db)[0]['申請状態コード'], 'PENDING');
+    assert.equal(db.directWrites.count, 0, `${mode}: その場で書いた`);
+    for (const kind of MU_EFFECTS) assert.equal(deps.events.filter((e) => e.kind === kind).length, 0, `${mode}: 書けていないのに ${kind} を出した`);
+    assert.equal(deps.lock.held, false);
+  }
+});
+
+test('★情報変更の承認: 同じ操作ID の 2 回目は書かず前の結果を返し、メール・Chat を二度出さない（W3）', () => {
+  const db = muDb([muRequest(FULL_UPDATE)]);
+  const { gas, deps } = load(db);
+  const id = opId();
+  const first = approve(gas, approvePayload({ operationId: id }));
+  const count = (kind: string) => deps.events.filter((e) => e.kind === kind).length;
+  const afterFirst = MU_EFFECTS.map(count);
+  const again = approve(gas, approvePayload({ operationId: id }));
+  assert.equal(db.batchCalls, 1);
+  assert.equal(opRows(db).length, 1);
+  assert.equal(rowsOf(db, 'T_事業所職員').length, 4, '職員がもう 1 人足された');
+  assert.equal(again.success, true);
+  assert.equal(again.alreadyApplied, true);
+  assert.deepEqual(again.result, first.result);
+  assert.deepEqual(MU_EFFECTS.map(count), afterFirst, '2 回目でメール・Chat・キャッシュの消去を出した');
+});
+
+test('★情報変更の承認: 処理済みの申請を別の操作ID で承認しようとすると「すでに処理済み」で断り、何も書かない', () => {
+  const db = muDb([muRequest(FULL_UPDATE, { 申請状態コード: 'APPROVED' })]);
+  const { gas, deps } = load(db);
+  const before = muSnapshot(db);
+  const out = approve(gas, approvePayload({ operationId: opId() }));
+  assert.deepEqual(out, { success: false, error: 'この申請はすでに処理済みです（APPROVED）' });
+  assert.equal(db.batchCalls, 0);
+  assert.equal(muSnapshot(db), before);
+  for (const kind of MU_EFFECTS) assert.equal(deps.events.filter((e) => e.kind === kind).length, 0);
+});
+
+test('★情報変更の承認: 反映できない職員の項目は書く前に飛ばして知らせ、残りを 1 回で書く。本人への確認・承認メールは止める', () => {
+  const db = muDb([muRequest({
+    fields: { officeName: '★新事業所' },
+    staffRemove: [{ lastName: '★職員', firstName: '次郎', careManagerNumber: '55555555' }],
+    staffUpdate: [
+      { staffId: 'S9', email: 'nobody@example.invalid' }, // 在籍していない
+      { staffId: 'S2', email: 'x@example.invalid' }, // 同じ申請で除籍する
+      { staffId: 'S1', lastKana: 'abc' }, // updateStaff_ の検証に通らない（カナ）
+      { staffId: 'R1', email: 'rep-new@example.invalid' }, // 反映できる
+      { staffId: 'R1', email: 'rep-again@example.invalid' }, // 同じ職員の 2 回目
+    ],
+  })]);
+  const { gas, deps } = load(db);
+  const out = approve(gas, approvePayload({ operationId: opId() }));
+  assert.equal(out.success, true, JSON.stringify(out));
+  assert.equal(db.batchCalls, 1);
+  assert.equal(db.directWrites.count, 0);
+  assert.equal(memberOf(db, 'B1')['勤務先名'], '★新事業所');
+  assert.equal(staffOf(db, 'S2')['職員状態コード'], 'LEFT');
+  assert.equal(staffOf(db, 'S2')['メールアドレス'], STAFF2, '除籍した職員の情報を変えた');
+  assert.equal(staffOf(db, 'S1')['セイ'], '', '検証に通らない職員の行に何かを書いた');
+  assert.equal(staffOf(db, 'S1')['更新日時'], '2020-04-01T00:00:00.000Z', '検証に通らない職員の行に何かを書いた');
+  assert.equal(staffOf(db, 'R1')['メールアドレス'], 'rep-new@example.invalid', '同じ職員の 2 回目で 1 回目を上書きした');
+  assert.equal(crRows(db)[0]['申請状態コード'], 'APPROVED');
+  assert.equal(out.warnings.length, 4, JSON.stringify(out.warnings));
+  assert.equal(out.memberMailHeld, true);
+  assert.equal(out.result.staffUpdateCount, 1);
+  assert.equal(out.result.staffUpdateSkipped, 4);
+  const recorded = JSON.parse(String(opRows(db)[0]['結果JSON']));
+  assert.deepEqual(recorded.warnings, ['反映できなかった内容が 4 件あります。Chat の要確認と申請内容を確認してください。']);
+  assert.equal(recorded.memberMailHeld, true);
+  for (const pii of MU_PII) assert.ok(!JSON.stringify(recorded).includes(pii), `操作記録に個人情報（${pii}）が入った`);
+  const mailKinds = deps.events.filter((e) => e.kind === 'mail').map((e) => e.detail.kind);
+  assert.ok(!mailKinds.includes('MEMBER_UPDATE_CONFIRM'), '一部を反映できなかったのに「反映しました」と送った');
+  assert.equal(deps.events.filter((e) => e.kind === 'approvalMail').length, 0, '一部を反映できなかったのに承認メールを送った');
+  assert.deepEqual(mailKinds, ['CONTACT_EMAIL_CHANGED', 'CONTACT_EMAIL_CHANGED'], '反映できた職員の連絡先変更だけを知らせる');
+  const chats = deps.events.filter((e) => e.kind === 'chat');
+  assert.deepEqual(chats.map((e) => e.detail.type), ['FINAL', 'ANOMALY']);
+  assert.ok(chats.every((e) => e.detail.locked === false && e.detail.status === 'APPROVED'));
+});
+
+test('★情報変更の承認: 保護対象の番号（8 桁の数字でない）は変えず、ほかの項目は反映して知らせる', () => {
+  const db = muDb([muRequest({ staffUpdate: [{ staffId: 'S1', careManagerNumber: '77777777', email: NEW_STAFF }] })]);
+  db.sheets['T_事業所職員'].values[2] = realStaffRow({ 職員ID: 'S1', 姓: '★職員', 名: '太郎', メールアドレス: OLD_STAFF, 介護支援専門員番号: 'HN12345678' });
+  const { gas } = load(db);
+  const out = approve(gas, approvePayload({ operationId: opId() }));
+  assert.equal(out.success, true);
+  assert.equal(staffOf(db, 'S1')['介護支援専門員番号'], 'HN12345678');
+  assert.equal(staffOf(db, 'S1')['メールアドレス'], NEW_STAFF);
+  assert.equal(authOf(db, 'A-S1')['ログインID'], '22222222', '保護対象の番号なのにログインID を変えた');
+  assert.equal(out.memberMailHeld, true);
+  assert.match(out.warnings.join('\n'), /保護対象の資格番号/);
+});
+
+test('★情報変更の承認: 事業所番号が別のアカウントと重なったらログインID は変えず、書けた後に Chat で知らせる（承認メールは止めない）', () => {
+  const db = muDb([muRequest({ fields: { officeNumber: OFFICE_NO } })], { m2Login: OFFICE_NO });
+  const { gas, deps } = load(db);
+  const out = approve(gas, approvePayload({ operationId: opId() }));
+  assert.equal(out.success, true);
+  assert.equal(db.batchCalls, 1);
+  assert.equal(memberOf(db, 'B1')['事業所番号'], OFFICE_NO);
+  assert.equal(authOf(db, 'A-R1')['ログインID'], '11111111', '重なるのにログインID を変えた');
+  assert.equal(out.result.loginIdChanged, false);
+  assert.equal(out.memberMailHeld, false);
+  const collision = deps.events.filter((e) => e.kind === 'failureChat');
+  assert.equal(collision.length, 1);
+  assert.equal(collision[0].detail.type, 'LOGIN_ID_COLLISION');
+  assert.equal(collision[0].detail.locked, false, '鍵の中で知らせた');
+  assert.equal(collision[0].detail.status, 'APPROVED', '書く前に知らせた');
+  assert.ok(idx(deps.events, 'failureChat') > idx(deps.events, 'unlock'));
+  assert.ok(!deps.events.some((e) => e.kind === 'mail' && e.detail.kind === 'LOGIN_ID_CHANGED'), '変えていないログインID を知らせた');
+  assert.equal(deps.events.filter((e) => e.kind === 'approvalMail').length, 1);
+});
+
+test('★情報変更の承認（個人）: 番号を変えたらログインID を番号から採番し（使われていれば先頭に数字）、1 回で書いて書けた後に知らせる', () => {
+  const db = muDb([muRequest({ fields: { careManagerNumber: '33333333', mobilePhone: '090-1111-2222' } }, {
+    会員ID: 'M1', 会員種別コード: 'INDIVIDUAL', 連絡先メールアドレス: 'member@example.invalid', 申請者表示名: '★退会 花子',
+  })]);
+  const { gas, deps } = load(db);
+  const out = approve(gas, approvePayload({ operationId: opId() }));
+  assert.equal(out.success, true, JSON.stringify(out));
+  assert.equal(db.batchCalls, 1);
+  assert.equal(db.directWrites.count, 0);
+  assert.equal(memberOf(db, 'M1')['介護支援専門員番号'], '33333333');
+  assert.equal(memberOf(db, 'M1')['携帯電話番号'], '090-1111-2222');
+  assert.equal(authOf(db, 'A-M1')['ログインID'], '133333333', '別の会員と重なるのに番号のままにした');
+  assert.equal(authOf(db, 'A-M2')['ログインID'], '33333333');
+  assert.equal(out.result.loginIdChanged, true);
+  const lid = deps.events.filter((e) => e.kind === 'mail' && e.detail.kind === 'LOGIN_ID_CHANGED');
+  assert.equal(lid.length, 1);
+  assert.equal(lid[0].detail.to, 'member@example.invalid');
+  assert.equal(lid[0].detail.locked, false);
+  assert.match(lid[0].detail.body, /"新ログインID":"133333333"/);
+  assert.ok(!String(opRows(db)[0]['結果JSON']).includes('33333333'), '操作記録にログインID・番号が入った');
+});
+
+test('★情報変更の承認: 事業所番号で変えた認証アカウントのログインID は、同じ申請の職員の番号では変えず知らせる（計画で同じセルを 2 回書かない）', () => {
+  const db = muDb([muRequest({ fields: { officeNumber: OFFICE_NO }, staffUpdate: [{ staffId: 'R1', careManagerNumber: '77777777' }] })]);
+  const { gas } = load(db);
+  const out = approve(gas, approvePayload({ operationId: opId() }));
+  assert.equal(out.success, true, JSON.stringify(out));
+  assert.equal(db.batchCalls, 1);
+  assert.equal(authOf(db, 'A-R1')['ログインID'], OFFICE_NO);
+  assert.equal(staffOf(db, 'R1')['介護支援専門員番号'], '77777777', '職員の番号そのものは変える');
+  assert.equal(out.memberMailHeld, true);
+  assert.match(out.warnings.join('\n'), /職員のログインIDを更新できませんでした/);
+});
+
+test('★情報変更の承認: 事業所番号でログインID を変えた行の職員を同じ申請で除籍しても、計画は止まらない（更新日時を計画で 1 つにする）', () => {
+  const db = muDb([muRequest({ fields: { officeNumber: OFFICE_NO }, staffRemove: [{ lastName: '★職員', firstName: '次郎', careManagerNumber: '55555555' }] })]);
+  // 事業所番号のログインID は会員ID が一致する最初の行を変える。その行を除籍する S2 の行にする
+  const auth = db.sheets['T_認証アカウント'].values;
+  const s2 = auth.splice(4, 1)[0];
+  auth.splice(1, 0, s2);
+  const { gas } = load(db, { tickingClock: true });
+  const out = approve(gas, approvePayload({ operationId: opId() }));
+  assert.equal(out.success, true, JSON.stringify(out));
+  assert.equal(authOf(db, 'A-S2')['ログインID'], OFFICE_NO);
+  assert.equal(authOf(db, 'A-S2')['アカウント有効フラグ'], false);
+  assert.equal(staffOf(db, 'S2')['職員状態コード'], 'LEFT');
+});
+
+test('★情報変更の承認: 会員の検証に通らない・職員数の上限を超える申請は何も書かずに止める', () => {
+  {
+    const db = muDb([muRequest({ fields: { email: 'not-an-email' }, staffUpdate: [{ staffId: 'S1', email: NEW_STAFF }] })]);
+    const { gas, deps } = load(db);
+    const before = muSnapshot(db);
+    assert.throws(() => approve(gas, approvePayload({ operationId: opId() })));
+    assert.equal(muSnapshot(db), before);
+    assert.equal(db.batchCalls, 0);
+    assert.equal(db.directWrites.count, 0);
+    for (const kind of MU_EFFECTS) assert.equal(deps.events.filter((e) => e.kind === kind).length, 0);
+  }
+  {
+    const db = muDb([muRequest({ fields: { officeName: '★新事業所' }, staffAdd: [newStaff('★追加', '一郎', '44444444', 'add1@example.invalid'), newStaff('★追加', '二郎', '88888888', 'add2@example.invalid')] })]);
+    db.sheets['T_会員'].values[2] = memberRow({ 会員ID: 'B1', 会員種別コード: 'BUSINESS', 姓: '', 名: '', セイ: '', メイ: '', 介護支援専門員番号: '', 職員数上限: 4 });
+    const { gas } = load(db);
+    const before = muSnapshot(db);
+    const out = approve(gas, approvePayload({ operationId: opId() }));
+    assert.equal(out.success, false);
+    assert.match(out.error, /職員数の上限を超えるため承認できません/);
+    assert.equal(muSnapshot(db), before);
+    assert.equal(db.directWrites.count, 0);
+  }
+});
+
+test('情報変更の承認: 操作ID が無い・形が違うときは受け付けず、何も書かない（fail-closed・データ・IF §15.6）', () => {
+  for (const bad of [undefined, '', 'short']) {
+    const db = muDb([muRequest(FULL_UPDATE)]);
+    const { gas, deps } = load(db);
+    const before = muSnapshot(db);
+    let out: any;
+    try { out = approve(gas, approvePayload({ operationId: bad })); } catch (e) { out = { thrown: String((e as Error).message) }; }
+    assert.ok(out.thrown ? /操作ID/.test(out.thrown) : out.success === false && /操作ID/.test(out.error), `${String(bad)}: ${JSON.stringify(out)}`);
+    assert.equal(muSnapshot(db), before, `${String(bad)}: 何かが書かれた`);
+    assert.equal(db.directWrites.count, 0);
+    for (const kind of MU_EFFECTS) assert.equal(deps.events.filter((e) => e.kind === kind).length, 0);
+    assert.equal(deps.lock.held, false);
+  }
+});
+
+test('★承認: 知らない申請種別は書かずに断る（以前は何も反映せずに APPROVED にしていた）', () => {
+  const db = muDb([muRequest({}, { 申請種別コード: 'SOMETHING_ELSE' })]);
+  const { gas, deps } = load(db);
+  const before = muSnapshot(db);
+  const out = approve(gas, approvePayload({ operationId: opId() }));
+  assert.deepEqual(out, { success: false, error: 'この申請種別は承認できません（SOMETHING_ELSE）' });
+  assert.equal(muSnapshot(db), before);
+  assert.equal(db.directWrites.count, 0);
+  for (const kind of MU_EFFECTS) assert.equal(deps.events.filter((e) => e.kind === kind).length, 0);
+});
+
+test('★職員の更新: 書き込み計画を渡すと権限・状態の変更は受け付けず、何も積まない。計画なしは今どおりその場で書く', () => {
+  const db = muDb([]);
+  const { gas, deps } = load(db);
+  for (const extra of [{ role: 'ADMIN' }, { status: 'LEFT' }]) {
+    const tx = gas.createSheetWriteTx_(db);
+    assert.throws(() => gas.updateStaff_({ staffId: 'S1', memberId: 'B1', email: NEW_STAFF, ...extra }, tx), /権限・状態の変更は書き込み計画に積めません/);
+    assert.deepEqual([tx.updates.length, tx.appends.length], [0, 0]);
+  }
+  {
+    const tx = gas.createSheetWriteTx_(db);
+    const before = muSnapshot(db);
+    gas.updateStaff_({ staffId: 'S1', memberId: 'B1', email: NEW_STAFF }, tx);
+    assert.equal(muSnapshot(db), before, '計画を渡したのにその場で書いた');
+    assert.deepEqual(tx.updates.map((u: any) => u.header).sort(), ['メールアドレス', '更新日時']);
+    assert.equal(deps.events.filter((e) => e.kind.startsWith('clear')).length, 0, '計画を渡したのにキャッシュを消した');
+    assert.throws(() => gas.updateStaff_({ staffId: 'S1', memberId: 'B1', email: 'again@example.invalid' }, tx), /同じ操作の中でもう変更しています/);
+  }
+  gas.updateStaff_({ staffId: 'S1', memberId: 'B1', email: NEW_STAFF });
+  assert.equal(staffOf(db, 'S1')['メールアドレス'], NEW_STAFF);
+  assert.ok(db.directWrites.count >= 1);
+  assert.ok(deps.events.some((e) => e.kind === 'clearAllDataCache_'));
 });
 
 // ── 3. 配線 ─────────────────────────────────────────────────────────────

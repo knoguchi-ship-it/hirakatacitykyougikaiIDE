@@ -92,7 +92,7 @@ const formatFieldValue = (key: string, value: unknown) => {
   return FIELD_VALUE_MASTER[key] ? masterLabel(FIELD_VALUE_MASTER[key], String(value)) : String(value);
 };
 
-// 承認するとログインIDも変わる項目（承認の処理 approveAdminChangeRequest_ と同じ規則）。
+// 承認するとログインIDも変わる項目（情報変更の承認 changeRequestPlanApproveMemberUpdate_ と同じ規則）。
 // 個人会員は介護支援専門員番号、事業所会員は事業所番号、事業所職員は介護支援専門員番号がログインID。
 const changesLoginId = (memberType: string, key: string) =>
   (memberType === 'INDIVIDUAL' && key === 'careManagerNumber') || (memberType === 'BUSINESS' && key === 'officeNumber');
@@ -306,7 +306,7 @@ const ChangeRequestConsole: React.FC = () => {
   });
 
   // 承認も操作ID をつけて送り、通信が失敗したときだけ結果を照会する（データ・IF §15.6・TRD §3.3 W3）。
-  // サーバーは退会の申請で操作ID を使い、ほかの申請種別では受け取るだけ（作り直すまで・docs/340 §9.5）
+  // サーバーはどの申請種別でも操作ID を必須にし、1 回の一括書き込みと操作記録で承認する（docs/340 §9.5）
   const handleApprove = (req: ChangeRequest) => run(async () => {
     if (!window.confirm(`申請 ${req.requestId} を承認しますか？\n変更内容がDBに即時反映されます。`)) return;
     setBusyId(req.requestId);

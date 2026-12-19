@@ -353,7 +353,8 @@ test('BR-15 賛助会員の allowlist から CM番号が外れている（ログ
 });
 
 test('BR-18 承認時の適用も allowlist を通る（申請に何が入っていても）', () => {
-  const approve = gasSrc.slice(gasSrc.indexOf('function approveAdminChangeRequest_('));
+  // 2026-12-20: 情報変更の承認は書き込み計画 changeRequestPlanApproveMemberUpdate_ が会員の項目を積む（docs/340 §9.5）
+  const approve = gasSrc.slice(gasSrc.indexOf('function changeRequestPlanApproveMemberUpdate_('));
   // 2026-10-13: 関数の先頭に承認前の検査（上限・番号の重なり・代表者の除籍）を足したので、関数全体を見る
   const head = approve.slice(0, approve.indexOf('\n}\n'));
   assert.match(head, /publicUpdateAllowlistFor_\(memberType\)/,

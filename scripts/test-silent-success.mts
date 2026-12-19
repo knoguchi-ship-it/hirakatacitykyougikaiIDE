@@ -166,8 +166,10 @@ test('★S11: 抑止されたメールを「送信済み」に数えない', () 
 });
 
 test('★E6: 職員情報の更新人数は反映できた分だけ', () => {
-  const body = extractFunction(admin, 'approveAdminChangeRequest_');
-  assert.ok(body.includes('approvalResult.staffUpdateCount = appliedStaffUpdates;'));
-  assert.ok(!body.includes('approvalResult.staffUpdateCount = staffUpdates.length;'));
-  assert.ok(body.indexOf('appliedStaffUpdates++') > body.indexOf('updateStaff_(staffPayload)'), '反映の前に数えている');
+  // 2026-12-20（docs/340 §9.5）: 情報変更の承認の職員の更新は changeRequestPlanStaffUpdates_ が計画に積み、反映できた人数を返す
+  const plan = extractFunction(admin, 'changeRequestPlanApproveMemberUpdate_');
+  assert.ok(plan.includes('staffUpdateCount: staffPlan.applied,'));
+  assert.ok(!plan.includes('staffUpdateCount: staffUpdates.length'));
+  const body = extractFunction(admin, 'changeRequestPlanStaffUpdates_');
+  assert.ok(body.indexOf('out.applied++') > body.indexOf('updateStaff_(staffPayload, tx)'), '反映の前に数えている');
 });

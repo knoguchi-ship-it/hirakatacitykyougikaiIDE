@@ -49,7 +49,8 @@ function buildSync(rows: Row[]) {
     'toBoolean_', 'generateCmBasedLoginId_', 'Logger',
     // 2026-09-27: シートを叩く部分は updateAuthAccountLoginId_ に集約した（3 箇所の直書きを解消）。
     // 採番規則だけが syncStaffLoginIdToCmNumber_ に残るので、両方を読み込んで評価する。
-    `${extractFunction('updateAuthAccountLoginId_')}\n${extractFunction('syncStaffLoginIdToCmNumber_')}; return syncStaffLoginIdToCmNumber_;`,
+    // 2026-12-20: 書き込み計画の時刻（planTxNowIso_）も使う（計画を渡さなければ今の時刻）
+    `${extractFunction('planTxNowIso_')}\n${extractFunction('updateAuthAccountLoginId_')}\n${extractFunction('syncStaffLoginIdToCmNumber_')}; return syncStaffLoginIdToCmNumber_;`,
   )(
     (v: unknown) => v === true || String(v).toLowerCase() === 'true',
     // 本体の採番規則（9 + CM番号）を模す。衝突時は末尾を繰り上げる。
@@ -105,13 +106,14 @@ test('番号が空なら何もしない', () => {
 });
 
 test('承認処理が同期を呼び、ログインID変更メールを職員本人と申請者へ送る', () => {
-  const approve = source.slice(source.indexOf('function approveAdminChangeRequest_('));
+  // 2026-12-20（docs/340 §9.5・段 4 の 5 回目）: 情報変更の承認の職員の更新は changeRequestPlanStaffUpdates_ が書き込み計画に積む
+  const approve = extractFunction('changeRequestPlanStaffUpdates_');
   assert.ok(
-    approve.includes('syncStaffLoginIdToCmNumber_(ss, String(upd.staffId)'),
+    approve.includes('syncStaffLoginIdToCmNumber_(ss, staffId, newCm, tx)'),
     '職員情報変更の承認で同期を呼んでいること',
   );
   assert.ok(
-    approve.includes('staffLoginIdNotifications.forEach'),
+    approve.includes('loginIdNotices.forEach'),
     'ログインID変更の通知を積んで送っていること',
   );
   assert.ok(

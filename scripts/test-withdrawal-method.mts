@@ -71,7 +71,7 @@ test('公開申請は退会方式を記録し、承認時に即時退会をロ�
   // 2026-12-20: 計画で承認する申請種別（退会を含む）は changeRequestApproveRecorded_ が計画を選ぶ
   assert.match(extractFunction(gas, 'approveAdminChangeRequest_'), /changeRequestApproveRecorded_\(/);
   assert.match(gas, /var CHANGE_REQUEST_RECORDED_APPROVAL_TYPES_ = \[[^\]]*'WITHDRAWAL'/);
-  assert.match(extractFunction(gas, 'changeRequestApproveRecorded_'), /requestType === 'WITHDRAWAL' \? changeRequestPlanApproveWithdrawal_/);
+  assert.match(extractFunction(gas, 'changeRequestApproveRecorded_'), /WITHDRAWAL: changeRequestPlanApproveWithdrawal_,/);
   assert.match(submit, /payload\.withdrawalMethod/);
   assert.match(submit, /withdrawalMethod !== 'FISCAL_YEAR_END'/);
   assert.match(submit, /withdrawalMethod !== 'IMMEDIATE'/);
