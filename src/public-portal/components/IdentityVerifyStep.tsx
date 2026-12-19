@@ -153,7 +153,8 @@ export const IdentityVerifyStep: React.FC<Props> = ({
         ご登録情報と照合します。入力内容は保存されません。
       </p>
 
-      <div className="space-y-4">
+      {/* 送信中は入力欄と「戻る」も止める（UI/UX §7「送信中の操作」） */}
+      <fieldset disabled={busy} className="min-w-0 space-y-4">
         {nameKind === 'office' ? (
           <div>
             <label className={labelClass} htmlFor={ids.officeName}>事業所名{req}</label>
@@ -212,7 +213,7 @@ export const IdentityVerifyStep: React.FC<Props> = ({
             申請受付・処理結果の通知に使用します。会員登録情報とは紐づきません。
           </p>
         </div>
-      </div>
+      </fieldset>
 
       {error && (
         <p id={ids.error} className="mt-4 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700" role="alert">
@@ -221,8 +222,8 @@ export const IdentityVerifyStep: React.FC<Props> = ({
       )}
 
       <div className="mt-6 flex flex-col gap-3 sm:flex-row">
-        <button type="button" onClick={onBackToTypeSelect}
-          className="min-h-[44px] flex-1 rounded-full border border-slate-300 bg-white px-6 py-3 text-sm font-medium text-slate-700 transition hover:border-slate-400">
+        <button type="button" onClick={onBackToTypeSelect} disabled={busy}
+          className="min-h-[44px] flex-1 rounded-full border border-slate-300 bg-white px-6 py-3 text-sm font-medium text-slate-700 transition hover:border-slate-400 disabled:cursor-not-allowed disabled:opacity-50">
           ← 戻る
         </button>
         <button type="submit" disabled={!canSubmit} aria-describedby={!busy && missing.length > 0 ? ids.reason : undefined}

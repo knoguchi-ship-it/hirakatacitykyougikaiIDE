@@ -117,6 +117,14 @@ function runRecordedOperation_(ctx, planFn) {
   return { result: result, alreadyApplied: false, operationId: ctx.operationId };
 }
 
+// 計画の中で断る（データは変わっていない）ときに投げる。呼ぶ側は e.operationRefusal を答えとしてそのまま返す。
+// 断りの形（{ success:false, error } など）は機能ごとに今の形を保つ（2026-12-19・docs/340 §9.5）
+function operationRefusal_(answer) {
+  var e = new Error(String(answer && answer.error || 'refused'));
+  e.operationRefusal = answer;
+  return e;
+}
+
 /**
  * 操作記録を付けない書き込みを 1 回の一括書き込みで書く（TRD §3.3 W2・データ・IF §15.1 の対象外の操作）。
  * 1 行の上書き保存のように、2 回書いても結果が同じものに使う。結果が不明なら、送り直してよいことを伝えて止める。

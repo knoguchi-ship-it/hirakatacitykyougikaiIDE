@@ -472,7 +472,7 @@ Webhook URL は **この表・DB・API 応答・ログの対象外**であり、
 
 | action | `operationId` | 結果の要約（`結果JSON`） | 応答 `data` |
 |---|---|---|---|
-| `rejectAdminChangeRequest` | **必須** | `{ success, requestId }` | `{ success, requestId, operationId, alreadyApplied }`。同じ操作ID の 2 回目（`alreadyApplied: true`）は却下メールを送らない |
+| `rejectAdminChangeRequest` | **必須** | `{ success, requestId }` | `{ success, requestId, operationId, alreadyApplied }`。同じ操作ID の 2 回目（`alreadyApplied: true`）は却下メールを送らない。却下メールを送れなかったときは `mailFailed: true` を足す（却下は済んでいる・TRD §3.3 W5） |
 | `approveAdminChangeRequest` | **まだ使わない**（承認を 1 回の一括書き込みに作り直すとき当てる・`docs/340` §9.3 E1） | — | 今どおり |
 
 - 却下は、申請の行の差分セル（申請状態コード・処理日時・処理者メールアドレス・処理備考・更新日時）と操作記録を 1 回の一括書き込みで書く。これらの列が `T_変更申請` に無いときは書かずに止める

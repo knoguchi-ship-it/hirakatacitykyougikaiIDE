@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { callApi } from '../../shared/api-base';
+import { useSubmitGuard } from '../../shared/useSubmitGuard';
 import MasterOptionList from '../../components/MasterOptionList';
 import { IdentityVerifyStep, type IdentityPayload } from './IdentityVerifyStep';
 import { publicIdentityErrorMessage, type PublicIdentityMemberType } from '../../shared/publicIdentity';
@@ -262,7 +263,8 @@ const MemberUpdateForm: React.FC<Props> = ({ onBack }) => {
   const [step, setStep] = useState<Step>('member-type');
   const [memberType, setMemberType] = useState<MemberType>('INDIVIDUAL');
   const [token, setToken] = useState('');
-  const [busy, setBusy] = useState(false);
+  // 送信中の印（UI/UX §7・TRD §3.3 W4）。二重押しの判定は run の同期的な印、busy は画面を止める表示だけ
+  const { busy, run } = useSubmitGuard();
   const [error, setError] = useState<string | null>(null);
   const clearError = () => setError(null);
   // 2026-10-13: エラーは画面上端に出る。スマホ幅で下端の送信ボタンを押すと見えなかったため、
@@ -313,8 +315,7 @@ const MemberUpdateForm: React.FC<Props> = ({ onBack }) => {
   };
 
   // ── Step 2: 本人確認 ─────────────────────────────────────────────────────────
-  const handleVerify = async (payload: IdentityPayload) => {
-    setBusy(true);
+  const handleVerify = (payload: IdentityPayload) => run(async () => {
     clearError();
     try {
       const res = await callApi<{ verified: boolean; token: string; error?: string }>(
@@ -327,10 +328,8 @@ const MemberUpdateForm: React.FC<Props> = ({ onBack }) => {
       setStep('select-fields');
     } catch (err) {
       setError(publicIdentityErrorMessage(err));
-    } finally {
-      setBusy(false);
     }
-  };
+  });
 
   // ── Step 3 → Step 4: フィールド選択確定 ─────────────────────────────────────
   // 2026-10-13: 以前はここで在籍職員一覧と追加可能人数を取得していた。登録内容を返さない方針で廃止。
@@ -555,9 +554,8 @@ const MemberUpdateForm: React.FC<Props> = ({ onBack }) => {
     await doSubmit();
   };
 
-  const doSubmit = async () => {
+  const doSubmit = () => run(async () => {
     setConfirmCarryOver(false);
-    setBusy(true);
     clearError();
     try {
       const fields: Record<string, string> = {};
@@ -665,7 +663,6 @@ const MemberUpdateForm: React.FC<Props> = ({ onBack }) => {
         staffUpdate.length > 0;
       if (!hasAnyChange) {
         setError('変更したい項目を 1 つ以上入力してください。空欄のままでは申請できません。');
-        setBusy(false);
         return;
       }
 
@@ -694,10 +691,8 @@ const MemberUpdateForm: React.FC<Props> = ({ onBack }) => {
       } else {
         setError(msg || '申請の送信に失敗しました。');
       }
-    } finally {
-      setBusy(false);
     }
-  };
+  });
 
   const INDIVIDUAL_GROUPS = [
     { key: 'name' as FieldGroup, label: '氏名', desc: '氏・名・フリガナ（氏）・フリガナ（名）' },
@@ -731,7 +726,7 @@ const MemberUpdateForm: React.FC<Props> = ({ onBack }) => {
 
   return (
     <div className="mx-auto max-w-2xl">
-      <button onClick={onBack} className="mb-4 text-sm font-medium text-violet-700 hover:underline">
+      <button onClick={onBack} disabled={busy} className="mb-4 text-sm font-medium text-violet-700 hover:underline disabled:cursor-not-allowed disabled:opacity-50">
         ← ポータルトップへ戻る
       </button>
       <h2 className="mb-2 text-2xl font-bold text-slate-900">会員登録情報を変更する</h2>
@@ -816,7 +811,8 @@ const MemberUpdateForm: React.FC<Props> = ({ onBack }) => {
               <li>職員追加 / 職員除籍欄は、追加・除籍を行う場合のみ全項目入力してください</li>
             </ul>
           </div>
-          <div className="space-y-6">
+          {/* 送信中は入力欄も止める（UI/UX §7「送信中の操作」） */}
+          <fieldset disabled={busy} className="min-w-0 space-y-6">
             {/* ── 個人会員フィールド ──────────────────────────────────── */}
             {isPersonType && (
               <>
@@ -1216,11 +1212,11 @@ const MemberUpdateForm: React.FC<Props> = ({ onBack }) => {
                 )}
               </>
             )}
-          </div>
+          </fieldset>
 
           <div className="mt-8 flex flex-col gap-3 sm:flex-row">
-            <button type="button" onClick={() => { clearError(); setStep('select-fields'); }}
-              className="flex-1 rounded-full border border-slate-300 bg-white px-6 py-3 text-sm font-medium text-slate-700 transition hover:border-slate-400">
+            <button type="button" disabled={busy} onClick={() => { clearError(); setStep('select-fields'); }}
+              className="flex-1 rounded-full border border-slate-300 bg-white px-6 py-3 text-sm font-medium text-slate-700 transition hover:border-slate-400 disabled:cursor-not-allowed disabled:opacity-50">
               ← 項目選択に戻る
             </button>
             <div className="flex-1">
@@ -1301,8 +1297,8 @@ const MemberUpdateForm: React.FC<Props> = ({ onBack }) => {
               <strong>転職など勤務先そのものが変わった場合</strong>は、戻って住所・電話番号もご入力ください。
             </p>
             <div className="mt-6 flex flex-col gap-2 sm:flex-row-reverse">
-              <button type="button" autoFocus onClick={() => { void doSubmit(); }}
-                className="flex-1 rounded-full bg-violet-600 px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-violet-700">
+              <button type="button" autoFocus disabled={busy} onClick={() => { void doSubmit(); }}
+                className="flex-1 rounded-full bg-violet-600 px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-violet-700 disabled:cursor-not-allowed disabled:bg-slate-300">
                 このまま申請する
               </button>
               <button type="button" onClick={() => setConfirmCarryOver(false)}
