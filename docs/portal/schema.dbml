@@ -1,6 +1,6 @@
 // 自動生成 DBML — dbdiagram.io / ChartDB / DbSchema 等で import 可能
 // 元: docs/03_DATA_MODEL.md
-// 生成日時: 2026-12-19T06:25:24.668Z
+// 生成日時: 2026-12-19T07:21:15.717Z
 
 Project hcmn_member_system {
   database_type: "Google Spreadsheet (logical)"
@@ -564,6 +564,15 @@ Table "T_振込口座_archive" {
   "アーカイブID" varchar [pk]
   "削除バッチID" varchar [note: 'FK']
   "アーカイブ日時" timestamp
+}
+
+Table "T_操作記録" {
+  "操作ID" varchar [pk]
+  "action" varchar
+  "境界" varchar
+  "実行者" varchar
+  "結果JSON" varchar
+  "実行日時" timestamp
 }
 
 Table "T_支払い" {

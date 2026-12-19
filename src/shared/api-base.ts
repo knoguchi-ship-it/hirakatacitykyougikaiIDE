@@ -7,6 +7,7 @@
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import type { AppRuntimeConfig } from '../services/api';
+import { GasTransportError } from './operationOutcome.ts';
 
 declare const google: any;
 
@@ -99,7 +100,8 @@ export function callApi<T>(action: string, payload?: unknown): Promise<T> {
           reject(e);
         }
       })
-      .withFailureHandler((err: Error) => reject(err))
+      // 通信の失敗はサーバーの答えと区別する（送り直さずに操作ID で照会するため・データ・IF §15.3）
+      .withFailureHandler((err: Error) => reject(new GasTransportError(err && err.message ? err.message : String(err))))
       .processApiRequest(action, withPreviewRole(JSON.stringify(payload ?? {})));
   });
 }

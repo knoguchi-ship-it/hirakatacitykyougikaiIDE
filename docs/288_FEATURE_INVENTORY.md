@@ -31,7 +31,7 @@
 
 > この節は `npm run generate:inventory` の生成物。**手で編集しない。**
 > 出典: 許可リスト `scripts/gas-boundary-utils.mjs` ＋ dispatcher `gas-src/10_api_entry.gs`。
-> action 合計 **153** 件（公開 13 / 会員 19 / 管理 124、重複含む）。
+> action 合計 **154** 件（公開 14 / 会員 20 / 管理 125、重複含む）。
 
 ### 入会・申込受付
 
@@ -270,6 +270,12 @@
 | `setupLinePostAssetsFolder` |  |  | ● | `setupLinePostAssetsFolder_` |
 | `transitionLinePostRequest` |  |  | ● | `transitionLinePostRequest_` |
 | `deleteLinePostRequest` |  |  | ● | `deleteLinePostRequest_` |
+
+### 操作の結果の照会
+
+| action | 公開 | 会員 | 管理 | GAS 実装 |
+|---|:--:|:--:|:--:|---|
+| `getOperationResult` | ● | ● | ● | `getOperationResult_` |
 
 <!-- END GENERATED: feature-inventory -->
 

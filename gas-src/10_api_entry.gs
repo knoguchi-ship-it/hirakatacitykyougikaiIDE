@@ -225,6 +225,8 @@ var PUBLIC_ALLOWED_ACTIONS = {
   refreshPublicBoot: true,
   // 2026-11-29 docs/338 J4: 研修一覧のサムネイルを 1 回でまとめて返す（読み取りのみ）
   getPublicTrainingThumbnails: true,
+  // 2026-12-19 データ・IF §15: 操作ID で結果を照会する（読み取りのみ・同じ境界の記録にだけ答える）
+  getOperationResult: true,
 };
 
 var MEMBER_ALLOWED_ACTIONS = {
@@ -252,6 +254,8 @@ var MEMBER_ALLOWED_ACTIONS = {
   // v344: 案内PDFサムネイルを Drive proxy 経由で取得（drive.google.com/uc?... の hotlink 制限回避）。
   // ファイルは ANYONE_WITH_LINK 共有で既に公開済みのため、追加リーク無し。
   getFileThumbnail: true,
+  // 2026-12-19 データ・IF §15: 操作ID で結果を照会する（読み取りのみ・同じ会員の記録にだけ答える）
+  getOperationResult: true,
 };
 
 // 管理者ログイン専用アクション: Session.getActiveUser() による自己完結型認証のため、
@@ -430,6 +434,8 @@ var ADMIN_ACTION_PERMISSIONS = {
   'saveSharedMemo': ['MASTER','ADMIN'],
   // v344: 案内PDFサムネイルを管理者画面でも Drive proxy 経由で取得（hotlink 制限回避）。
   'getFileThumbnail': ['MASTER','ADMIN','TRAINING_MANAGER','TRAINING_REGISTRAR','GENERAL'],
+  // 2026-12-19 データ・IF §15: 操作ID で結果を照会する（読み取りのみ・同じ管理者の記録にだけ答える）
+  'getOperationResult': ['MASTER','ADMIN','TRAINING_MANAGER','TRAINING_REGISTRAR','GENERAL'],
   // v373.7 (S5 Phase 2): 旧 v316 テンプレートライブラリ ACTION 群撤去
   // v372: 名簿出力 Visual Template Designer
   'getRosterFieldDictionary': ['MASTER','ADMIN'],
@@ -581,6 +587,12 @@ function processApiRequest(action, payload) {
       apiProfileMark_('memberSession');
     }
     // ─────────────────────────────────────────────────────────
+
+    // 2026-12-19 データ・IF §15: 操作ID で結果を照会する（3 境界共通・読むだけ）。
+    // 本人はここまでで確かめた __adminSession / __memberSession から決める（payload の申告は信じない）
+    if (action === 'getOperationResult') {
+      return JSON.stringify({ success: true, data: getOperationResult_(parsedPayload) });
+    }
 
     if (action === 'fetchAllData') {
       return JSON.stringify({

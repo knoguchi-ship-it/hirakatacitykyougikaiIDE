@@ -1982,22 +1982,10 @@ function getMemberConversionResult_(payload) {
   return record ? { found: true, result: memberConversionResultFromRecord_(record, logId) } : { found: false, operationId: logId };
 }
 
-// 一括更新の結果が不明（5xx・応答なし）のとき、完了記録を API で読んで確かめる（P0: SpreadsheetApp は古い）
+// 一括更新の結果が不明（5xx・応答なし）のとき、完了記録を API で読んで確かめる（P0: SpreadsheetApp は古い）。
+// 2026-12-19: 確かめ方は全機能の共通部品（confirmRecordAppliedViaApi_・docs/340 段 1）に寄せた
 function confirmConversionAppliedViaApi_(ss, logId) {
-  try {
-    var range = encodeURIComponent("'T_人物統合ログ'!A:A");
-    var res = UrlFetchApp.fetch('https://sheets.googleapis.com/v4/spreadsheets/' + encodeURIComponent(ss.getId()) + '/values/' + range, {
-      method: 'get',
-      headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() },
-      muteHttpExceptions: true,
-    });
-    if (res.getResponseCode() !== 200) return 'UNKNOWN';
-    var values = (JSON.parse(res.getContentText() || '{}').values) || [];
-    for (var i = 0; i < values.length; i += 1) if (String(values[i][0] || '') === logId) return 'APPLIED';
-    return 'UNKNOWN'; // 記録が見えないだけでは未実行と断定しない（docs/316 §6）
-  } catch (e) {
-    return 'UNKNOWN';
-  }
+  return confirmRecordAppliedViaApi_(ss, 'T_人物統合ログ', logId);
 }
 
 // 2026-10-31: 移行が書き込む全表と、無条件に読み書きする列（docs/316 §2・A）。

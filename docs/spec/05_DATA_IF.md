@@ -419,7 +419,7 @@ Webhook URL は **この表・DB・API 応答・ログの対象外**であり、
 取消用のリンクと取消の確認の 2 種を足す。件名・本文は既存の研修受付メールと同じく設定から変えられる形にし、
 リンクの欠けた本文では送らない（認証コードのメールと同じ安全ガード）。受付メールの既定本文の「申込IDは取消の際に必要」は同時に直す。
 
-## 15. 操作ID と操作記録（2026-12-19・TRD §3.3 W3・`docs/340` D1・D4・**未実装**）
+## 15. 操作ID と操作記録（2026-12-19・TRD §3.3 W3・`docs/340` D1・D4・**共通部品は実装済み（段 1）・各機能への適用は未**）
 
 二重送信と「応答が届かなかった」を、全機能で同じ形で扱うための契約。会員種別の移行（`docs/316` §6）の形を全機能へ広げる。
 
@@ -446,7 +446,8 @@ Webhook URL は **この表・DB・API 応答・ログの対象外**であり、
 
 ### 15.4 操作記録の表（`T_操作記録`）
 
-- 1 操作 1 行。持つもの: 操作ID（主キー）・action・境界・実行者（会員ID・管理者のログインID。公開は空）・結果の要約・実行日時
+- 1 操作 1 行。持つもの: 操作ID（主キー）・action・境界・実行者（種類の印つき: `A:` 管理者のログインID・`S:` 職員ID・`M:` 会員ID。公開は空。他の表の ID をそのまま指さないので列名に「ID」を付けない）・結果の要約・実行日時
 - **結果の要約に個人情報を入れない**。画面を進めるのに要る ID（申込ID など）と件数・状態だけ
-- 列の正本は実装時の `テーブル定義`（§7 の手順）。保持は **90 日**で、定期ジョブが物理削除する（`takeRowsByMatch_`）
+- 列の正本は `テーブル定義['T_操作記録']`（§7 の手順）。保持は **90 日**で、日次ジョブ `dailyWithdrawalPolicyTrigger` が物理削除する（`purgeExpiredOperationRecords_` → `takeRowsByMatch_`。実行日時が読めない行は消さない）
+- 部品: サーバーは `gas-src/06_core_operation.gs`（`normalizeOperationId_`・`runRecordedOperation_`・`getOperationResult_`・`operationActorOf_`）、画面は `src/shared/operationOutcome.ts`（`submitWithOutcomeCheck`・`createSubmitGuard`）と `src/shared/useSubmitGuard.ts`。照会の action は `getOperationResult`（3 境界）。検査: `npm run test:operation-record`・`test:operation-outcome`
 - 会員種別の移行は、今の `T_人物統合ログ` の完了記録を当面使い続ける（移すかは段 5 で決める）

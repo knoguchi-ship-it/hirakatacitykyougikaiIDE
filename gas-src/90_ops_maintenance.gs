@@ -1635,24 +1635,6 @@ function probeSheetsBatchUpdate_APPLY() {
   return out;
 }
 
-// Sheets API spreadsheets.batchUpdate を 1 回呼ぶ。例外にせず、状態コードと所要時間を返す。
-function sheetsApiBatchUpdate_(spreadsheetId, requests) {
-  var started = Date.now();
-  var body = JSON.stringify({ requests: requests });
-  var res = UrlFetchApp.fetch('https://sheets.googleapis.com/v4/spreadsheets/' + encodeURIComponent(spreadsheetId) + ':batchUpdate', {
-    method: 'post',
-    contentType: 'application/json',
-    headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() },
-    payload: body,
-    muteHttpExceptions: true,
-  });
-  var code = res.getResponseCode();
-  var parsed = null;
-  try { parsed = JSON.parse(res.getContentText() || 'null'); } catch (e) { parsed = null; }
-  var errorStatus = parsed && parsed.error ? String(parsed.error.status || '') : '';
-  return { ok: code >= 200 && code < 300, code: code, errorStatus: errorStatus, replies: parsed && parsed.replies ? parsed.replies.length : 0, bytes: body.length, ms: Date.now() - started };
-}
-
 function sheetsApiCellValue_(v) {
   if (v === true || v === false) return { userEnteredValue: { boolValue: v } };
   if (typeof v === 'number') return { userEnteredValue: { numberValue: v } };

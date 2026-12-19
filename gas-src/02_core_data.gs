@@ -560,6 +560,25 @@ function txBuildRequests_(tx) {
   return requests;
 }
 
+// Sheets API spreadsheets.batchUpdate を 1 回呼ぶ。例外にせず、状態コードと所要時間を返す。
+// 2026-12-19: 保守ツールのファイルから共通の層へ移した（公開・会員の書き込みも一括書き込みを使う・TRD §3.3 W2・docs/340 段 1）
+function sheetsApiBatchUpdate_(spreadsheetId, requests) {
+  var started = Date.now();
+  var body = JSON.stringify({ requests: requests });
+  var res = UrlFetchApp.fetch('https://sheets.googleapis.com/v4/spreadsheets/' + encodeURIComponent(spreadsheetId) + ':batchUpdate', {
+    method: 'post',
+    contentType: 'application/json',
+    headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() },
+    payload: body,
+    muteHttpExceptions: true,
+  });
+  var code = res.getResponseCode();
+  var parsed = null;
+  try { parsed = JSON.parse(res.getContentText() || 'null'); } catch (e) { parsed = null; }
+  var errorStatus = parsed && parsed.error ? String(parsed.error.status || '') : '';
+  return { ok: code >= 200 && code < 300, code: code, errorStatus: errorStatus, replies: parsed && parsed.replies ? parsed.replies.length : 0, bytes: body.length, ms: Date.now() - started };
+}
+
 // 予約した書込みを 1 回で書く。status: APPLIED（反映）/ NOT_APPLIED（拒否・何も変わっていない）/ UNKNOWN（結果不明）
 function txCommit_(tx) {
   var requests = txBuildRequests_(tx); // 変換できない値はここで止まる（まだ何も書いていない）

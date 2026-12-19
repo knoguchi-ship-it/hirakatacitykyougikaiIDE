@@ -9,16 +9,10 @@
 //
 // 通信の失敗（google.script.run の failure handler）とサーバーの答え（success:false）は GasTransportError で区別する。
 
-export class GasTransportError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = 'GasTransportError';
-  }
-}
-
-export function isGasTransportError(error: unknown): boolean {
-  return error instanceof GasTransportError;
-}
+// 2026-12-19: 通信の失敗の型・操作ID・結果の照会は全機能の共通部品（operationOutcome.ts・docs/340 段 1）に移した。
+// ここは移行に固有の表記（MC- の操作ID・文言）だけを持つ。
+import { GasTransportError, isGasTransportError, newOperationId, submitWithOutcomeCheck } from './operationOutcome.ts';
+export { GasTransportError, isGasTransportError };
 
 // サーバーの完了記録のログIDと同じ表記（サーバーが 'MC-' を付ける）
 export function conversionOperationLabel(operationId: string): string {
@@ -31,10 +25,7 @@ export function conversionOutcomeUnknownMessage(operationId: string): string {
 }
 
 export function newConversionOperationId(): string {
-  const c = (globalThis as { crypto?: { randomUUID?: () => string } }).crypto;
-  if (c && typeof c.randomUUID === 'function') return c.randomUUID();
-  // randomUUID が無い環境の代わり（一意性だけが目的。秘密ではない）
-  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}-${Math.random().toString(36).slice(2, 12)}`;
+  return newOperationId();
 }
 
 export interface ConversionLookup<R> {
@@ -50,17 +41,10 @@ export async function convertWithOutcomeCheck<P extends { operationId?: string }
     newId?: () => string;
   },
 ): Promise<R & { operationId?: string; recovered?: boolean }> {
-  const operationId = payload.operationId || (deps.newId || newConversionOperationId)();
-  try {
-    return await deps.convert({ ...payload, operationId });
-  } catch (error) {
-    if (!isGasTransportError(error)) throw error; // サーバーの答え（入力不備・未反映など）はそのまま見せる
-    try {
-      const found = await deps.lookup(operationId);
-      if (found && found.found && found.result) return { ...found.result, recovered: true };
-    } catch {
-      // 照会も届かなければ結果不明のまま
-    }
-    throw new Error(conversionOutcomeUnknownMessage(operationId));
-  }
+  return submitWithOutcomeCheck<P, R>(payload, {
+    send: deps.convert,
+    lookup: deps.lookup,
+    newId: deps.newId || newConversionOperationId,
+    unknownMessage: conversionOutcomeUnknownMessage,
+  });
 }

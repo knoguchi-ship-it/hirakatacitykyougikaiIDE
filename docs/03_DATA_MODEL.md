@@ -885,6 +885,15 @@ erDiagram
     boolean 削除フラグ
   }
 
+  T_操作記録 {
+    string 操作ID PK "画面が作る UUID（データ・IF §15）"
+    string action "実行した action 名"
+    string 境界 "public / member / admin。照会は同じ境界からだけ答える"
+    string 実行者 "種類の印つきの本人（A:管理者のログインID・S:職員ID・M:会員ID）。公開は空。他の表の ID をそのまま指さない"
+    string 結果JSON "画面を進めるのに要る ID・件数・状態だけ（個人情報を入れない）"
+    datetime 実行日時 "90 日を過ぎた行は定期ジョブが物理削除する"
+  }
+
   T_LINE投稿依頼 {
     string 投稿依頼ID PK
     string ステータス

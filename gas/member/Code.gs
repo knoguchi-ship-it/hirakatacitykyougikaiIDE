@@ -1,4 +1,4 @@
-// BUILD_INPUT_SHA256: f62083e0286fa8600267169e276e58adaa20864ec4cb2ca16050dbfe2b1cf076
+// BUILD_INPUT_SHA256: fb2e54a2a164337aac6d0e5024bcd17cf43130841ae8b7648ea7b44300e183c5
 // gas-src/00_core_env.gs — 環境（本番かどうか）・DB の ID・設定のキー。
 // build はこのフォルダの .gs を名前順につなげてから 3 つの split を作る（scripts/lib/gas-source.mjs）。
 
@@ -538,6 +538,12 @@ var テーブル定義 = {
   '結果コード', '詳細JSON', '実行者メール', '実行日時',
   '作成日時', '削除フラグ',
 ];
+// 2026-12-19: 操作記録（操作ID の完了の記録・データ・IF §15・TRD §3.3 W3・docs/340 D1）。
+// 本体と同じ一括書き込みで 1 操作 1 行を足し、同じ操作ID の 2 回目は実行せず記録した結果を返す。
+// 結果JSON に個人情報を入れない（画面を進めるのに要る ID・件数・状態だけ）。90 日で定期ジョブが物理削除する。
+テーブル定義['T_操作記録'] = [
+  '操作ID', 'action', '境界', '実行者', '結果JSON', '実行日時',
+];
 // v295: 役員管理テーブル（5テーブル追加）
 // v297: 職員ID追加（事業所職員も役員になれる双方向対応）
 // 会員ID（個人・賛助会員）と職員ID（事業所職員）はXOR — どちらか一方のみ non-empty
@@ -656,6 +662,7 @@ var TEST_DATA_PURGE_TABLE_POLICY = {
   'T_削除ログ': 'PURGE',            // 対象がすべて消す会員・職員のもの。スナップショットに個人データを持つ
   'T_人物統合ログ': 'PURGE',        // 新旧のIDがすべて消す会員・職員のもの
   'T_監査ログ': 'KEEP',             // 操作の記録。IDだけで個人データを持たない。物理削除そのものもここに残す
+  'T_操作記録': 'KEEP',             // 操作ID の完了の記録。ID と状態だけで個人データを持たない。90 日で定期ジョブが消す
   'T_メール送信ログ': 'KEEP',       // 送信のまとまり（件数）だけ。宛先は明細側にある
   'T_研修': 'NONE',
   'T_システム設定': 'NONE',
@@ -866,6 +873,7 @@ function initializeSchema_(ss) {
   });
   critical('normalize T_変更申請',                function() { normalizeTableColumns_(ss, 'T_変更申請'); });
   critical('normalize T_人物統合ログ',            function() { normalizeTableColumns_(ss, 'T_人物統合ログ'); });
+  critical('normalize T_操作記録',                function() { normalizeTableColumns_(ss, 'T_操作記録'); });
   critical('normalize T_役員',                    function() { normalizeTableColumns_(ss, 'T_役員'); });
   critical('normalize T_振込口座',                function() { normalizeTableColumns_(ss, 'T_振込口座'); });
   critical('normalize T_支払い',                  function() { normalizeTableColumns_(ss, 'T_支払い'); });
@@ -1935,6 +1943,9 @@ function fetchSheetsValuesBatch_(ss, ranges, majorDimension) {
 // 1 セルを setValues と同じ型で書くための CellData と fields
 
 
+// Sheets API spreadsheets.batchUpdate を 1 回呼ぶ。例外にせず、状態コードと所要時間を返す。
+// 2026-12-19: 保守ツールのファイルから共通の層へ移した（公開・会員の書き込みも一括書き込みを使う・TRD §3.3 W2・docs/340 段 1）
+
 // 予約した書込みを 1 回で書く。status: APPLIED（反映）/ NOT_APPLIED（拒否・何も変わっていない）/ UNKNOWN（結果不明）
 
 
@@ -2522,6 +2533,99 @@ function assertFolderNotInPublicDrive_(folderId, label) {
     throw new Error(label + 'の保存先が公開用の共有ドライブを指しています（' + id + '）。個人情報を含むため、機密側のフォルダに設定し直してください。');
   }
 }
+// ── 操作ID と操作記録（2026-12-19・データ・IF §15・TRD §3.3 W1〜W3・W6・docs/340 段 1）────────────
+//
+// 全機能の書き込みが共有する部品。会員種別の移行（docs/316 §6）の形を、機能に依らない形にした。
+//   1. 同じ操作ID の完了の記録があれば、本体を実行せずに記録した結果を返す（冪等・W3）
+//   2. 本体は書き込み計画（tx）に予約するだけ。確かめるのはすべて予約の前（W1）
+//   3. 本体の行と完了の記録を、Sheets API の 1 回の一括書き込みで書く（全部か無しか・W2）
+//   4. 拒否は「データは変わっていません」、結果が不明なら完了の記録を API で読み、それでも見えなければ止める
+//
+// 鍵（LockService）はここでは取らない。上限を数える操作は呼ぶ側が「確かめる＋書く」の間だけ鍵を持つ（W7）。
+// メール・Chat・キャッシュの消去は、ここが返った後で、呼ぶ側が鍵の外で行う（W5）。
+// ※ build pruner の罠を避けるため、正規表現リテラルと引数名 action を使わない（gas-admin-tool §4）。
+
+var OPERATION_RECORD_TABLE_ = 'T_操作記録';
+var OPERATION_RECORD_RETENTION_DAYS_ = 90; // データ・IF §15.4
+
+// 操作ID の形: 8〜64 文字の英数字とハイフン（画面が作る UUID）。空・形違いは受け付けない（fail-closed）
+function normalizeOperationId_(raw) {
+  var s = String(raw == null ? '' : raw).trim();
+  if (!s) throw new Error('操作IDがありません。画面を開き直してから、もう一度お試しください。');
+  if (s.length < 8 || s.length > 64) throw new Error('操作IDの形式が正しくありません。');
+  for (var i = 0; i < s.length; i += 1) {
+    var ch = s.charCodeAt(i);
+    var ok = (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch === 45;
+    if (!ok) throw new Error('操作IDの形式が正しくありません。');
+  }
+  return s;
+}
+
+// 完了の記録を探す（SpreadsheetApp で読む。一括書き込みより前・別の実行でだけ使う）。
+// 表が無いときは「記録が無い」ではなく確かめられないので止める（W6）
+function findOperationRecord_(ss, operationId) {
+  if (!ss.getSheetByName(OPERATION_RECORD_TABLE_)) {
+    throw new Error('操作記録の表（' + OPERATION_RECORD_TABLE_ + '）がありません。管理者に連絡してください。');
+  }
+  var rows = getRowsAsObjects_(ss, OPERATION_RECORD_TABLE_);
+  for (var i = 0; i < rows.length; i += 1) {
+    if (String(rows[i]['操作ID'] || '') === operationId) return rows[i];
+  }
+  return null;
+}
+
+function operationRecordResult_(record) {
+  try {
+    return JSON.parse(String(record['結果JSON'] || '{}')) || {};
+  } catch (e) {
+    return {};
+  }
+}
+
+// 完了の記録を書き込み計画に予約する（本体と同じ 1 回の一括書き込みに入る）
+
+// 一括書き込みの結果が不明（5xx・応答なし）のとき、記録の表の A 列を Sheets API で読んで確かめる。
+// 同じ実行の SpreadsheetApp は一括書き込みの後の内容を返さない（docs/317 P0）ので API で読む。
+// 見えないだけでは未実行と断定しない（UNKNOWN を返す・docs/316 §6）
+
+/**
+ * 記録つきで 1 つの操作を実行する。
+ * ctx: { ss, operationId（normalizeOperationId_ 済み）, actionName, boundary, actorId }
+ * planFn(tx): 確かめてから書き込み計画に予約し、画面を進める結果（個人情報を入れない）を返す。DB に直接書かない。
+ * 戻り値: { result, alreadyApplied, operationId }
+ */
+
+// 実行者: サーバーが確かめた本人だけを使う（payload の申告は信じない）。
+// 管理はログインID、会員は職員ID（事業所の職員）か会員ID、公開は空
+function operationActorOf_(parsedPayload) {
+  var p = parsedPayload || {};
+  if (APP_SECURITY_BOUNDARY === 'admin') {
+    var loginId = p.__adminSession && p.__adminSession.loginId ? String(p.__adminSession.loginId) : '';
+    if (!loginId) throw new Error('操作した本人を確かめられません。ログインし直してください。');
+    return 'A:' + loginId;
+  }
+  if (APP_SECURITY_BOUNDARY === 'member') {
+    var ms = p.__memberSession || null;
+    if (ms && ms.staffId) return 'S:' + String(ms.staffId);
+    if (ms && ms.memberId) return 'M:' + String(ms.memberId);
+    throw new Error('操作した本人を確かめられません。ログインし直してください。');
+  }
+  return '';
+}
+
+// 結果の照会（読むだけ・画面が通信の失敗のときだけ呼ぶ）。同じ境界・同じ人の記録にだけ答える
+function getOperationResult_(parsedPayload) {
+  var operationId = normalizeOperationId_(parsedPayload && parsedPayload.operationId);
+  var actorId = operationActorOf_(parsedPayload);
+  var record = findOperationRecord_(getOrCreateDatabase_(), operationId);
+  if (!record || String(record['境界'] || '') !== APP_SECURITY_BOUNDARY || String(record['実行者'] || '') !== actorId) {
+    return { found: false, operationId: operationId };
+  }
+  return { found: true, operationId: operationId, result: operationRecordResult_(record) };
+}
+
+// 保持期間（90 日）を過ぎた操作記録を物理削除する（日次ジョブ dailyWithdrawalPolicyTrigger から・データ・IF §15.4）。
+// 実行日時が読めない行は消さない（確かめられないものは消さない）。表がまだ無い（スキーマ整備の前）なら何もしない
 // gas-src/10_api_entry.gs — 入口（doGet・processApiRequest）・境界・メニュー権限。
 // build はこのフォルダの .gs を名前順につなげてから 3 つの split を作る（scripts/lib/gas-source.mjs）。
 
@@ -2671,6 +2775,8 @@ var MEMBER_ALLOWED_ACTIONS = {
   // v344: 案内PDFサムネイルを Drive proxy 経由で取得（drive.google.com/uc?... の hotlink 制限回避）。
   // ファイルは ANYONE_WITH_LINK 共有で既に公開済みのため、追加リーク無し。
   getFileThumbnail: true,
+  // 2026-12-19 データ・IF §15: 操作ID で結果を照会する（読み取りのみ・同じ会員の記録にだけ答える）
+  getOperationResult: true,
 };
 
 // 管理者ログイン専用アクション: Session.getActiveUser() による自己完結型認証のため、
@@ -2896,6 +3002,7 @@ var ACTION_TO_MENU = {
   "fetchAllData": "common-shared",
   "getSharedMemo": "common-shared",
   "getFileThumbnail": "common-shared",
+  "getOperationResult": "common-shared",
   "saveSharedMemo": "admin-settings"
 };
 var LEGACY_ROLE_TO_MENUS = {
@@ -3130,6 +3237,12 @@ function processApiRequest(action, payload) {
       apiProfileMark_('memberSession');
     }
     // ─────────────────────────────────────────────────────────
+
+    // 2026-12-19 データ・IF §15: 操作ID で結果を照会する（3 境界共通・読むだけ）。
+    // 本人はここまでで確かめた __adminSession / __memberSession から決める（payload の申告は信じない）
+    if (action === 'getOperationResult') {
+      return JSON.stringify({ success: true, data: getOperationResult_(parsedPayload) });
+    }
 
 
 
@@ -5007,7 +5120,8 @@ function generateTrainingApplyId_() {
 
 // 応答が失われたときの照会（画面から。読むだけ）
 
-// 一括更新の結果が不明（5xx・応答なし）のとき、完了記録を API で読んで確かめる（P0: SpreadsheetApp は古い）
+// 一括更新の結果が不明（5xx・応答なし）のとき、完了記録を API で読んで確かめる（P0: SpreadsheetApp は古い）。
+// 2026-12-19: 確かめ方は全機能の共通部品（confirmRecordAppliedViaApi_・docs/340 段 1）に寄せた
 
 // 2026-10-31: 移行が書き込む全表と、無条件に読み書きする列（docs/316 §2・A）。
 // 以前は 2 表だけで、役員まわり・ホワイトリストは表や列が無いと 0 件として素通りしていた。
@@ -10212,8 +10326,6 @@ var DB_STATE_LOG_TABLES_ = ['T_監査ログ', 'T_ログイン履歴', 'T_メー�
 // 出力は判定と型・件数・時間だけ（セルの値は合成データでも出さない）。
 var SHEETS_PROBE_FILE_PREFIX_ = '★E2E移行検証_';
 
-
-// Sheets API spreadsheets.batchUpdate を 1 回呼ぶ。例外にせず、状態コードと所要時間を返す。
 
 
 // 1 セルだけを書く（列単位更新。書式・入力規則には触れない）

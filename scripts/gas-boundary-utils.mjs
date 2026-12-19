@@ -158,6 +158,7 @@ export const PUBLIC_ALLOWED_ACTIONS_LIST = [
   'checkPublicStaffMatch',
   'refreshPublicBoot', // 2026-11-29 docs/332 §14: 埋め込みで描いた後の取り直し（読み取りのみ）
   'getPublicTrainingThumbnails', // 2026-11-29 docs/338 J4: 研修一覧のサムネイルのまとめ取り（読み取りのみ）
+  'getOperationResult', // 2026-12-19 データ・IF §15: 操作ID で結果を照会（読み取りのみ）
 ];
 
 export const MEMBER_ALLOWED_ACTIONS_LIST = [
@@ -184,6 +185,7 @@ export const MEMBER_ALLOWED_ACTIONS_LIST = [
   'getOfficerMasterData',
   // v344: 案内PDFサムネイル Drive proxy
   'getFileThumbnail',
+  'getOperationResult', // 2026-12-19 データ・IF §15: 操作ID で結果を照会（読み取りのみ）
 ];
 
 // 管理者ログイン専用アクション（Session.getActiveUser() で自己完結認証・事前 session 検証不要）
@@ -225,6 +227,7 @@ export const ADMIN_ALLOWED_ACTIONS_LIST = [
   'updatePersonsBatch',
   'convertMemberType',
   'getMemberConversionResult',
+  'getOperationResult', // 2026-12-19 データ・IF §15: 操作ID で結果を照会（読み取りのみ）
   'getAnnualFeeAdminData',
   'saveAnnualFeeRecord',
   'saveAnnualFeeRecordsBatch',

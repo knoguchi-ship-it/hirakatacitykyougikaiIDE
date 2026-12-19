@@ -195,7 +195,11 @@ function checkScheduledJobHealth() {
 function dailyWithdrawalPolicyTrigger(e) {
   assertTriggerOrMasterOperator_(e, 'dailyWithdrawalPolicyTrigger');
   return runScheduledJob_('dailyWithdrawalPolicyTrigger', function() {
-    return applyWithdrawalDeletionPolicyIfNeeded_();
+    var result = applyWithdrawalDeletionPolicyIfNeeded_();
+    // 2026-12-19 データ・IF §15.4: 操作記録の保持（90 日）も同じ日次の枠で消す（トリガーを増やさない）。
+    // 失敗すればジョブの失敗として Chat に知らせる（runScheduledJob_）。退会の処理は先に済んでいる
+    purgeExpiredOperationRecords_(getOrCreateDatabase_(), new Date());
+    return result;
   });
 }
 

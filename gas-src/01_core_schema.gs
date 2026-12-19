@@ -463,6 +463,12 @@ var テーブル定義 = {
   '結果コード', '詳細JSON', '実行者メール', '実行日時',
   '作成日時', '削除フラグ',
 ];
+// 2026-12-19: 操作記録（操作ID の完了の記録・データ・IF §15・TRD §3.3 W3・docs/340 D1）。
+// 本体と同じ一括書き込みで 1 操作 1 行を足し、同じ操作ID の 2 回目は実行せず記録した結果を返す。
+// 結果JSON に個人情報を入れない（画面を進めるのに要る ID・件数・状態だけ）。90 日で定期ジョブが物理削除する。
+テーブル定義['T_操作記録'] = [
+  '操作ID', 'action', '境界', '実行者', '結果JSON', '実行日時',
+];
 // v295: 役員管理テーブル（5テーブル追加）
 // v297: 職員ID追加（事業所職員も役員になれる双方向対応）
 // 会員ID（個人・賛助会員）と職員ID（事業所職員）はXOR — どちらか一方のみ non-empty
@@ -606,6 +612,7 @@ var TEST_DATA_PURGE_TABLE_POLICY = {
   'T_削除ログ': 'PURGE',            // 対象がすべて消す会員・職員のもの。スナップショットに個人データを持つ
   'T_人物統合ログ': 'PURGE',        // 新旧のIDがすべて消す会員・職員のもの
   'T_監査ログ': 'KEEP',             // 操作の記録。IDだけで個人データを持たない。物理削除そのものもここに残す
+  'T_操作記録': 'KEEP',             // 操作ID の完了の記録。ID と状態だけで個人データを持たない。90 日で定期ジョブが消す
   'T_メール送信ログ': 'KEEP',       // 送信のまとまり（件数）だけ。宛先は明細側にある
   'T_研修': 'NONE',
   'T_システム設定': 'NONE',
@@ -824,6 +831,7 @@ function initializeSchema_(ss) {
   });
   critical('normalize T_変更申請',                function() { normalizeTableColumns_(ss, 'T_変更申請'); });
   critical('normalize T_人物統合ログ',            function() { normalizeTableColumns_(ss, 'T_人物統合ログ'); });
+  critical('normalize T_操作記録',                function() { normalizeTableColumns_(ss, 'T_操作記録'); });
   critical('normalize T_役員',                    function() { normalizeTableColumns_(ss, 'T_役員'); });
   critical('normalize T_振込口座',                function() { normalizeTableColumns_(ss, 'T_振込口座'); });
   critical('normalize T_支払い',                  function() { normalizeTableColumns_(ss, 'T_支払い'); });

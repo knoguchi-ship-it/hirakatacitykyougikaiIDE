@@ -37,6 +37,8 @@ export const DOMAINS = [
   ['データ書出・削除', ['listExportableTables', 'exportTableCsv', 'searchMembersForDelete', 'previewDeleteMember', 'executeDeleteMember', 'getDeleteLogs', 'backupMigrationTargets', 'repairMemberCareManagerDuplicates']],
   ['ファイル・サムネイル', ['getFileThumbnail', 'getPublicTrainingThumbnails', 'regenerateThumbnailForTraining']],
   ['LINE 投稿依頼', ['listLinePostRequests', 'getLinePostRequest', 'saveLinePostRequest', 'uploadLinePostAttachment', 'setupLinePostAssetsFolder', 'transitionLinePostRequest', 'deleteLinePostRequest']],
+  // 2026-12-19 データ・IF §15・docs/340: 全機能の書き込みが共有する操作ID の結果の照会（3 境界）
+  ['操作の結果の照会', ['getOperationResult']],
 ];
 
 export const BEGIN_MARKER = '<!-- BEGIN GENERATED: feature-inventory -->';

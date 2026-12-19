@@ -198,6 +198,7 @@ export const ACTION_TO_MENU = {
   fetchAllData: 'common-shared',
   getSharedMemo: 'common-shared',
   getFileThumbnail: 'common-shared',
+  getOperationResult: 'common-shared', // 2026-12-19 データ・IF §15: 操作ID で結果を照会（同じ管理者の記録にだけ答える）
   // 共有メモ書込は admin-settings 配下（write は MA に限定）
   saveSharedMemo: 'admin-settings',
 };

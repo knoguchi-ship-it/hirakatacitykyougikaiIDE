@@ -12,6 +12,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { officerPersonKey, officerPersonRef, officerPersonRefFromKey } from '../src/shared/officerPerson.ts';
 import { readGasSource } from './lib/gas-source.mjs';
+import { fakeDb, applyBatch, rowsOf, type Table, type BatchMode } from './lib/fake-sheet-tx.mts';
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const read = (rel: string) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
@@ -35,63 +36,6 @@ function block(src: string, head: string): string {
 const fn = (src: string, name: string) => block(src, `function ${name}(`);
 const HELPERS = ['officerPersonRef_', 'officerPersonKey_', 'rowBelongsToOfficerPerson_'];
 
-// ── 小さな表（見出し + 行）で Spreadsheet を差し替える ─────────────────────────
-type Table = unknown[][];
-function fakeDb(tables: Record<string, Table>) {
-  const sheets: Record<string, any> = {};
-  const directWrites = { count: 0 }; // その場の setValues（一括更新を使う移行では 0 のはず）
-  let sheetSeq = 0;
-  for (const [name, values] of Object.entries(tables)) {
-    const sheetId = ++sheetSeq;
-    sheets[name] = {
-      values,
-      getSheetId: () => sheetId,
-      getLastRow: () => values.length,
-      getLastColumn: () => (values[0] || []).length,
-      getRange: (r: number, c: number, nr = 1, nc = 1) => ({
-        getValues: () => values.slice(r - 1, r - 1 + nr).map((row) => row.slice(c - 1, c - 1 + nc)),
-        setValues: (v: unknown[][]) => { directWrites.count += 1; v.forEach((row, i) => { values[r - 1 + i] = row.slice(); }); },
-      }),
-    };
-  }
-  return { getSheetByName: (n: string) => sheets[n] || null, getId: () => 'FAKE-DB', sheets, directWrites, batchMode: 'atomic' as BatchMode, batchCalls: 0 };
-}
-
-// ── 偽の Sheets API batchUpdate（docs/317 §9.1 で実測した「全部か無しか」） ───────────────
-// atomic: 全部反映 / reject: 400 で何も反映しない / noResponse: 何も反映せず応答なし（例外）
-// lostResponse: 全部反映したが応答が失われた（例外）
-type BatchMode = 'atomic' | 'reject' | 'noResponse' | 'lostResponse';
-function cellValueOf(cell: any): unknown {
-  const uv = (cell && cell.userEnteredValue) || {};
-  if ('boolValue' in uv) return uv.boolValue;
-  if ('numberValue' in uv) return uv.numberValue;
-  return uv.stringValue ?? '';
-}
-function applyBatch(db: any, requests: any[]) {
-  db.batchCalls += 1;
-  const byId = (id: number) => Object.values(db.sheets).find((s: any) => s.getSheetId() === id) as any;
-  const valid = requests.every((r) => byId(r.updateCells ? r.updateCells.start.sheetId : r.appendCells.sheetId));
-  if (db.batchMode === 'reject' || !valid) return { ok: false, code: 400, errorStatus: 'INVALID_ARGUMENT', replies: 0, bytes: 0, ms: 1 };
-  if (db.batchMode === 'noResponse') throw new Error('Address unavailable');
-  for (const r of requests) {
-    if (r.updateCells) {
-      const s = byId(r.updateCells.start.sheetId);
-      const row = s.values[r.updateCells.start.rowIndex];
-      row[r.updateCells.start.columnIndex] = cellValueOf(r.updateCells.rows[0].values[0]);
-    } else {
-      const s = byId(r.appendCells.sheetId);
-      s.values.push(r.appendCells.rows[0].values.map(cellValueOf));
-    }
-  }
-  if (db.batchMode === 'lostResponse') throw new Error('Timeout');
-  return { ok: true, code: 200, errorStatus: '', replies: requests.length, bytes: 0, ms: 1 };
-}
-const rowsOf = (db: ReturnType<typeof fakeDb>, name: string) => {
-  const s = db.sheets[name];
-  if (!s) return [];
-  const [h, ...rows] = s.values as unknown[][];
-  return rows.map((r) => Object.fromEntries((h as string[]).map((k, i) => [k, r[i]])));
-};
 // GAS の環境（シートの読み書き以外）を差し替える
 const ENV = `
   var deps = arguments[0];
@@ -257,7 +201,7 @@ const CONVERSION_REQUIRED = block(source, 'var MEMBER_CONVERSION_REQUIRED_COLUMN
 // 一括更新（tx）の部品と、GAS の Sheets API・UrlFetchApp の差し替え
 const TX_FUNCS = ['rehearsalCellKey_', 'createSheetWriteTx_', 'txHeaders_', 'txUpdateRow_', 'txAppend_', 'isPlainDateString_', 'isPlainNumberString_',
   'dateStringToSheetSerial_', 'sheetsApiUserEnteredCell_', 'txBuildRequests_', 'txCommit_', 'normalizeConversionOperationId_',
-  'findMemberConversionRecord_', 'memberConversionResultFromRecord_', 'confirmConversionAppliedViaApi_', 'normalizeDateInput_'];
+  'findMemberConversionRecord_', 'memberConversionResultFromRecord_', 'confirmConversionAppliedViaApi_', 'confirmRecordAppliedViaApi_', 'normalizeDateInput_'];
 const TX_ENV = block(source, 'var TEXT_FORMAT_COLUMNS_ = ') + `;
   var SpreadsheetApp = { flush: function() {} };
   var ScriptApp = { getOAuthToken: function() { return 'token'; } };
