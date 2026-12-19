@@ -560,8 +560,9 @@ for (const r of ASK_ROWS) {
 }
 
 test('BR-21 公開の申込は照合結果を応答に出さない・尋ねない研修では照合しない', () => {
-  // 2026-12-19 docs/340 段 2: 確かめて書き込み計画に予約するのは planExternalTrainingApplication_、応答を返すのは applyTrainingExternal_
-  const fn = stripLineComments(extractLargeFunction('applyTrainingExternal_'));
+  // 2026-12-19 docs/340 段 2: 確かめて書き込み計画に予約するのは planExternalTrainingApplication_、
+  // 応答を返すのは applyTrainingExternalMemoized_（入口 applyTrainingExternal_ は設定の写しと受付停止の確認だけ）
+  const fn = stripLineComments(extractLargeFunction('applyTrainingExternalMemoized_'));
   const plan = stripLineComments(extractLargeFunction('planExternalTrainingApplication_'));
   assert.ok(/resolveTrainingAsksMemberNumber_\(training\)/.test(plan), '研修ごとの「尋ねるか」を見ていない');
   assert.ok(/matchTrainingApplicantMembership_\(/.test(plan), '照合していない');
