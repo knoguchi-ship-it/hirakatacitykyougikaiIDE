@@ -86,3 +86,25 @@ export function createSubmitGuard(onBusyChange?: (busy: boolean) => void) {
     },
   };
 }
+
+/**
+ * 送り直しで同じ操作ID を使うための入れ物（データ・IF §15.2「同じ操作の送り直しには同じ操作ID を使う」・docs/340 §10）。
+ * 操作（キー。例: 'save'・'delete:請求ID'）ごとに操作ID を 1 つ持ち、成功するまで同じ ID を返す。
+ * 成功したら done(key) で捨てる（次の操作は新しい ID）。失敗・結果不明のときは捨てない（押し直しで同じ ID）。
+ */
+export function createOperationIdKeeper(newId: () => string = newOperationId) {
+  const ids = new Map<string, string>();
+  return {
+    idFor(key: string): string {
+      let id = ids.get(key);
+      if (!id) {
+        id = newId();
+        ids.set(key, id);
+      }
+      return id;
+    },
+    done(key: string): void {
+      ids.delete(key);
+    },
+  };
+}

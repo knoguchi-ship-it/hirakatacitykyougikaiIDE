@@ -106,17 +106,19 @@ test('役員の判定: 職員のセッションは自分の職員ID の役職だ
   assert.equal(g.isActiveOfficer_('B1', 'S2', db), false, '退任済み');
 });
 
+// 2026-12-20: 口座の保存は操作ID つきの 1 回の一括書き込みになった（docs/340 §10）。書き込み（0 始まりが表に文字列のまま残ること・
+// 形の違う値を書かないこと）は test:claims-write が実関数で確かめる。ここでは入力の形の確認と、0 始まりを数値にしないことを見る
 test('口座: サーバも画面と同じ形（金融機関 4 桁・支店 3 桁・口座 1〜7 桁の数字）を確かめ、0 始まりは文字列のまま渡す', () => {
   const db = fakeDb({ T_振込口座: [BANK_H] });
-  const g = load(admin, [...HELPERS, 'saveBankAccount_'])(db);
+  const g = load(admin, ['isDigitsOfLength_', 'bankAccountFieldsFromPayload_'])(db);
   const ok = { staffId: 'S1', bankName: '★銀行', bankCode: '0005', branchName: '★支店', branchCode: '012', accountNumber: '0123456', accountHolderKana: 'テスト' };
-  g.saveBankAccount_(ok);
-  const [a] = rowsOf(db, 'T_振込口座');
-  assert.deepEqual([a['金融機関コード'], a['支店コード'], a['口座番号']], ['0005', '012', '0123456']);
-  assert.throws(() => g.saveBankAccount_({ ...ok, bankCode: '5' }), /金融機関コードは4桁/);
-  assert.throws(() => g.saveBankAccount_({ ...ok, branchCode: '12a' }), /支店コードは3桁/);
-  assert.throws(() => g.saveBankAccount_({ ...ok, accountNumber: '12345678' }), /口座番号は1〜7桁/);
-  assert.equal(rowsOf(db, 'T_振込口座').length, 1, '形の違う値は書かない');
+  const f = g.bankAccountFieldsFromPayload_(ok);
+  assert.deepEqual([f.bankCode, f.branchCode, f.accountNumber], ['0005', '012', '0123456']);
+  assert.throws(() => g.bankAccountFieldsFromPayload_({ ...ok, bankCode: '5' }), /金融機関コードは4桁/);
+  assert.throws(() => g.bankAccountFieldsFromPayload_({ ...ok, branchCode: '12a' }), /支店コードは3桁/);
+  assert.throws(() => g.bankAccountFieldsFromPayload_({ ...ok, accountNumber: '12345678' }), /口座番号は1〜7桁/);
+  assert.ok(fn(admin, 'saveBankAccount_').includes('bankAccountFieldsFromPayload_('), '管理の保存が同じ確認を通す');
+  assert.ok(fn(member, 'saveMemberBankAccount_').includes('bankAccountFieldsFromPayload_('), '会員の保存が同じ確認を通す');
 });
 
 // ── 3. 支払い: 職員の役員を受取人にできる ──────────────────────────────────

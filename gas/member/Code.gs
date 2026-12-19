@@ -1,4 +1,4 @@
-// BUILD_INPUT_SHA256: 9105db3214209bbfc171fd211ecfa98cfa1cd441ac7a0f721221bb718f2b11b8
+// BUILD_INPUT_SHA256: faac79b4c4c956740023efeee5b08965d1e5a1aaa117497d07b5c7a77018fafc
 // gas-src/00_core_env.gs — 環境（本番かどうか）・DB の ID・設定のキー。
 // build はこのフォルダの .gs を名前順につなげてから 3 つの split を作る（scripts/lib/gas-source.mjs）。
 
@@ -9912,20 +9912,12 @@ function rowBelongsToOfficerPerson_(row, memberId, staffId) {
 
 // シートの見出しでの列の位置（無ければ -1）
 
-// findRowByColumnValue_ の結果（row 配列 + columns）がこの人物の請求か
-function claimRowBelongsTo_(found, memberId, staffId) {
-  var cols = found.columns;
-  return rowBelongsToOfficerPerson_({
-    '会員ID': cols['会員ID'] != null ? found.row[cols['会員ID']] : '',
-    '職員ID': cols['職員ID'] != null ? found.row[cols['職員ID']] : '',
-  }, memberId, staffId);
-}
-
 // 人物の表示名と所属（会員・職員の行から引く）
 
 // v297: memberId（個人/賛助）または staffId（事業所職員）のいずれかでチェック
-function isActiveOfficer_(memberId, staffId, ss) {
-  var officers = getRowsAsObjects_(ss, 'T_役員').filter(function(r) {
+// officerRows（任意）: 同じリクエストで読んだ T_役員 の行（読み直さない・TRD §3.3 W8）
+function isActiveOfficer_(memberId, staffId, ss, officerRows) {
+  var officers = (officerRows || getRowsAsObjects_(ss, 'T_役員')).filter(function(r) {
     if (toBoolean_(r['削除フラグ'])) return false;
     if (r['退任日'] && String(r['退任日'] || '') !== '') return false;
     return rowBelongsToOfficerPerson_(r, memberId, staffId);
@@ -9952,56 +9944,137 @@ function getBankAccount_(payload) {
   return rows.length > 0 ? rows[0] : null;
 }
 
-function saveBankAccount_(payload) {
-  var memberId = String(payload.memberId || '').trim();
-  var staffId  = String(payload.staffId  || '').trim();
-  if (!memberId && !staffId) throw new Error('会員IDまたは職員IDが必要です。');
-  // 画面（OfficerManagement）と同じ形を確かめる。画面の検査だけを防御にしない（AGENTS §6）
-  if (!/^\d{4}$/.test(String(payload.bankCode || '').trim())) throw new Error('金融機関コードは4桁の数字で入力してください。');
-  if (!/^\d{3}$/.test(String(payload.branchCode || '').trim())) throw new Error('支店コードは3桁の数字で入力してください。');
-  if (!/^\d{1,7}$/.test(String(payload.accountNumber || '').trim())) throw new Error('口座番号は1〜7桁の数字で入力してください。');
+// ── 振込口座・活動報告と経費請求の書き込み（2026-12-20・TRD §3.3 W1〜W8・データ・IF §15.7・docs/340 §10）────
+// 会員の口座・請求・添付と、管理の口座・承認・却下・削除の 10 本が共有する。
+// - 操作ID 必須。鍵の中で、読む → 確かめる → 計画 → 本体の行と操作記録を 1 回の一括書き込み（runRecordedOperation_）
+// - 状態の確認は計画の中（同じ操作ID の 2 回目は確かめずに前の結果を返す）。入力の形は鍵を取る前に確かめる
+// - キャッシュの消去・Drive の操作は書けた後・鍵の外（W5）。結果の要約に口座番号・名義・金額・内容・ファイル名を入れない
+// - initializeSchemaIfNeeded_ は鍵を取る前に呼ぶ（中で同じスクリプトの鍵を取って手放すため）
+// ※ build pruner の罠を避けるため、正規表現リテラルと引数名 action を使わない（gas-admin-tool §4）
+var CLAIM_TABLE_ = 'T_請求';
+var BANK_ACCOUNT_TABLE_ = 'T_振込口座';
+var CLAIM_BASE_COLUMNS_ = ['請求ID', '会員ID', '職員ID', '請求状態', '削除フラグ', '更新日時'];
+var CLAIM_CONTENT_COLUMNS_ = ['役職コード', '組織コード', '種別コード', '請求金額', '活動日', '活動内容', '添付ファイルURL'];
+var CLAIM_DECISION_COLUMNS_ = ['承認者メール', '承認日時', '却下理由'];
+var BANK_ACCOUNT_COLUMNS_ = ['口座ID', '会員ID', '職員ID', '金融機関名', '金融機関コード', '支店名', '支店コード', '口座種別', '口座番号', '口座名義カナ', '備考', '削除フラグ', '作成日時', '更新日時'];
+// runRecordedOperation_ が「一括書き込みが拒否された（何も書いていない）」ときに返す文面の一部。
+// 添付のアップロードで、作ったファイルを片付けてよいか（行が指していないと言えるか）の判定にだけ使う
+var OFFICER_MONEY_NOT_APPLIED_TEXT_ = 'データは変わっていません';
 
-  var ss    = getOrCreateDatabase_();
+// 鍵の中で、記録つきの 1 操作を実行する。planFn(tx, ss) は確かめてから計画に積み、結果の要約（個人情報なし）を返す
+function runOfficerMoneyWrite_(payload, actionName, planFn) {
+  var operationId = normalizeOperationId_(payload && payload.operationId);
+  var actorId = operationActorOf_(payload);
+  var ss = getOrCreateDatabase_();
   initializeSchemaIfNeeded_(ss);
-  var sheet = ss.getSheetByName('T_振込口座');
-  if (!sheet) throw new Error('T_振込口座 が見つかりません。');
-
-  var existing = getRowsAsObjects_(ss, 'T_振込口座');
-  var found = null;
-  for (var i = 0; i < existing.length; i += 1) {
-    if (toBoolean_(existing[i]['削除フラグ'])) continue;
-    if (rowBelongsToOfficerPerson_(existing[i], memberId, staffId)) { found = findRowByColumnValue_(sheet, '口座ID', existing[i]['口座ID']); break; }
+  var lock = LockService.getScriptLock();
+  lock.waitLock(LOCK_WAIT_TIMEOUT_MS);
+  try {
+    return runRecordedOperation_({
+      ss: ss, operationId: operationId, actionName: actionName, boundary: APP_SECURITY_BOUNDARY, actorId: actorId,
+    }, function(tx) { return planFn(tx, ss); });
+  } finally {
+    lock.releaseLock();
   }
-  var person = officerPersonRef_(memberId, staffId);
-
-  var nowIso    = new Date().toISOString();
-  var accountId = found ? String(found.row[found.columns['口座ID']] || '') : Utilities.getUuid();
-  var newData   = {
-    '口座ID': accountId, '会員ID': person.memberId, '職員ID': person.staffId,
-    '金融機関名':   String(payload.bankName          || '').trim(),
-    '金融機関コード': String(payload.bankCode        || '').trim(),
-    '支店名':       String(payload.branchName        || '').trim(),
-    '支店コード':   String(payload.branchCode        || '').trim(),
-    '口座種別':     String(payload.accountType       || '普通').trim(),
-    '口座番号':     String(payload.accountNumber     || '').trim(),
-    '口座名義カナ': String(payload.accountHolderKana || '').trim(),
-    '備考':         String(payload.note              || '').trim(),
-    '削除フラグ': false,
-    '作成日時': found ? String(found.row[found.columns['作成日時']] || nowIso) : nowIso,
-    '更新日時': nowIso,
-  };
-
-  if (found) {
-    var row = found.row.slice();
-    var cols = found.columns;
-    Object.keys(newData).forEach(function(key) { if (cols[key] != null) row[cols[key]] = newData[key]; });
-    sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
-  } else {
-    appendRowsByHeaders_(ss, 'T_振込口座', [newData]);
-  }
-  return { accountId: accountId };
 }
 
+// 応答: 結果の要約 + 書けた後の作用の結果 + operationId・alreadyApplied（データ・IF §15.7）
+function officerMoneyAnswer_(outcome, extra) {
+  return Object.assign({}, outcome.result, extra || {}, { operationId: outcome.operationId, alreadyApplied: outcome.alreadyApplied });
+}
+
+// データの異常（列の欠け・ID の重複）は要確認通知に出してから止める（W6）。通常の入力の誤りは通知しない
+function failOfficerMoneyAnomaly_(ss, message) {
+  notifyMembershipChatSafely_(ss, 'ANOMALY', {
+    '手続種別': '役員の振込口座・請求',
+    '異常内容': message + ' 管理者がデータ構造を確認してください。',
+  });
+  throw new Error(message + ' 管理者に連絡してください（データは変わっていません）。');
+}
+
+function assertOfficerMoneyColumns_(ss, tableName, headers, names) {
+  var missing = [];
+  for (var i = 0; i < names.length; i += 1) if (headers.indexOf(names[i]) < 0) missing.push(names[i]);
+  if (missing.length) failOfficerMoneyAnomaly_(ss, '表「' + tableName + '」に列「' + missing.join('」「') + '」がありません。');
+}
+
+// 読んだ行（found: { index, row }。行の位置 index はシートの index + 2 行目）の列を変える計画を積む（差分セルだけ）。
+// changes の列が表に無ければ書かない（必須の列は呼ぶ側が assertOfficerMoneyColumns_ で確かめる）
+function txUpdateOfficerMoneyRow_(tx, tableName, found, changes) {
+  var headers = txHeaders_(tx, tableName);
+  var orig = headers.map(function(h) { return found.row[h] === undefined ? '' : found.row[h]; });
+  var next = orig.slice();
+  Object.keys(changes).forEach(function(key) {
+    var c = headers.indexOf(key);
+    if (c >= 0) next[c] = changes[key];
+  });
+  txUpdateRow_(tx, tableName, found.index + 2, orig, next);
+}
+
+// 数字だけで minLen〜maxLen 文字か（正規表現を使わない）
+function isDigitsOfLength_(s, minLen, maxLen) {
+  if (s.length < minLen || s.length > maxLen) return false;
+  for (var i = 0; i < s.length; i += 1) {
+    var ch = s.charCodeAt(i);
+    if (ch < 48 || ch > 57) return false;
+  }
+  return true;
+}
+
+// 口座の入力を整えて確かめる。画面（OfficerManagement・OfficerStatusCard）と同じ形を確かめる。画面の検査だけを防御にしない（AGENTS §6）
+function bankAccountFieldsFromPayload_(payload) {
+  var f = {
+    bankName: String(payload.bankName || '').trim(),
+    bankCode: String(payload.bankCode || '').trim(),
+    branchName: String(payload.branchName || '').trim(),
+    branchCode: String(payload.branchCode || '').trim(),
+    accountType: String(payload.accountType || '普通').trim(),
+    accountNumber: String(payload.accountNumber || '').trim(),
+    accountHolderKana: String(payload.accountHolderKana || '').trim(),
+    note: String(payload.note || '').trim(),
+  };
+  if (!isDigitsOfLength_(f.bankCode, 4, 4)) throw new Error('金融機関コードは4桁の数字で入力してください。');
+  if (!isDigitsOfLength_(f.branchCode, 3, 3)) throw new Error('支店コードは3桁の数字で入力してください。');
+  if (!isDigitsOfLength_(f.accountNumber, 1, 7)) throw new Error('口座番号は1〜7桁の数字で入力してください。');
+  return f;
+}
+
+// その人の削除されていない口座（最初の 1 行・今どおり）。{ index, row } か null
+function findActiveBankAccount_(ss, person) {
+  var rows = getRowsAsObjects_(ss, BANK_ACCOUNT_TABLE_);
+  for (var i = 0; i < rows.length; i += 1) {
+    if (toBoolean_(rows[i]['削除フラグ'])) continue;
+    if (rowBelongsToOfficerPerson_(rows[i], person.memberId, person.staffId)) return { index: i, row: rows[i] };
+  }
+  return null;
+}
+
+// 口座の保存を計画に積む（無ければ行を足し、あれば差分セル）。person は officerPersonRef_ 済み
+function planBankAccountSave_(tx, ss, person, fields) {
+  assertOfficerMoneyColumns_(ss, BANK_ACCOUNT_TABLE_, txHeaders_(tx, BANK_ACCOUNT_TABLE_), BANK_ACCOUNT_COLUMNS_);
+  var found = findActiveBankAccount_(ss, person);
+  var nowIso = new Date().toISOString();
+  var values = {
+    '会員ID': person.memberId, '職員ID': person.staffId,
+    '金融機関名': fields.bankName, '金融機関コード': fields.bankCode,
+    '支店名': fields.branchName, '支店コード': fields.branchCode,
+    '口座種別': fields.accountType, '口座番号': fields.accountNumber,
+    '口座名義カナ': fields.accountHolderKana, '備考': fields.note,
+    '削除フラグ': false, '更新日時': nowIso,
+  };
+  if (found) {
+    if (!found.row['作成日時']) values['作成日時'] = nowIso;
+    txUpdateOfficerMoneyRow_(tx, BANK_ACCOUNT_TABLE_, found, values);
+    return { accountId: String(found.row['口座ID'] || ''), created: false };
+  }
+  var accountId = Utilities.getUuid();
+  txAppend_(tx, BANK_ACCOUNT_TABLE_, Object.assign({ '口座ID': accountId, '作成日時': nowIso }, values));
+  return { accountId: accountId, created: true };
+}
+
+// 管理画面の口座の保存（saveAdminBankAccount・対象の人は payload の memberId / staffId）
+
+// 管理画面の口座の削除（deleteAdminBankAccount・削除フラグ）
 
 // 会員自身の役員ステータス + 口座取得（会員ポータル用）
 // processApiRequest で sessionToken 検証済み → memberId・staffId が確定済み
@@ -10044,9 +10117,9 @@ function getMemberOfficerStatus_(payload) {
   return { isOfficer: isOfficer, activeRoles: activeRoles, bankAccount: bankAccount };
 }
 
-function getOfficerSelectableOrganizationCodes_(memberId, staffId, ss) {
+function getOfficerSelectableOrganizationCodes_(memberId, staffId, ss, officerRows) {
   var codes = {};
-  getRowsAsObjects_(ss, 'T_役員').forEach(function(r) {
+  (officerRows || getRowsAsObjects_(ss, 'T_役員')).forEach(function(r) {
     if (toBoolean_(r['削除フラグ'])) return;
     if (r['退任日'] && String(r['退任日'] || '') !== '') return;
     if (rowBelongsToOfficerPerson_(r, memberId, staffId) && r['組織コード']) codes[String(r['組織コード'])] = true;
@@ -10071,11 +10144,14 @@ function saveMemberBankAccount_(payload) {
   var memberId = String(payload.memberId || '').trim();
   var staffId  = String(payload.staffId  || '').trim();
   if (!memberId && !staffId) throw new Error('セッション情報が無効です。');
-
-  var ss = getOrCreateDatabase_();
-  initializeSchemaIfNeeded_(ss);
-  if (!isActiveOfficer_(memberId, staffId, ss)) throw new Error('役員のみ口座情報を登録できます。');
-  return saveBankAccount_(Object.assign({}, payload, officerPersonRef_(memberId, staffId)));
+  var fields = bankAccountFieldsFromPayload_(payload);
+  var person = officerPersonRef_(memberId, staffId);
+  // 役員かどうかは計画の中で確かめる（同じ操作ID の 2 回目は確かめずに前の結果を返す・docs/340 §10）
+  var outcome = runOfficerMoneyWrite_(payload, 'saveMyBankAccount', function(tx, ss) {
+    if (!isActiveOfficer_(memberId, staffId, ss)) throw new Error('役員のみ口座情報を登録できます。');
+    return planBankAccountSave_(tx, ss, person, fields);
+  });
+  return officerMoneyAnswer_(outcome);
 }
 
 // ---------- T_支払い / T_支払い明細 / T_請求 管理 ----------
@@ -10118,10 +10194,41 @@ function getOrCreateClaimAttachmentFolder_(ss) {
 
 // ---------- 請求 CRUD ----------
 
+// 会員マイページの本人（セッションから決める。payload の申告は信じない）
+function claimSessionPerson_(payload) {
+  var ms = (payload && payload.__memberSession) || {};
+  return { memberId: String(ms.memberId || '').trim(), staffId: String(ms.staffId || '').trim() };
+}
+
+// 請求の行を探す。同じ請求ID が 2 行ならデータの異常で止める。無い・削除済みは「見つかりません」
+function findClaimForWrite_(tx, ss, claimId) {
+  assertOfficerMoneyColumns_(ss, CLAIM_TABLE_, txHeaders_(tx, CLAIM_TABLE_), CLAIM_BASE_COLUMNS_);
+  var rows = getRowsAsObjects_(ss, CLAIM_TABLE_);
+  var found = null;
+  for (var i = 0; i < rows.length; i += 1) {
+    if (String(rows[i]['請求ID'] || '') !== claimId) continue;
+    if (found) failOfficerMoneyAnomaly_(ss, '表「' + CLAIM_TABLE_ + '」に同じ請求IDの行が 2 行あります。');
+    found = { index: i, row: rows[i] };
+  }
+  if (!found || toBoolean_(found.row['削除フラグ'])) throw new Error('請求が見つかりません。');
+  return found;
+}
+
+function parseClaimAttachments_(json) {
+  var text = String(json || '');
+  if (!text) return [];
+  try {
+    var parsed = JSON.parse(text);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch (e) {
+    return [];
+  }
+}
+
+// 請求の提出・申請中の編集（submitClaim・docs/340 §10・データ・IF §15.7）
 function saveClaim_(payload) {
-  var memberId = String((payload.__memberSession && payload.__memberSession.memberId) ? payload.__memberSession.memberId : (payload.memberId || '')).trim();
-  var staffId  = String((payload.__memberSession && payload.__memberSession.staffId)  ? payload.__memberSession.staffId  : (payload.staffId  || '')).trim();
-  if (!memberId && !staffId) throw new Error('セッション情報が無効です。');
+  var person = claimSessionPerson_(payload);
+  if (!person.memberId && !person.staffId) throw new Error('セッション情報が無効です。');
 
   var claimId  = String(payload.claimId  || '').trim();
   var claimType = String(payload.claimType || payload['請求種別'] || 'EXPENSE_CLAIM').trim();
@@ -10131,144 +10238,111 @@ function saveClaim_(payload) {
   var typeCode = String(payload.typeCode || '').trim();
   var categoryCode = String(payload.workCategoryCode || payload.categoryCode || '').trim();
   var amount   = Number(payload.amount   || 0);
-  var unitPrice = Number(payload.unitPrice || 0);
   var quantity = 1;
   var actDate  = String(payload.activityDate        || '').trim();
   var actDesc  = String(payload.activityDescription || '').trim();
-  var attachmentsJson = payload.attachmentsJson ? JSON.stringify(payload.attachmentsJson) : '';
-  var attachmentCount = 0;
-  if (payload.attachmentsJson && Array.isArray(payload.attachmentsJson)) attachmentCount = payload.attachmentsJson.length;
+  var declared = (payload.attachmentsJson && Array.isArray(payload.attachmentsJson)) ? payload.attachmentsJson : [];
 
   if (!orgCode)              throw new Error('活動部（組織）は必須です。');
   if (!actDate)              throw new Error('活動日は必須です。');
   if (claimType === 'EXPENSE_CLAIM') {
     if (amount <= 0) throw new Error('請求金額は1円以上を入力してください。');
     if (!actDesc || actDesc.length < 5) throw new Error('請求内容は5文字以上入力してください。');
-    if (attachmentCount <= 0) throw new Error('経費請求には領収書等の添付ファイルが必要です。');
+    if (declared.length <= 0) throw new Error('経費請求には領収書等の添付ファイルが必要です。');
   }
+  if (claimType === 'ACTIVITY_REPORT' && !categoryCode) throw new Error('業務分類は必須です。');
 
-  var ss = getOrCreateDatabase_();
-  initializeSchemaIfNeeded_(ss);
+  var outcome = runOfficerMoneyWrite_(payload, 'submitClaim', function(tx, ss) {
+    // 役員チェック（T_役員 は 1 回だけ読む・W8）
+    var officerRows = getRowsAsObjects_(ss, 'T_役員');
+    if (!isActiveOfficer_(person.memberId, person.staffId, ss, officerRows)) throw new Error('役員のみ請求を提出できます。');
+    var selectableOrgs = getOfficerSelectableOrganizationCodes_(person.memberId, person.staffId, ss, officerRows);
+    if (!selectableOrgs[orgCode]) throw new Error('選択できない活動部です。');
 
-  // 役員チェック
-  if (!isActiveOfficer_(memberId, staffId, ss)) throw new Error('役員のみ請求を提出できます。');
-  var selectableOrgs = getOfficerSelectableOrganizationCodes_(memberId, staffId, ss);
-  if (!selectableOrgs[orgCode]) throw new Error('選択できない活動部です。');
+    // 2026-10-02: 役職コードを payload のまま T_請求 へ書いていた（docs/294 §2-6）。
+    if (roleCode && !isKnownMasterCode_(ss, 'M_役職マスタ', roleCode)) {
+      throw new Error('指定された役職が見つかりません。');
+    }
 
-  // 2026-10-02: 役職コードを payload のまま T_請求 へ書いていた（docs/294 §2-6）。
-  if (roleCode && !isKnownMasterCode_(ss, 'M_役職マスタ', roleCode)) {
-    throw new Error('指定された役職が見つかりません。');
-  }
-
-  // 2026-10-02: 添付は件数しか見ておらず、アップロード済みのファイルに対応しているか
-  // 確かめていなかった（docs/294 §2-5）。BR-09 は「保存時にサーバー側でも添付の有無を
-  // 検証する」と定めており、件数だけでは成立しない。実体を引けるかどうかで判定する。
-  if (claimType === 'EXPENSE_CLAIM') {
-    var declared = (payload.attachmentsJson && Array.isArray(payload.attachmentsJson))
-      ? payload.attachmentsJson : [];
-    // 2026-10-13: 存在するかだけでなく、請求の添付フォルダにあるファイルかを確かめる。
-    // 以前は画面から送られた任意の fileId（他人の領収書・無関係なファイル）を付けられた。
-    var claimFolderId = declared.length > 0 ? getOrCreateClaimAttachmentFolder_(getOrCreateDatabase_()).getId() : '';
-    var verifiedAttachments = [];
-    for (var ai = 0; ai < declared.length; ai += 1) {
-      var fileId = String((declared[ai] && declared[ai].fileId) || '').trim();
-      if (!fileId) throw new Error('添付ファイルの情報が不正です。アップロードし直してください。');
-      var inClaimFolder = false;
-      var claimFile = null;
-      try {
-        claimFile = DriveApp.getFileById(fileId);
-        var parents = claimFile.getParents();
-        while (parents.hasNext()) { if (parents.next().getId() === claimFolderId) { inClaimFolder = true; break; } }
-      } catch (attachErr) {
-        throw new Error('添付ファイルが見つかりません。アップロードし直してください。');
+    var attachmentsJson = '';
+    var unitPrice = amount;
+    var rowTypeCode = typeCode;
+    var rowCategoryCode = categoryCode;
+    var rowAmount = amount;
+    var rowDesc = actDesc;
+    if (claimType === 'EXPENSE_CLAIM') {
+      // 2026-10-02: 添付は件数しか見ておらず、アップロード済みのファイルに対応しているか
+      // 確かめていなかった（docs/294 §2-5）。BR-09 は「保存時にサーバー側でも添付の有無を
+      // 検証する」と定めており、件数だけでは成立しない。実体を引けるかどうかで判定する。
+      // 2026-10-13: 存在するかだけでなく、請求の添付フォルダにあるファイルかを確かめる。
+      // 以前は画面から送られた任意の fileId（他人の領収書・無関係なファイル）を付けられた。
+      var claimFolderId = getOrCreateClaimAttachmentFolder_(ss).getId();
+      var verifiedAttachments = [];
+      for (var ai = 0; ai < declared.length; ai += 1) {
+        var fileId = String((declared[ai] && declared[ai].fileId) || '').trim();
+        if (!fileId) throw new Error('添付ファイルの情報が不正です。アップロードし直してください。');
+        var inClaimFolder = false;
+        var claimFile = null;
+        try {
+          claimFile = DriveApp.getFileById(fileId);
+          var parents = claimFile.getParents();
+          while (parents.hasNext()) { if (parents.next().getId() === claimFolderId) { inClaimFolder = true; break; } }
+        } catch (attachErr) {
+          throw new Error('添付ファイルが見つかりません。アップロードし直してください。');
+        }
+        if (!inClaimFolder) throw new Error('添付ファイルが見つかりません。アップロードし直してください。');
+        // URL・形式は画面の値ではなく Drive の実体から取る（任意の URL を保存させない）
+        verifiedAttachments.push({
+          name: String(declared[ai].name || claimFile.getName()),
+          url: claimFile.getUrl(),
+          fileId: fileId,
+          mimeType: claimFile.getMimeType(),
+          uploadedAt: String(declared[ai].uploadedAt || ''),
+        });
       }
-      if (!inClaimFolder) throw new Error('添付ファイルが見つかりません。アップロードし直してください。');
-      // URL・形式は画面の値ではなく Drive の実体から取る（任意の URL を保存させない）
-      verifiedAttachments.push({
-        name: String(declared[ai].name || claimFile.getName()),
-        url: claimFile.getUrl(),
-        fileId: fileId,
-        mimeType: claimFile.getMimeType(),
-        uploadedAt: String(declared[ai].uploadedAt || ''),
-      });
+      attachmentsJson = verifiedAttachments.length > 0 ? JSON.stringify(verifiedAttachments) : '';
+      rowCategoryCode = '';
+    } else {
+      var category = findRowByColumnValue_(ss.getSheetByName('M_業務分類'), '業務分類コード', categoryCode);
+      if (!category || toBoolean_(category.row[category.columns['削除フラグ']]) || !toBoolean_(category.row[category.columns['有効フラグ']])) {
+        throw new Error('指定された業務分類が見つかりません。');
+      }
+      var categoryOrg = String(category.row[category.columns['組織コード']] || '');
+      if (categoryOrg !== orgCode) throw new Error('活動部と業務分類の組み合わせが正しくありません。');
+      unitPrice = Number(category.row[category.columns['単価']] || 0);
+      rowAmount = unitPrice;
+      rowTypeCode = '';
+      rowDesc = String(category.row[category.columns['業務分類名']] || '');
     }
-    attachmentsJson = verifiedAttachments.length > 0 ? JSON.stringify(verifiedAttachments) : '';
-  }
 
-  if (claimType === 'ACTIVITY_REPORT') {
-    if (!categoryCode) throw new Error('業務分類は必須です。');
-    var category = findRowByColumnValue_(ss.getSheetByName('M_業務分類'), '業務分類コード', categoryCode);
-    if (!category || toBoolean_(category.row[category.columns['削除フラグ']]) || !toBoolean_(category.row[category.columns['有効フラグ']])) {
-      throw new Error('指定された業務分類が見つかりません。');
+    assertOfficerMoneyColumns_(ss, CLAIM_TABLE_, txHeaders_(tx, CLAIM_TABLE_), CLAIM_BASE_COLUMNS_.concat(CLAIM_CONTENT_COLUMNS_));
+    var nowIso = new Date().toISOString();
+    // 請求種別・業務分類コード・単価・数量は列があるときだけ書く（今どおり・古い表を止めない）
+    var content = {
+      '役職コード': roleCode, '組織コード': orgCode, '種別コード': rowTypeCode,
+      '請求種別': claimType, '業務分類コード': rowCategoryCode, '単価': unitPrice, '数量': quantity,
+      '請求金額': rowAmount, '活動日': actDate, '活動内容': rowDesc, '更新日時': nowIso,
+    };
+    if (claimId) {
+      // 更新（申請中のみ可・本人の請求だけ）
+      var found = findClaimForWrite_(tx, ss, claimId);
+      if (!rowBelongsToOfficerPerson_(found.row, person.memberId, person.staffId)) throw new Error('他の会員の請求は編集できません。');
+      if (String(found.row['請求状態'] || '') !== '申請中') throw new Error('申請中以外の請求は編集できません。');
+      if (attachmentsJson) content['添付ファイルURL'] = attachmentsJson;
+      txUpdateOfficerMoneyRow_(tx, CLAIM_TABLE_, found, content);
+      return { claimId: claimId, created: false };
     }
-    var categoryOrg = String(category.row[category.columns['組織コード']] || '');
-    if (categoryOrg !== orgCode) throw new Error('活動部と業務分類の組み合わせが正しくありません。');
-    unitPrice = Number(category.row[category.columns['単価']] || 0);
-    amount = unitPrice;
-    typeCode = '';
-    actDesc = String(category.row[category.columns['業務分類名']] || '');
-    attachmentsJson = '';
-  } else {
-    unitPrice = amount;
-    categoryCode = '';
-  }
-
-  var sheet = ss.getSheetByName('T_請求');
-  if (!sheet) throw new Error('T_請求 が見つかりません。');
-  var nowIso = new Date().toISOString();
-
-  if (claimId) {
-    // 更新（申請中のみ可）
-    var found = findRowByColumnValue_(sheet, '請求ID', claimId);
-    if (!found || toBoolean_(found.row[found.columns['削除フラグ']])) throw new Error('請求が見つかりません。');
-    // 所有者チェック（会員IDまたは職員IDで照合）
-    if (!claimRowBelongsTo_(found, memberId, staffId)) throw new Error('他の会員の請求は編集できません。');
-    var status = String(found.row[found.columns['請求状態']] || '');
-    if (status !== '申請中') throw new Error('申請中以外の請求は編集できません。');
-
-    var row = found.row.slice();
-    row[found.columns['役職コード']]  = roleCode;
-    row[found.columns['組織コード']]  = orgCode;
-    row[found.columns['種別コード']]  = typeCode;
-    if (found.columns['請求種別'] != null) row[found.columns['請求種別']] = claimType;
-    if (found.columns['業務分類コード'] != null) row[found.columns['業務分類コード']] = categoryCode;
-    if (found.columns['単価'] != null) row[found.columns['単価']] = unitPrice;
-    if (found.columns['数量'] != null) row[found.columns['数量']] = quantity;
-    row[found.columns['請求金額']]    = amount;
-    row[found.columns['活動日']]      = actDate;
-    row[found.columns['活動内容']]    = actDesc;
-    if (attachmentsJson) row[found.columns['添付ファイルURL']] = attachmentsJson;
-    row[found.columns['更新日時']]    = nowIso;
-    sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
-  } else {
-    // 新規作成
-    claimId = Utilities.getUuid();
-    appendRowsByHeaders_(ss, 'T_請求', [{
-      '請求ID':       claimId,
-      '会員ID':       officerPersonRef_(memberId, staffId).memberId,
-      '職員ID':       officerPersonRef_(memberId, staffId).staffId,
-      '役職コード':   roleCode,
-      '組織コード':   orgCode,
-      '種別コード':   typeCode,
-      '請求種別':     claimType,
-      '業務分類コード': categoryCode,
-      '単価':         unitPrice,
-      '数量':         quantity,
-      '請求金額':     amount,
-      '活動日':       actDate,
-      '活動内容':     actDesc,
-      '添付ファイルURL': attachmentsJson,
-      '請求状態':     '申請中',
-      '却下理由':     '',
-      '承認者メール': '',
-      '承認日時':     '',
-      '削除フラグ':   false,
-      '作成日時':     nowIso,
-      '更新日時':     nowIso,
-    }]);
-  }
-  clearAllDataCache_();
-  return { claimId: claimId };
+    var newClaimId = Utilities.getUuid();
+    var ref = officerPersonRef_(person.memberId, person.staffId);
+    txAppend_(tx, CLAIM_TABLE_, Object.assign({
+      '請求ID': newClaimId, '会員ID': ref.memberId, '職員ID': ref.staffId,
+      '添付ファイルURL': attachmentsJson, '請求状態': '申請中', '却下理由': '', '承認者メール': '', '承認日時': '',
+      '削除フラグ': false, '作成日時': nowIso,
+    }, content));
+    return { claimId: newClaimId, created: true };
+  });
+  if (!outcome.alreadyApplied) clearAllDataCache_();
+  return officerMoneyAnswer_(outcome);
 }
 
 function getMyClaims_(payload) {
@@ -10286,38 +10360,45 @@ function getMyClaims_(payload) {
 }
 
 
+// 管理画面の請求の承認・却下・削除（approveClaim・rejectClaim・adminDeleteClaim）が共有する。
+// changesFn(found, nowIso) は確かめてから変える列を返す
 
 
+
+// 会員の取下げ（deleteMyClaim・本人の申請中の請求だけ）
 function deleteMyClaim_(payload) {
-  var memberId = String((payload.__memberSession && payload.__memberSession.memberId) ? payload.__memberSession.memberId : '').trim();
-  var staffId  = String((payload.__memberSession && payload.__memberSession.staffId)  ? payload.__memberSession.staffId  : '').trim();
+  var person = claimSessionPerson_(payload);
   var claimId  = String(payload.claimId || '').trim();
-  if (!memberId && !staffId) throw new Error('セッション情報が無効です。');
+  if (!person.memberId && !person.staffId) throw new Error('セッション情報が無効です。');
   if (!claimId)  throw new Error('請求IDは必須です。');
-
-  var ss = getOrCreateDatabase_();
-  var sheet = ss.getSheetByName('T_請求');
-  var found = findRowByColumnValue_(sheet, '請求ID', claimId);
-  if (!found || toBoolean_(found.row[found.columns['削除フラグ']])) throw new Error('請求が見つかりません。');
-  if (!claimRowBelongsTo_(found, memberId, staffId)) throw new Error('他の会員の請求は削除できません。');
-  if (String(found.row[found.columns['請求状態']] || '') !== '申請中') throw new Error('申請中の請求のみ取り下げできます。');
-
-  var row = found.row.slice();
-  row[found.columns['削除フラグ']] = true;
-  row[found.columns['更新日時']]   = new Date().toISOString();
-  sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
-  clearAllDataCache_();
-  return { deleted: true, claimId: claimId };
+  var outcome = runOfficerMoneyWrite_(payload, 'deleteMyClaim', function(tx, ss) {
+    var found = findClaimForWrite_(tx, ss, claimId);
+    if (!rowBelongsToOfficerPerson_(found.row, person.memberId, person.staffId)) throw new Error('他の会員の請求は削除できません。');
+    if (String(found.row['請求状態'] || '') !== '申請中') throw new Error('申請中の請求のみ取り下げできます。');
+    txUpdateOfficerMoneyRow_(tx, CLAIM_TABLE_, found, { '削除フラグ': true, '更新日時': new Date().toISOString() });
+    return { deleted: true, claimId: claimId };
+  });
+  if (!outcome.alreadyApplied) clearAllDataCache_();
+  return officerMoneyAnswer_(outcome);
 }
 
 
 // ---------- 添付ファイル管理 ----------
 
+// data URL の先頭（data:…;base64,）を外す（正規表現を使わない）
+function stripDataUrlPrefix_(s) {
+  if (s.indexOf('data:') !== 0) return s;
+  var marker = s.indexOf(';base64,');
+  return marker >= 0 ? s.slice(marker + 8) : s;
+}
+
+// 添付のアップロード（uploadClaimAttachment・docs/340 §10.3）。
+// Drive のファイルは一括書き込みに入らないので、失敗しても行は残らず、残るのは高々非公開のファイル 1 つになる順にする:
+//   確かめる → ファイルを非公開で作る → 請求の行の添付の列（保存前の請求は操作記録だけ）を 1 回で書く → 鍵の外で公開
 function uploadClaimAttachment_(payload) {
-  var memberId = String((payload.__memberSession && payload.__memberSession.memberId) ? payload.__memberSession.memberId : '').trim();
-  var staffId  = String((payload.__memberSession && payload.__memberSession.staffId)  ? payload.__memberSession.staffId  : '').trim();
+  var person = claimSessionPerson_(payload);
   var claimId  = String(payload.claimId  || '').trim();
-  var base64   = String(payload.base64   || '').replace(/^data:[^;]+;base64,/, '');
+  var base64   = stripDataUrlPrefix_(String(payload.base64 || ''));
   var filename = String(payload.filename || 'attachment');
   var mimeType = String(payload.mimeType || 'application/octet-stream');
 
@@ -10330,90 +10411,119 @@ function uploadClaimAttachment_(payload) {
   if (bytes.length > CLAIM_MAX_BYTES) {
     throw new Error('ファイルサイズが 10MB を超えています。');
   }
-
   // 2026-10-13: 役員かどうか・請求の所有者かどうかを、ファイルを作る前に確かめる。
-  // 以前は役員の検査が無く（ログインできる会員なら誰でも公開リンクのファイルを置けた）、
-  // 所有者の確認もファイルを作った後だった。
-  if (!memberId && !staffId) throw new Error('ログインが必要です。');
-  var ss = getOrCreateDatabase_();
-  if (!isActiveOfficer_(memberId, staffId, ss)) throw new Error('役員のみ添付ファイルをアップロードできます。');
-  var claimSheet = null;
-  var claimFound = null;
-  if (claimId) {
-    claimSheet = ss.getSheetByName('T_請求');
-    claimFound = claimSheet ? findRowByColumnValue_(claimSheet, '請求ID', claimId) : null;
-    if (!claimFound || toBoolean_(claimFound.row[claimFound.columns['削除フラグ']])) throw new Error('請求が見つかりません。');
-    if (!claimRowBelongsTo_(claimFound, memberId, staffId)) throw new Error('他の会員の請求にはファイルを追加できません。');
-    if (String(claimFound.row[claimFound.columns['請求状態']] || '') !== '申請中') throw new Error('申請中以外の請求にはファイルを追加できません。');
+  if (!person.memberId && !person.staffId) throw new Error('ログインが必要です。');
+
+  var created = null;  // このリクエストで作ったファイル
+  var planned = false; // 計画を積み終えた（この後の失敗は一括書き込みの失敗）
+  var outcome;
+  try {
+    outcome = runOfficerMoneyWrite_(payload, 'uploadClaimAttachment', function(tx, ss) {
+      if (!isActiveOfficer_(person.memberId, person.staffId, ss)) throw new Error('役員のみ添付ファイルをアップロードできます。');
+      var found = null;
+      if (claimId) {
+        found = findClaimForWrite_(tx, ss, claimId);
+        assertOfficerMoneyColumns_(ss, CLAIM_TABLE_, txHeaders_(tx, CLAIM_TABLE_), ['添付ファイルURL']);
+        if (!rowBelongsToOfficerPerson_(found.row, person.memberId, person.staffId)) throw new Error('他の会員の請求にはファイルを追加できません。');
+        if (String(found.row['請求状態'] || '') !== '申請中') throw new Error('申請中以外の請求にはファイルを追加できません。');
+      }
+      // 保存先は非公開のフォルダ。公開（リンクを知っている全員）は書けた後に鍵の外で行う
+      created = getOrCreateClaimAttachmentFolder_(ss).createFile(Utilities.newBlob(bytes, mimeType, filename));
+      var uploadedAt = new Date().toISOString();
+      if (found) {
+        var attachments = parseClaimAttachments_(found.row['添付ファイルURL']);
+        attachments.push({ name: filename, url: created.getUrl(), fileId: created.getId(), mimeType: mimeType, uploadedAt: uploadedAt });
+        txUpdateOfficerMoneyRow_(tx, CLAIM_TABLE_, found, { '添付ファイルURL': JSON.stringify(attachments), '更新日時': uploadedAt });
+      }
+      planned = true;
+      // 結果の要約にファイル名・URL を入れない（データ・IF §15.7）
+      return { fileId: created.getId(), mimeType: mimeType, uploadedAt: uploadedAt, claimId: claimId };
+    });
+  } catch (e) {
+    if (created) settleUnwrittenClaimAttachment_(created, planned, e, String(payload.operationId || ''));
+    throw e;
   }
 
-  var blob = Utilities.newBlob(bytes, mimeType, filename);
-  var folder = getOrCreateClaimAttachmentFolder_(ss);
-  var file = folder.createFile(blob);
-  file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
-
-  var attachment = {
-    name: filename,
-    url: file.getUrl(),
-    fileId: file.getId(),
-    mimeType: mimeType,
-    uploadedAt: new Date().toISOString(),
-  };
-
-  // 既存請求への紐づけ更新（所有者の確認は上で済ませた）
-  if (claimFound) {
-    var sheet = claimSheet;
-    var found = claimFound;
-    {
-      var existingJson = String(found.row[found.columns['添付ファイルURL']] || '');
-      var attachments = [];
-      if (existingJson) { try { attachments = JSON.parse(existingJson); } catch (e) { attachments = []; } }
-      attachments.push(attachment);
-      var row = found.row.slice();
-      row[found.columns['添付ファイルURL']] = JSON.stringify(attachments);
-      row[found.columns['更新日時']]         = new Date().toISOString();
-      sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
-    }
+  // 書けた（または同じ操作ID の 2 回目）。公開の設定は冪等なので 2 回目でも確かめ直す
+  var file = created;
+  if (!file) {
+    try { file = DriveApp.getFileById(String(outcome.result.fileId || '')); } catch (openErr) { file = null; }
   }
-
-  return attachment;
+  var extra = { name: file ? String(file.getName() || filename) : filename, url: file ? file.getUrl() : '' };
+  try {
+    if (!file) throw new Error('添付ファイルを開けませんでした。');
+    if (!file.isTrashed()) file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+  } catch (shareErr) {
+    console.error('[uploadClaimAttachment] 添付ファイルを公開にできませんでした（ファイルID ' + String(outcome.result.fileId || '') + '）');
+    extra.sharingFailed = true;
+  }
+  return officerMoneyAnswer_(outcome, extra);
 }
 
+// 書けなかった（または書けたか分からない）ときに、作ったファイルを片付けるか知らせる（docs/340 §10.3）
+function settleUnwrittenClaimAttachment_(file, planned, err, operationId) {
+  var fileId = String(file.getId() || '');
+  var notApplied = !planned || String((err && err.message) || '').indexOf(OFFICER_MONEY_NOT_APPLIED_TEXT_) >= 0;
+  if (notApplied) {
+    // 行は書かれていない（計画の途中で止まった・一括書き込みが拒否された）。どこからも指されないので消す
+    try {
+      file.setTrashed(true);
+      return;
+    } catch (trashErr) {
+      console.error('[uploadClaimAttachment] 書けなかった添付ファイルをゴミ箱へ移せませんでした（ファイルID ' + fileId + '）');
+    }
+  } else {
+    // 結果が不明。行が指しているかもしれないので消さない（非公開のまま）
+    console.error('[uploadClaimAttachment] 書けたか分からない添付ファイルを残しました（操作ID ' + operationId + '・ファイルID ' + fileId + '）');
+  }
+  notifyMembershipChatSafely_(getOrCreateDatabase_(), 'ANOMALY', {
+    '手続種別': '役員の請求の添付ファイル',
+    '異常内容': (notApplied ? '保存できなかった添付ファイルをゴミ箱へ移せず、非公開のまま残っています'
+      : '添付ファイルを保存できたか確かめられず、非公開のファイルが残っています')
+      + '（操作ID ' + operationId + '・ファイルID ' + fileId + '）。どの請求の添付にも無ければ Drive から削除してください。',
+  });
+}
+
+// 添付の削除（removeClaimAttachment）。行から外して書けた後・鍵の外でゴミ箱へ移す（以前は書く前に移していた）
 function removeClaimAttachment_(payload) {
-  var memberId = String((payload.__memberSession && payload.__memberSession.memberId) ? payload.__memberSession.memberId : '').trim();
-  var staffId  = String((payload.__memberSession && payload.__memberSession.staffId)  ? payload.__memberSession.staffId  : '').trim();
+  var person = claimSessionPerson_(payload);
   var claimId  = String(payload.claimId  || '').trim();
   var fileId   = String(payload.fileId   || '').trim();
   if (!claimId || !fileId) throw new Error('claimId と fileId は必須です。');
+  // 2026-10-13: 会員セッションが無いときに所有確認を飛ばしていた。セッションが無ければ拒否する。
+  if (!person.memberId && !person.staffId) throw new Error('ログインが必要です。');
 
-  var ss    = getOrCreateDatabase_();
-  var sheet = ss.getSheetByName('T_請求');
-  var found = findRowByColumnValue_(sheet, '請求ID', claimId);
-  if (!found || toBoolean_(found.row[found.columns['削除フラグ']])) throw new Error('請求が見つかりません。');
+  var outcome = runOfficerMoneyWrite_(payload, 'removeClaimAttachment', function(tx, ss) {
+    var found = findClaimForWrite_(tx, ss, claimId);
+    assertOfficerMoneyColumns_(ss, CLAIM_TABLE_, txHeaders_(tx, CLAIM_TABLE_), ['添付ファイルURL']);
+    if (!rowBelongsToOfficerPerson_(found.row, person.memberId, person.staffId)) throw new Error('他の会員の請求からはファイルを削除できません。');
+    if (String(found.row['請求状態'] || '') !== '申請中') throw new Error('申請中以外の請求からはファイルを削除できません。');
+    // 2026-10-13: この請求の添付一覧にある fileId だけを消す（会員側はデプロイした人の権限で動くため、任意のファイルを消させない）
+    var attachments = parseClaimAttachments_(found.row['添付ファイルURL']);
+    var rest = attachments.filter(function(a) { return !(a && a.fileId === fileId); });
+    if (rest.length === attachments.length) throw new Error('この請求の添付ファイルではありません。');
+    txUpdateOfficerMoneyRow_(tx, CLAIM_TABLE_, found, {
+      '添付ファイルURL': rest.length > 0 ? JSON.stringify(rest) : '',
+      '更新日時': new Date().toISOString(),
+    });
+    return { removed: true, fileId: fileId };
+  });
 
-  // 2026-10-13: 会員セッションが無いときに所有確認を飛ばしていた（if (memberId || staffId)）。
-  // この関数は会員マイページからしか呼ばれないので、セッションが無ければ拒否する。
-  if (!memberId && !staffId) throw new Error('ログインが必要です。');
-  if (!claimRowBelongsTo_(found, memberId, staffId)) throw new Error('他の会員の請求からはファイルを削除できません。');
-  if (String(found.row[found.columns['請求状態']] || '') !== '申請中') throw new Error('申請中以外の請求からはファイルを削除できません。');
-
-  // 添付JSON から除去
-  var existingJson = String(found.row[found.columns['添付ファイルURL']] || '');
-  var attachments = [];
-  if (existingJson) { try { attachments = JSON.parse(existingJson); } catch (e) { attachments = []; } }
-  // 2026-10-13: 以前は fileId がこの請求の添付かを確かめる前に Drive のファイルをゴミ箱へ移していた。
-  // 会員側はデプロイした人の権限（Drive 全権限）で動くため、任意のファイル（DB を含む）を消せた。
-  // この請求の添付一覧にある fileId だけを消す。
-  var isOwnAttachment = attachments.some(function(a) { return a && a.fileId === fileId; });
-  if (!isOwnAttachment) throw new Error('この請求の添付ファイルではありません。');
-  try { DriveApp.getFileById(fileId).setTrashed(true); } catch (e) { Logger.log('removeClaimAttachment_: Drive file not found: ' + fileId); }
-  attachments = attachments.filter(function(a) { return a.fileId !== fileId; });
-
-  var row = found.row.slice();
-  row[found.columns['添付ファイルURL']] = attachments.length > 0 ? JSON.stringify(attachments) : '';
-  row[found.columns['更新日時']]         = new Date().toISOString();
-  sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
-  return { removed: true, fileId: fileId };
+  var extra = {};
+  if (!outcome.alreadyApplied) {
+    try {
+      DriveApp.getFileById(fileId).setTrashed(true);
+    } catch (e) {
+      // 行からは外れた（どの請求も指さない）が、ファイルは残った。知らせて片付けてもらう
+      console.error('[removeClaimAttachment] 添付ファイルをゴミ箱へ移せませんでした（ファイルID ' + fileId + '）');
+      extra.fileTrashFailed = true;
+      notifyMembershipChatSafely_(getOrCreateDatabase_(), 'ANOMALY', {
+        '手続種別': '役員の請求の添付ファイル',
+        '異常内容': '請求から外した添付ファイルをゴミ箱へ移せませんでした（ファイルID ' + fileId + '）。Drive から削除してください。',
+      });
+    }
+  }
+  return officerMoneyAnswer_(outcome, extra);
 }
 
 // ============================================================

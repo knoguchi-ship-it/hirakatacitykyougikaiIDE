@@ -11,6 +11,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useRevealOnChange } from '../shared/useRevealOnChange';
 import { officerPersonKey, officerPersonRef } from '../shared/officerPerson';
 import { formatClaimUnitQuantity } from '../shared/claimFormat';
+import { useRetainedOperationIds, useSubmitGuard } from '../shared/useSubmitGuard';
 import { ApiClient } from '../services/api';
 import {
   ClaimAttachment,
@@ -111,11 +112,15 @@ const ClaimManagementConsole: React.FC<ClaimManagementConsoleProps> = ({ api, on
   // 開いたら理由欄を見える位置へ移してフォーカスする
   const rejectPanelRef = useRef<HTMLDivElement>(null);
   useRevealOnChange(rejectTarget, rejectPanelRef, { selector: 'textarea' });
-  const [rejectSaving, setRejectSaving] = useState(false);
 
-  // 操作状態
-  const [approvingId, setApprovingId] = useState<string | null>(null);
-  const [deletingId, setDeletingId] = useState<string | null>(null);
+  // 2026-12-20 docs/340 §10（TRD §3.3 W3・W4）: 承認・却下・削除は 1 件ずつ。送信中は一覧の承認・却下・削除・却下のフォーム・更新を止める。
+  // pending は「何を送っているか」の表示だけ（'approve:請求ID'・'reject'・'delete:請求ID'）。押し直しでは同じ操作ID
+  const { busy, run } = useSubmitGuard();
+  const opIds = useRetainedOperationIds();
+  const [pending, setPending] = useState<string | null>(null);
+  const rejectSaving = pending === 'reject';
+  const approvingId = pending && pending.startsWith('approve:') ? pending.slice('approve:'.length) : null;
+  const deletingId = pending && pending.startsWith('delete:') ? pending.slice('delete:'.length) : null;
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -182,22 +187,28 @@ const ClaimManagementConsole: React.FC<ClaimManagementConsoleProps> = ({ api, on
 
   // 承認
   const handleApprove = async (claimId: string) => {
+    if (busy) return;
     const target = claims.find(c => c.請求ID === claimId);
     const typeLabel = target && getClaimType(target) === 'ACTIVITY_REPORT' ? '活動報告' : '経費請求';
     if (!window.confirm(`${typeLabel}の内容を確認済みとして承認しますか？`)) return;
-    setApprovingId(claimId);
-    try {
-      await api.approveClaim({ claimId });
-      setClaims(prev => prev.map(c => c.請求ID !== claimId ? c : { ...c, 請求状態: '承認済み' }));
-    } catch (e: any) {
-      alert(e?.message || '承認に失敗しました。');
-    } finally {
-      setApprovingId(null);
-    }
+    await run(async () => {
+      const key = `approve:${claimId}`;
+      setPending(key);
+      try {
+        await api.approveClaim({ claimId, operationId: opIds.idFor(key) });
+        opIds.done(key);
+        setClaims(prev => prev.map(c => c.請求ID !== claimId ? c : { ...c, 請求状態: '承認済み' }));
+      } catch (e: any) {
+        alert(e?.message || '承認に失敗しました。');
+      } finally {
+        setPending(null);
+      }
+    });
   };
 
   // 却下フォーム
   const openReject = (claim: ClaimRecord) => {
+    if (busy) return;
     setRejectTarget(claim);
     setRejectReason('');
     setRejectError('');
@@ -207,30 +218,40 @@ const ClaimManagementConsole: React.FC<ClaimManagementConsoleProps> = ({ api, on
     if (!rejectTarget) return;
     const trimmed = rejectReason.trim();
     if (trimmed.length < 5) { setRejectError('却下理由は5文字以上入力してください。'); return; }
-    setRejectSaving(true);
-    try {
-      await api.rejectClaim({ claimId: rejectTarget.請求ID, reason: trimmed });
-      setClaims(prev => prev.map(c => c.請求ID !== rejectTarget.請求ID ? c : { ...c, 請求状態: '却下', 却下理由: trimmed }));
-      setRejectTarget(null);
-    } catch (e: any) {
-      setRejectError(e?.message || '却下処理に失敗しました。');
-    } finally {
-      setRejectSaving(false);
-    }
+    const target = rejectTarget;
+    await run(async () => {
+      const key = `reject:${target.請求ID}`;
+      setPending('reject');
+      try {
+        await api.rejectClaim({ claimId: target.請求ID, reason: trimmed, operationId: opIds.idFor(key) });
+        opIds.done(key);
+        setClaims(prev => prev.map(c => c.請求ID !== target.請求ID ? c : { ...c, 請求状態: '却下', 却下理由: trimmed }));
+        setRejectTarget(null);
+      } catch (e: any) {
+        setRejectError(e?.message || '却下処理に失敗しました。');
+      } finally {
+        setPending(null);
+      }
+    });
   };
 
   // 削除
   const handleDelete = async (claimId: string, memberName: string) => {
+    if (busy) return;
     if (!window.confirm(`「${memberName}」の請求を削除しますか？\n削除後は元に戻せません。`)) return;
-    setDeletingId(claimId);
-    try {
-      await api.adminDeleteClaim({ claimId });
-      setClaims(prev => prev.filter(c => c.請求ID !== claimId));
-    } catch (e: any) {
-      alert(e?.message || '削除に失敗しました。');
-    } finally {
-      setDeletingId(null);
-    }
+    await run(async () => {
+      const key = `delete:${claimId}`;
+      setPending(key);
+      try {
+        await api.adminDeleteClaim({ claimId, operationId: opIds.idFor(key) });
+        opIds.done(key);
+        setClaims(prev => prev.filter(c => c.請求ID !== claimId));
+      } catch (e: any) {
+        alert(e?.message || '削除に失敗しました。');
+      } finally {
+        setPending(null);
+      }
+    });
   };
 
   if (loading) return <div className="mx-auto max-w-5xl p-6 text-center text-sm text-slate-500">読み込み中…</div>;
@@ -302,7 +323,7 @@ const ClaimManagementConsole: React.FC<ClaimManagementConsoleProps> = ({ api, on
         {isFiltered && (
           <button type="button" onClick={clearFilters} className={btnSec}>クリア</button>
         )}
-        <button type="button" onClick={() => void load()} className={`${btnSec} ml-auto`}>↻ 更新</button>
+        <button type="button" onClick={() => void load()} disabled={busy} className={`${btnSec} ml-auto disabled:opacity-50`}>↻ 更新</button>
       </div>
 
       {/* 集計バー */}
@@ -320,7 +341,9 @@ const ClaimManagementConsole: React.FC<ClaimManagementConsoleProps> = ({ api, on
 
       {/* 却下フォーム */}
       {rejectTarget && (
-        <div ref={rejectPanelRef} className="rounded-xl border border-red-200 bg-red-50 p-4 space-y-3">
+        <div ref={rejectPanelRef} className="rounded-xl border border-red-200 bg-red-50 p-4">
+        {/* 送信中は理由欄・確定・キャンセルを止める（UI/UX §7「送信中の操作」） */}
+        <fieldset disabled={busy} className="min-w-0 space-y-3">
           <p className="text-sm font-semibold text-red-800">
             却下処理 — {rejectTarget.表示名}（{getClaimType(rejectTarget) === 'ACTIVITY_REPORT' ? '活動報告' : '経費請求'} ¥{Number(rejectTarget.請求金額 || 0).toLocaleString('ja-JP')}）
           </p>
@@ -341,8 +364,9 @@ const ClaimManagementConsole: React.FC<ClaimManagementConsoleProps> = ({ api, on
             <button type="button" onClick={handleReject} disabled={rejectSaving} className="rounded-lg bg-red-600 px-4 py-2 text-sm font-semibold text-white hover:bg-red-700 disabled:opacity-50">
               {rejectSaving ? '処理中…' : '却下を確定'}
             </button>
-            <button type="button" onClick={() => setRejectTarget(null)} className={btnSec}>キャンセル</button>
+            <button type="button" onClick={() => setRejectTarget(null)} className={`${btnSec} disabled:opacity-50`}>キャンセル</button>
           </div>
+        </fieldset>
         </div>
       )}
 
@@ -411,12 +435,12 @@ const ClaimManagementConsole: React.FC<ClaimManagementConsoleProps> = ({ api, on
                           {claim.請求状態 !== '支払い済み' && (
                             <>
                               {claim.請求状態 !== '承認済み' && claim.請求状態 !== '却下' && (
-                                <button type="button" onClick={() => handleApprove(claim.請求ID)} disabled={approvingId === claim.請求ID} className={btnPrimary}>
+                                <button type="button" onClick={() => handleApprove(claim.請求ID)} disabled={busy} className={btnPrimary}>
                                   {approvingId === claim.請求ID ? '…' : '承認'}
                                 </button>
                               )}
                               {claim.請求状態 !== '却下' && (
-                                <button type="button" onClick={() => openReject(claim)} className="rounded-lg border border-red-200 bg-red-50 px-3 py-1.5 text-xs font-semibold text-red-600 hover:bg-red-100">
+                                <button type="button" onClick={() => openReject(claim)} disabled={busy} className="rounded-lg border border-red-200 bg-red-50 px-3 py-1.5 text-xs font-semibold text-red-600 hover:bg-red-100 disabled:opacity-50">
                                   却下
                                 </button>
                               )}
@@ -432,7 +456,7 @@ const ClaimManagementConsole: React.FC<ClaimManagementConsoleProps> = ({ api, on
                               支払い登録へ
                             </button>
                           )}
-                          <button type="button" onClick={() => handleDelete(claim.請求ID, claim.表示名 ?? claim.会員ID)} disabled={deletingId === claim.請求ID} className="rounded-lg border border-slate-200 px-2.5 py-1.5 text-[11px] font-semibold text-slate-500 hover:bg-slate-50 hover:text-red-600 disabled:opacity-50">
+                          <button type="button" onClick={() => handleDelete(claim.請求ID, claim.表示名 ?? claim.会員ID)} disabled={busy} className="rounded-lg border border-slate-200 px-2.5 py-1.5 text-[11px] font-semibold text-slate-500 hover:bg-slate-50 hover:text-red-600 disabled:opacity-50">
                             {deletingId === claim.請求ID ? '…' : '削除'}
                           </button>
                         </div>
