@@ -923,7 +923,7 @@ function applyTrainingExternalMemoized_(payload, timing) {
   try {
     var db = getOrCreateDatabase_();
     timing.opened = Date.now();
-    var snap = getRowsAsObjectsBatch_(db, TRAINING_APPLY_READ_TABLES_);
+    var snap = readTrainingApplySnap_(db);
     timing.read = Date.now();
     outcome = runRecordedOperation_({
       ss: db, operationId: operationId, actionName: 'applyTrainingExternal', boundary: 'public', actorId: '', timing: timing,
@@ -1062,7 +1062,7 @@ function cancelTrainingExternal_(payload) {
   lock.waitLock(LOCK_WAIT_TIMEOUT_MS);
   try {
     var db = getOrCreateDatabase_();
-    var snap = getRowsAsObjectsBatch_(db, TRAINING_APPLY_READ_TABLES_);
+    var snap = readTrainingApplySnap_(db);
     outcome = runRecordedOperation_({
       ss: db, operationId: operationId, actionName: 'cancelTrainingExternal', boundary: 'public', actorId: '',
     }, function(tx) {

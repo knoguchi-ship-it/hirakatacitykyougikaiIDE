@@ -213,7 +213,7 @@ test('★配線: 操作ID を確かめ、読むのは 1 回、メールとキャ
   assert.match(entry, /beginSystemSettingsMemo_\(\);\s*try \{[\s\S]*assertPublicPortalIntakeOpen_\(getOrCreateDatabase_\(\), 'TRAINING'\);[\s\S]*return applyTrainingExternalMemoized_\(payload, timing\);\s*\} finally \{\s*endSystemSettingsMemo_\(\);/);
   const body = fn('applyTrainingExternalMemoized_');
   assert.match(body, /normalizeOperationId_\(payload\.operationId\)/);
-  assert.equal((body.match(/getRowsAsObjectsBatch_\(/g) || []).length, 1);
+  assert.equal((body.match(/readTrainingApplySnap_\(/g) || []).length, 1);
   assert.doesNotMatch(body, /backfillApplicationApplicantIdentity_|appendRowsByHeaders_|updateTrainingApplicantCount_|resolveOrCreateExternalApplicant_/);
   const release = body.indexOf('lock.releaseLock()');
   assert.ok(release > 0 && body.indexOf('sendTrainingApplicationReceipt_(') > release, 'メールは鍵の外');
@@ -355,7 +355,7 @@ test('★会員の配線: 操作ID と本人（セッション）を確かめ、
   const body = fn('runMemberTrainingWrite_');
   assert.match(body, /normalizeOperationId_\(payload\.operationId\)/);
   assert.match(body, /operationActorOf_\(payload\)/);
-  assert.equal((body.match(/getRowsAsObjectsBatch_\(/g) || []).length, 1);
+  assert.equal((body.match(/readTrainingApplySnap_\(/g) || []).length, 1);
   assert.ok(body.indexOf('clearAllDataCache_()') > body.indexOf('lock.releaseLock()'));
   for (const name of ['applyTraining_', 'cancelTraining_']) {
     assert.doesNotMatch(fn(name), /backfillApplicationApplicantIdentity_|setValue\(|appendRowsByHeaders_/);
@@ -513,4 +513,42 @@ test('設定の写し: 始めた要求の中では T_システム設定 を 1 �
   api.value(ss, 'A');
   api.value(ss, 'B');
   assert.equal(reads, 2, '終えたら今まで通り毎回読む');
+});
+
+test('表の読み込み: T_研修 は SpreadsheetApp、残りの 4 表は 1 回の通信。通信に失敗したら 1 表ずつ読む。行の位置は同じ', () => {
+  const sheets: Record<string, unknown[][]> = {
+    'T_研修': [['研修ID', '開催日'], ['T1', new Date('2027-01-20T00:00:00Z')]],
+    'T_会員': [['会員ID', '姓'], [1, '山田'], [], [3, '佐藤']],
+    'T_事業所職員': [['職員ID'], ['S1']],
+    'T_外部申込者': [['外部申込者ID', 'メールアドレス'], ['E1', 'a@example.invalid']],
+    'T_研修申込': [['申込ID', '研修ID', '備考'], ['A1', 'T1']],
+  };
+  const calls: string[][] = [];
+  const env = `
+    var deps = arguments[0];
+    function fetchSheetsValuesBatch_(ss, ranges, dim) { deps.calls.push(ranges); return deps.api ? ranges.map(function(r) { return deps.apiValues(r); }) : null; }
+    function getRowsAsObjects_(ss, name) { deps.calls.push(['SA:' + name]); return rowsFromValues_(deps.sheets[name]); }
+    function getRowsAsObjectsBatch_(ss, names) { var o = {}; names.forEach(function(n) { o[n] = getRowsAsObjects_(ss, n); }); return o; }
+    ${fn('rowsFromValues_')}
+    ${block(source, 'var TRAINING_APPLY_READ_TABLES_ = ')}
+    ${fn('readTrainingApplySnap_')}
+    return readTrainingApplySnap_;`;
+  // API は末尾の空セルを返さない・日付は文字列
+  const apiValues = (range: string) => {
+    const name = range.slice(1, -1);
+    return sheets[name].map((row) => {
+      const r = [...row];
+      while (r.length && (r[r.length - 1] === '' || r[r.length - 1] === undefined)) r.pop();
+      return r;
+    });
+  };
+  const viaApi = new Function(env)({ calls, api: true, apiValues, sheets })({});
+  assert.deepEqual(calls, [["'T_会員'", "'T_事業所職員'", "'T_外部申込者'", "'T_研修申込'"], ['SA:T_研修']], '4 表は 1 回の通信、研修は SpreadsheetApp');
+  assert.ok(viaApi['T_研修'][0]['開催日'] instanceof Date, '研修の日付は Date のまま');
+  calls.length = 0;
+  const fallback = new Function(env)({ calls, api: false, apiValues, sheets })({});
+  assert.equal(calls.filter((c) => String(c[0]).startsWith('SA:')).length, 5, '通信に失敗したら 1 表ずつ読む');
+  assert.deepEqual(viaApi, fallback, '行の数・位置（空行を含む）・末尾の空欄は同じ');
+  assert.equal(viaApi['T_会員'][2]['会員ID'], 3, '空行の後の行も同じ位置（シートの 4 行目 = 位置 2）');
+  assert.equal(viaApi['T_研修申込'][0]['備考'], '', '末尾の空欄は空文字');
 });

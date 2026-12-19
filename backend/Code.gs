@@ -1,4 +1,4 @@
-// BUILD_INPUT_SHA256: 1a02c341065ce20303d875d8e634fec3ef8e32141e40b606968ae8c0f73de337
+// BUILD_INPUT_SHA256: 053978b1525bc3580f821900158487c9d05df5bd68c131b7ad41543c3b13e003
 // gas-src/00_core_env.gs — 環境（本番かどうか）・DB の ID・設定のキー。
 // build はこのフォルダの .gs を名前順につなげてから 3 つの split を作る（scripts/lib/gas-source.mjs）。
 
@@ -4535,6 +4535,20 @@ var TRAINING_SCOPED_OPERATION_ACTIONS_ = {
 // 会員の経路は、同じ研修・同じ人の有効な申込があれば今まで通り新しく作らない（BR-23 v2.8 の受け付けは公開の申込だけ）。
 var TRAINING_APPLY_READ_TABLES_ = ['T_研修', 'T_会員', 'T_事業所職員', 'T_外部申込者', 'T_研修申込'];
 
+// 研修の申込・取消・名簿で読む表を、なるべく少ない通信で読む（2026-12-19 docs/340 §7 の実測: 表 1 つの読み込みが 0.3〜0.7 秒）。
+// T_研修 は SpreadsheetApp で読む（開催日・申込期間を Date のまま判定に使うため）。
+// 残りの 4 表は Sheets API の 1 回の通信で読む。日付のセルは文字列になるが、計画はこの 4 表の日付を判定に使わず、
+// 差分だけを書く（txUpdateRow_）ので変えないセルは書き戻さない。通信に失敗したら今まで通り 1 表ずつ読む。
+// 戻り値は getRowsAsObjectsBatch_ と同じ（表名 → 行の配列。行の位置 i はシートの i + 2 行目）
+function readTrainingApplySnap_(ss) {
+  var restNames = ['T_会員', 'T_事業所職員', 'T_外部申込者', 'T_研修申込'];
+  var values = fetchSheetsValuesBatch_(ss, restNames.map(function(n) { return "'" + n + "'"; }), 'ROWS');
+  if (!values) return getRowsAsObjectsBatch_(ss, TRAINING_APPLY_READ_TABLES_);
+  var snap = { 'T_研修': getRowsAsObjects_(ss, 'T_研修') };
+  for (var i = 0; i < restNames.length; i += 1) snap[restNames[i]] = rowsFromValues_(values[i]);
+  return snap;
+}
+
 
 /**
  * 申込済み研修をキャンセルする（研修のキャンセル可否を確かめ、APPLIED の申込を CANCELED にし、申込者数を数え直す）。
@@ -6044,7 +6058,7 @@ function applyTrainingExternalMemoized_(payload, timing) {
   try {
     var db = getOrCreateDatabase_();
     timing.opened = Date.now();
-    var snap = getRowsAsObjectsBatch_(db, TRAINING_APPLY_READ_TABLES_);
+    var snap = readTrainingApplySnap_(db);
     timing.read = Date.now();
     outcome = runRecordedOperation_({
       ss: db, operationId: operationId, actionName: 'applyTrainingExternal', boundary: 'public', actorId: '', timing: timing,
@@ -6182,7 +6196,7 @@ function cancelTrainingExternal_(payload) {
   lock.waitLock(LOCK_WAIT_TIMEOUT_MS);
   try {
     var db = getOrCreateDatabase_();
-    var snap = getRowsAsObjectsBatch_(db, TRAINING_APPLY_READ_TABLES_);
+    var snap = readTrainingApplySnap_(db);
     outcome = runRecordedOperation_({
       ss: db, operationId: operationId, actionName: 'cancelTrainingExternal', boundary: 'public', actorId: '',
     }, function(tx) {

@@ -793,6 +793,20 @@ function saveTrainingLocked_(payload) {
 // 会員の経路は、同じ研修・同じ人の有効な申込があれば今まで通り新しく作らない（BR-23 v2.8 の受け付けは公開の申込だけ）。
 var TRAINING_APPLY_READ_TABLES_ = ['T_研修', 'T_会員', 'T_事業所職員', 'T_外部申込者', 'T_研修申込'];
 
+// 研修の申込・取消・名簿で読む表を、なるべく少ない通信で読む（2026-12-19 docs/340 §7 の実測: 表 1 つの読み込みが 0.3〜0.7 秒）。
+// T_研修 は SpreadsheetApp で読む（開催日・申込期間を Date のまま判定に使うため）。
+// 残りの 4 表は Sheets API の 1 回の通信で読む。日付のセルは文字列になるが、計画はこの 4 表の日付を判定に使わず、
+// 差分だけを書く（txUpdateRow_）ので変えないセルは書き戻さない。通信に失敗したら今まで通り 1 表ずつ読む。
+// 戻り値は getRowsAsObjectsBatch_ と同じ（表名 → 行の配列。行の位置 i はシートの i + 2 行目）
+function readTrainingApplySnap_(ss) {
+  var restNames = ['T_会員', 'T_事業所職員', 'T_外部申込者', 'T_研修申込'];
+  var values = fetchSheetsValuesBatch_(ss, restNames.map(function(n) { return "'" + n + "'"; }), 'ROWS');
+  if (!values) return getRowsAsObjectsBatch_(ss, TRAINING_APPLY_READ_TABLES_);
+  var snap = { 'T_研修': getRowsAsObjects_(ss, 'T_研修') };
+  for (var i = 0; i < restNames.length; i += 1) snap[restNames[i]] = rowsFromValues_(values[i]);
+  return snap;
+}
+
 function applyTraining_(payload) {
   return runMemberTrainingWrite_(payload, 'applyTraining', planMemberTrainingApplication_);
 }
@@ -821,7 +835,7 @@ function runMemberTrainingWrite_(payload, actionName, planFn) {
   lock.waitLock(LOCK_WAIT_TIMEOUT_MS);
   try {
     var ss = getOrCreateDatabase_();
-    var snap = getRowsAsObjectsBatch_(ss, TRAINING_APPLY_READ_TABLES_);
+    var snap = readTrainingApplySnap_(ss);
     outcome = runRecordedOperation_({
       ss: ss, operationId: operationId, actionName: actionName, boundary: APP_SECURITY_BOUNDARY, actorId: actorId,
     }, function(tx) {
@@ -1713,7 +1727,7 @@ function runRosterWrite_(payload, actionName, planFn) {
   lock.waitLock(LOCK_WAIT_TIMEOUT_MS);
   try {
     var ss = getOrCreateDatabase_();
-    var snap = getRowsAsObjectsBatch_(ss, TRAINING_APPLY_READ_TABLES_);
+    var snap = readTrainingApplySnap_(ss);
     outcome = runRecordedOperation_({
       ss: ss, operationId: operationId, actionName: actionName, boundary: APP_SECURITY_BOUNDARY, actorId: actorId,
     }, function(tx) {
