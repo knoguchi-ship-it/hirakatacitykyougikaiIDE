@@ -1,4 +1,4 @@
-// BUILD_INPUT_SHA256: 20ee63b454390a54ef16dc71d5ee052b6f7b2728ee31c5b503b845b5317a8132
+// BUILD_INPUT_SHA256: 9eb2845cc9a1e69ee4f66ce739d90d517d6f42919fab1efd7f7d9a9a695715fd
 // gas-src/00_core_env.gs — 環境（本番かどうか）・DB の ID・設定のキー。
 // build はこのフォルダの .gs を名前順につなげてから 3 つの split を作る（scripts/lib/gas-source.mjs）。
 
@@ -2411,7 +2411,40 @@ var SYSTEM_SETTINGS_VERIFICATION_SUITES_ = {
 
 
 
+// 2026-12-19 docs/340 段 2（所要時間）: 1 回の要求の中で T_システム設定 を何度も読まないための写し。
+// 使う側が beginSystemSettingsMemo_ で始め、endSystemSettingsMemo_ で終える（始めていなければ毎回読む・今まで通り）。
+// 設定を書く要求の中では始めない（書いた後に古い値を返さないため）
+var _systemSettingsMemo = null;
+function beginSystemSettingsMemo_() { _systemSettingsMemo = { ssId: '', first: null, last: null }; }
+function endSystemSettingsMemo_() { _systemSettingsMemo = null; }
+// 写しを作る（作っていなければ 1 回だけ読む）。first は同じキーの最初の行（getSystemSettingValue_ と同じ）、
+// last は最後の行（getSystemSettingMap_ と同じ）
+function systemSettingsMemoFor_(ss) {
+  var memo = _systemSettingsMemo;
+  if (!memo) return null;
+  var id = '';
+  try { id = String(ss.getId()); } catch (e) { return null; }
+  if (memo.first && memo.ssId === id) return memo;
+  var rows = getRowsAsObjects_(ss, 'T_システム設定');
+  var first = {};
+  var last = {};
+  for (var i = 0; i < rows.length; i++) {
+    var k = String(rows[i]['設定キー'] || '');
+    if (!k) continue;
+    var v = rows[i]['設定値'];
+    var text = (v === null || v === undefined) ? '' : String(v);
+    if (!Object.prototype.hasOwnProperty.call(first, k)) first[k] = text;
+    last[k] = text;
+  }
+  memo.ssId = id;
+  memo.first = first;
+  memo.last = last;
+  return memo;
+}
+
 function getSystemSettingValue_(ss, key) {
+  var memo = systemSettingsMemoFor_(ss);
+  if (memo) return Object.prototype.hasOwnProperty.call(memo.first, key) ? memo.first[key] : '';
   var sheet = ss.getSheetByName('T_システム設定');
   if (!sheet) return '';
   var found = findRowByColumnValue_(sheet, '設定キー', key);
@@ -2425,6 +2458,12 @@ function getSystemSettingValue_(ss, key) {
 
 // T_システム設定を1回の読み込みで全設定を {key: value} マップとして返す（N+1回避）
 function getSystemSettingMap_(ss) {
+  var memo = systemSettingsMemoFor_(ss);
+  if (memo) {
+    var copy = {};
+    for (var mk in memo.last) if (Object.prototype.hasOwnProperty.call(memo.last, mk)) copy[mk] = memo.last[mk];
+    return copy;
+  }
   var rows = getRowsAsObjects_(ss, 'T_システム設定');
   var map = {};
   for (var i = 0; i < rows.length; i++) {
@@ -5932,6 +5971,16 @@ function sendTrainingApplicationReceipt_(db, email, name, training, applyId) {
 }
 
 function applyTrainingExternal_(payload) {
+  // 設定（受付中か・メールの文面と送信の方針）は 1 回だけ読む。この要求は設定を書かない
+  beginSystemSettingsMemo_();
+  try {
+    return applyTrainingExternalMemoized_(payload);
+  } finally {
+    endSystemSettingsMemo_();
+  }
+}
+
+function applyTrainingExternalMemoized_(payload) {
   var timing = { entered: Date.now(), evalToEntry: Date.now() - API_PROFILE_EVAL_STARTED_AT_MS_ };
   assertPublicPortalIntakeOpen_(getOrCreateDatabase_(), 'TRAINING');
   timing.intakeChecked = Date.now();

@@ -208,7 +208,10 @@ test('一括書き込みが拒否されたら何も変わらず「データは�
 });
 
 test('★配線: 操作ID を確かめ、読むのは 1 回、メールとキャッシュの消去は鍵を外した後、補正は呼ばない', () => {
-  const body = fn('applyTrainingExternal_');
+  // 入口は設定の写しを始めて終えるだけ（例外でも終える）。中身は applyTrainingExternalMemoized_
+  const entry = fn('applyTrainingExternal_');
+  assert.match(entry, /beginSystemSettingsMemo_\(\);\s*try \{\s*return applyTrainingExternalMemoized_\(payload\);\s*\} finally \{\s*endSystemSettingsMemo_\(\);/);
+  const body = fn('applyTrainingExternalMemoized_');
   assert.match(body, /normalizeOperationId_\(payload\.operationId\)/);
   assert.equal((body.match(/getRowsAsObjectsBatch_\(/g) || []).length, 1);
   assert.doesNotMatch(body, /backfillApplicationApplicantIdentity_|appendRowsByHeaders_|updateTrainingApplicantCount_|resolveOrCreateExternalApplicant_/);
@@ -471,4 +474,43 @@ test('★名簿の配線: 追加・ゲスト・取消は操作ID と本人を確
   const ui = fs.readFileSync('src/components/TrainingRoster.tsx', 'utf8');
   assert.equal((ui.match(/useSubmitGuard\(\)/g) || []).length, 3, '名簿・ゲスト追加・会員追加の 3 画面');
   assert.doesNotMatch(ui, /setBusy\(/);
+});
+
+test('設定の写し: 始めた要求の中では T_システム設定 を 1 回だけ読み、値は写しが無いときと同じ。終えたら毎回読む', () => {
+  let reads = 0;
+  const rows = [
+    { '設定キー': 'A', '設定値': 'first' }, { '設定キー': 'A', '設定値': 'second' },
+    { '設定キー': 'B', '設定値': false }, { '設定キー': '', '設定値': 'x' },
+  ];
+  const sheet = {
+    getDataRange: () => ({ getValues: () => [['設定キー', '設定値'], ...rows.map((r) => [r['設定キー'], r['設定値']])] }),
+  };
+  const ss = { getId: () => 'SS1', getSheetByName: (n: string) => (n === 'T_システム設定' ? sheet : null) };
+  const env = `
+    var deps = arguments[0];
+    function getRowsAsObjects_(ss, name) { deps.reads(); return deps.rows; }
+    function findRowByColumnValue_(sheet, col, value) {
+      deps.reads();
+      for (var i = 0; i < deps.rows.length; i++) {
+        if (String(deps.rows[i]['設定キー']) === value) return { row: [deps.rows[i]['設定キー'], deps.rows[i]['設定値']], columns: { '設定キー': 0, '設定値': 1 } };
+      }
+      return null;
+    }
+    ${block(source, 'var _systemSettingsMemo = ')}
+    ${['beginSystemSettingsMemo_', 'endSystemSettingsMemo_', 'systemSettingsMemoFor_', 'getSystemSettingValue_', 'getSystemSettingMap_'].map(fn).join('\n')}
+    return { begin: beginSystemSettingsMemo_, end: endSystemSettingsMemo_, value: getSystemSettingValue_, map: getSystemSettingMap_ };`;
+  const api = new Function(env)({ reads: () => { reads += 1; }, rows });
+  const plain = { a: api.value(ss, 'A'), b: api.value(ss, 'B'), none: api.value(ss, 'Z'), map: api.map(ss) };
+  reads = 0;
+  api.begin();
+  const memo = { a: api.value(ss, 'A'), b: api.value(ss, 'B'), none: api.value(ss, 'Z'), map: api.map(ss) };
+  assert.equal(reads, 1, '写しの中では 1 回だけ読む');
+  assert.deepEqual(memo, plain, '値は写しが無いときと同じ（同じキーは値は最初の行・一覧は最後の行）');
+  memo.map.A = 'changed';
+  assert.equal(api.map(ss).A, 'second', '返した一覧を書き換えても写しは変わらない');
+  api.end();
+  reads = 0;
+  api.value(ss, 'A');
+  api.value(ss, 'B');
+  assert.equal(reads, 2, '終えたら今まで通り毎回読む');
 });

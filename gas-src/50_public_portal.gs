@@ -863,6 +863,16 @@ function sendTrainingApplicationReceipt_(db, email, name, training, applyId) {
 }
 
 function applyTrainingExternal_(payload) {
+  // 設定（受付中か・メールの文面と送信の方針）は 1 回だけ読む。この要求は設定を書かない
+  beginSystemSettingsMemo_();
+  try {
+    return applyTrainingExternalMemoized_(payload);
+  } finally {
+    endSystemSettingsMemo_();
+  }
+}
+
+function applyTrainingExternalMemoized_(payload) {
   var timing = { entered: Date.now(), evalToEntry: Date.now() - API_PROFILE_EVAL_STARTED_AT_MS_ };
   assertPublicPortalIntakeOpen_(getOrCreateDatabase_(), 'TRAINING');
   timing.intakeChecked = Date.now();

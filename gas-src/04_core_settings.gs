@@ -784,7 +784,40 @@ function updateSystemSettings_(request, callerPermLevel) {
   return getSystemSettings_();
 }
 
+// 2026-12-19 docs/340 段 2（所要時間）: 1 回の要求の中で T_システム設定 を何度も読まないための写し。
+// 使う側が beginSystemSettingsMemo_ で始め、endSystemSettingsMemo_ で終える（始めていなければ毎回読む・今まで通り）。
+// 設定を書く要求の中では始めない（書いた後に古い値を返さないため）
+var _systemSettingsMemo = null;
+function beginSystemSettingsMemo_() { _systemSettingsMemo = { ssId: '', first: null, last: null }; }
+function endSystemSettingsMemo_() { _systemSettingsMemo = null; }
+// 写しを作る（作っていなければ 1 回だけ読む）。first は同じキーの最初の行（getSystemSettingValue_ と同じ）、
+// last は最後の行（getSystemSettingMap_ と同じ）
+function systemSettingsMemoFor_(ss) {
+  var memo = _systemSettingsMemo;
+  if (!memo) return null;
+  var id = '';
+  try { id = String(ss.getId()); } catch (e) { return null; }
+  if (memo.first && memo.ssId === id) return memo;
+  var rows = getRowsAsObjects_(ss, 'T_システム設定');
+  var first = {};
+  var last = {};
+  for (var i = 0; i < rows.length; i++) {
+    var k = String(rows[i]['設定キー'] || '');
+    if (!k) continue;
+    var v = rows[i]['設定値'];
+    var text = (v === null || v === undefined) ? '' : String(v);
+    if (!Object.prototype.hasOwnProperty.call(first, k)) first[k] = text;
+    last[k] = text;
+  }
+  memo.ssId = id;
+  memo.first = first;
+  memo.last = last;
+  return memo;
+}
+
 function getSystemSettingValue_(ss, key) {
+  var memo = systemSettingsMemoFor_(ss);
+  if (memo) return Object.prototype.hasOwnProperty.call(memo.first, key) ? memo.first[key] : '';
   var sheet = ss.getSheetByName('T_システム設定');
   if (!sheet) return '';
   var found = findRowByColumnValue_(sheet, '設定キー', key);
@@ -798,6 +831,12 @@ function getSystemSettingValue_(ss, key) {
 
 // T_システム設定を1回の読み込みで全設定を {key: value} マップとして返す（N+1回避）
 function getSystemSettingMap_(ss) {
+  var memo = systemSettingsMemoFor_(ss);
+  if (memo) {
+    var copy = {};
+    for (var mk in memo.last) if (Object.prototype.hasOwnProperty.call(memo.last, mk)) copy[mk] = memo.last[mk];
+    return copy;
+  }
   var rows = getRowsAsObjects_(ss, 'T_システム設定');
   var map = {};
   for (var i = 0; i < rows.length; i++) {
