@@ -1,4 +1,4 @@
-// BUILD_INPUT_SHA256: 442284b4ec81694523f51cb2390ae8307c0e1fed2c25a1fb6633639fb36ddd97
+// BUILD_INPUT_SHA256: 9e82e05d759b4b0a2ca76c764492a36c7c48c2003c3037e3bc0950628ebe0c85
 // gas-src/00_core_env.gs — 環境（本番かどうか）・DB の ID・設定のキー。
 // build はこのフォルダの .gs を名前順につなげてから 3 つの split を作る（scripts/lib/gas-source.mjs）。
 
@@ -1680,10 +1680,6 @@ function getAllDataCacheKey_() {
   return 'fetchAllData:' + DB_SCHEMA_VERSION;
 }
 
-function getAdminDashboardCacheKey_() {
-  // v362: kana 列追加のためキャッシュ key を bump
-  return 'adminDashboard:' + DB_SCHEMA_VERSION + ':v362-kana';
-}
 
 
 // v150: CacheService チャンキング（100KB上限対応、putAll/getAll バッチ操作）
@@ -1706,10 +1702,6 @@ function clearAllDataCache_() {
   removeChunkedCache_(cache, getAllDataCacheKey_());
 }
 
-function clearAdminDashboardCache_() {
-  removeChunkedCache_(CacheService.getScriptCache(), getAdminDashboardCacheKey_());
-  markSnapshotStale_('dashboard'); // docs/332 S1: 38 か所の書き込みがここを通る
-}
 
 // getTrainingManagementData_ のキャッシュの鍵の版。取り出す側と消す側が必ずこの 1 か所を見る。
 // 2026-11-03 是正: v376.141 で取り出す側だけ _v3 にし、消す側は _v2 のままだった。研修の保存・削除・申込の後も
@@ -6172,7 +6164,9 @@ function applyTrainingExternalMemoized_(payload, timing) {
   var applyId = String((outcome.result && outcome.result.applyId) || '');
   if (overflow) {
     // 定員超過で取り消した（同時に届いた申込に席を譲った）。受付メールは送らない
-    if (!outcome.alreadyApplied) { clearAllDataCache_(); clearAdminDashboardCache_(); }
+    if (!outcome.alreadyApplied) {
+      clearAllDataCache_();
+    }
     return JSON.stringify({ success: false, error: '定員に達しています' });
   }
   if (outcome.alreadyApplied) {

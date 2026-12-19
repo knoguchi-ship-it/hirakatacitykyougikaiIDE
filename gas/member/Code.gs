@@ -1,4 +1,4 @@
-// BUILD_INPUT_SHA256: f1a59516853af4d544b96ffaf62e3d90bde75882ffd99f04df0032d1909d58d6
+// BUILD_INPUT_SHA256: 1c4c0019f9a92024178a59f11f47a7d0e59c0d33c65eb01450753c78904671e0
 // gas-src/00_core_env.gs — 環境（本番かどうか）・DB の ID・設定のキー。
 // build はこのフォルダの .gs を名前順につなげてから 3 つの split を作る（scripts/lib/gas-source.mjs）。
 

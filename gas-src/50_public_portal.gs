@@ -956,7 +956,10 @@ function applyTrainingExternalMemoized_(payload, timing) {
   var applyId = String((outcome.result && outcome.result.applyId) || '');
   if (overflow) {
     // 定員超過で取り消した（同時に届いた申込に席を譲った）。受付メールは送らない
-    if (!outcome.alreadyApplied) { clearAllDataCache_(); clearAdminDashboardCache_(); }
+    if (!outcome.alreadyApplied) {
+      clearAllDataCache_();
+      clearAdminDashboardCache_();
+    }
     return JSON.stringify({ success: false, error: '定員に達しています' });
   }
   if (outcome.alreadyApplied) {
