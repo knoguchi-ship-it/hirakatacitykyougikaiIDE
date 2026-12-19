@@ -24,6 +24,8 @@ export function fakeDb(tables: Record<string, Table>) {
       getRange: (r: number, c: number, nr = 1, nc = 1) => ({
         getValues: () => values.slice(r - 1, r - 1 + nr).map((row) => row.slice(c - 1, c - 1 + nc)),
         setValues: (v: unknown[][]) => { directWrites.count += 1; v.forEach((row, i) => { values[r - 1 + i] = row.slice(); }); },
+        // 1 セルずつ書く本物の setValue（updateRowByKey_ が使う）。その場の書き込みとして数える
+        setValue: (v: unknown) => { directWrites.count += 1; values[r - 1][c - 1] = v; },
         clearContent: () => { directWrites.count += 1; for (let i = r - 1; i < r - 1 + nr && i < values.length; i += 1) values[i] = values[i].map(() => ''); },
       }),
     };

@@ -3,6 +3,7 @@ import { ApiClient } from '../services/api';
 import { Training } from '../types';
 import { formatTrainingDateJa } from '../shared/trainingDate.mjs';
 import { linePostNotNotifiedMessage } from '../shared/linePostNotice';
+import { useSubmitGuard } from '../shared/useSubmitGuard';
 import {
   LinePostRequest,
   LinePostStatus,
@@ -58,6 +59,8 @@ const LinePostConsole: React.FC<LinePostConsoleProps> = ({ api, trainings, canMa
   // null = エディタ非表示。オブジェクト = 表示（initial 値を渡す）。
   const [editorInitial, setEditorInitial] = useState<Partial<LinePostEditorForm> | null>(null);
   const [detailItem, setDetailItem] = useState<LinePostRequest | null>(null);
+  // 状態の変更・削除の送信中は、一覧の操作ボタンをまとめて止める（二重押しは同期的な印で弾く・UI/UX §7・TRD §3.3 W4）
+  const { busy, run } = useSubmitGuard();
 
   const loadList = useCallback(async () => {
     setLoading(true);
@@ -107,7 +110,8 @@ const LinePostConsole: React.FC<LinePostConsoleProps> = ({ api, trainings, canMa
     });
   };
 
-  const handleTransition = async (id: string, action: 'request' | 'post' | 'withdraw') => {
+  // 操作ID は api 側が 1 回の操作ごとに作り、通信が失敗したときだけ結果を照会する（データ・IF §15.5）
+  const handleTransition = (id: string, action: 'request' | 'post' | 'withdraw') => run(async () => {
     const labels = { request: '投稿依頼中に変更', post: '投稿済みに変更', withdraw: '取り下げて作成中に戻す' };
     if (!window.confirm(`「${labels[action]}」を実行しますか？`)) return;
     try {
@@ -119,9 +123,9 @@ const LinePostConsole: React.FC<LinePostConsoleProps> = ({ api, trainings, canMa
     } catch (e) {
       alert(e instanceof Error ? e.message : '状態変更に失敗しました');
     }
-  };
+  });
 
-  const handleDelete = async (id: string) => {
+  const handleDelete = (id: string) => run(async () => {
     // docs/307 F23 と同じ型（2026-10-25）: 以前は「復元可能」と書いていたが、復元の操作はどこにも無い
     if (!window.confirm('この依頼を削除しますか？削除すると画面からは元に戻せません。')) return;
     try {
@@ -131,7 +135,7 @@ const LinePostConsole: React.FC<LinePostConsoleProps> = ({ api, trainings, canMa
     } catch (e) {
       alert(e instanceof Error ? e.message : '削除に失敗しました');
     }
-  };
+  });
 
   const filteredCount = items.length;
 
@@ -197,7 +201,7 @@ const LinePostConsole: React.FC<LinePostConsoleProps> = ({ api, trainings, canMa
       {/* 一覧 */}
       <section className="rounded-xl border border-slate-200 bg-white overflow-hidden">
         <div className="px-4 py-2 border-b border-slate-200 text-sm text-slate-500">
-          {loading ? '読み込み中…' : `${filteredCount} 件`}
+          {busy ? '処理中…' : loading ? '読み込み中…' : `${filteredCount} 件`}
           {!loading && hasMore && <p className="mt-1 text-amber-700">新しい順に一部を表示しています。条件を絞ると、ほかの投稿依頼も確認できます。</p>}
         </div>
         {filteredCount === 0 && !loading ? (
@@ -232,7 +236,7 @@ const LinePostConsole: React.FC<LinePostConsoleProps> = ({ api, trainings, canMa
                   <button
                     type="button"
                     onClick={() => setDetailItem(item)}
-                    className="rounded border border-slate-300 bg-white px-3 py-1 text-xs text-slate-700 hover:bg-slate-50 min-h-[32px]"
+                    className="rounded border border-slate-300 bg-white px-3 py-1 text-xs text-slate-700 hover:bg-slate-50 min-h-[32px] disabled:opacity-50"
                   >
                     詳細
                   </button>
@@ -241,14 +245,16 @@ const LinePostConsole: React.FC<LinePostConsoleProps> = ({ api, trainings, canMa
                       <button
                         type="button"
                         onClick={() => openEdit(item)}
-                        className="rounded border border-slate-300 bg-white px-3 py-1 text-xs text-slate-700 hover:bg-slate-50 min-h-[32px]"
+                        disabled={busy}
+                        className="rounded border border-slate-300 bg-white px-3 py-1 text-xs text-slate-700 hover:bg-slate-50 min-h-[32px] disabled:opacity-50"
                       >
                         編集
                       </button>
                       <button
                         type="button"
                         onClick={() => handleTransition(item.id, 'request')}
-                        className="rounded bg-amber-600 px-3 py-1 text-xs font-medium text-white hover:bg-amber-700 min-h-[32px]"
+                        disabled={busy}
+                        className="rounded bg-amber-600 px-3 py-1 text-xs font-medium text-white hover:bg-amber-700 min-h-[32px] disabled:opacity-50"
                       >
                         📤 投稿依頼へ
                       </button>
@@ -260,7 +266,8 @@ const LinePostConsole: React.FC<LinePostConsoleProps> = ({ api, trainings, canMa
                         <button
                           type="button"
                           onClick={() => handleTransition(item.id, 'post')}
-                          className="rounded bg-emerald-700 px-3 py-1 text-xs font-medium text-white hover:bg-emerald-800 min-h-[32px]"
+                          disabled={busy}
+                          className="rounded bg-emerald-700 px-3 py-1 text-xs font-medium text-white hover:bg-emerald-800 min-h-[32px] disabled:opacity-50"
                         >
                           ✅ 投稿済みにする
                         </button>
@@ -268,7 +275,8 @@ const LinePostConsole: React.FC<LinePostConsoleProps> = ({ api, trainings, canMa
                       <button
                         type="button"
                         onClick={() => handleTransition(item.id, 'withdraw')}
-                        className="rounded border border-slate-300 bg-white px-3 py-1 text-xs text-slate-600 hover:bg-slate-50 min-h-[32px]"
+                        disabled={busy}
+                        className="rounded border border-slate-300 bg-white px-3 py-1 text-xs text-slate-600 hover:bg-slate-50 min-h-[32px] disabled:opacity-50"
                       >
                         取り下げ
                       </button>
@@ -278,7 +286,8 @@ const LinePostConsole: React.FC<LinePostConsoleProps> = ({ api, trainings, canMa
                     <button
                       type="button"
                       onClick={() => handleDelete(item.id)}
-                      className="rounded border border-rose-200 bg-white px-3 py-1 text-xs text-rose-600 hover:bg-rose-50 min-h-[32px]"
+                      disabled={busy}
+                      className="rounded border border-rose-200 bg-white px-3 py-1 text-xs text-rose-600 hover:bg-rose-50 min-h-[32px] disabled:opacity-50"
                     >
                       削除
                     </button>

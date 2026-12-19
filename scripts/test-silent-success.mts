@@ -116,13 +116,16 @@ test('S30/31: 画面は届かなかったときだけ理由つきで知らせる
   assert.match(String(linePostNotNotifiedMessage({ notified: false, reason: 'suppressed' })), /担当者へ直接お知らせください/);
 });
 
+// 2026-12-19: 保存は一括書き込み（runRecordedOperation_）になった。保存の後に送ることの実行の検査は test:line-post-write
 test('★S44: 状態を保存してから通知する（保存より前に通知を呼ばない）', () => {
-  const body = extractFunction(admin, 'transitionLinePostRequest_');
-  const saveAt = body.indexOf('updateRowByKey_(');
-  const notifyAt = body.indexOf('linePostNotifyOutcome_(');
-  assert.ok(saveAt > 0 && notifyAt > saveAt, '通知が保存より前にある');
-  assert.ok(!body.includes('notifyLinePostRequest_('), '戻り値を見ない呼び方が残っている');
-  assert.ok(extractFunction(admin, 'saveLinePostRequest_').includes('saved.notification = linePostNotifyOutcome_('));
+  for (const name of ['transitionLinePostRequest_', 'createLinePostRequest_']) {
+    const body = extractFunction(admin, name);
+    const saveAt = body.indexOf('runRecordedOperation_(');
+    const notifyAt = body.indexOf('linePostNotifyOutcome_(');
+    assert.ok(saveAt > 0 && notifyAt > saveAt, `${name}: 通知が保存より前にある`);
+    assert.ok(!body.includes('notifyLinePostRequest_('), `${name}: 戻り値を見ない呼び方が残っている`);
+  }
+  assert.ok(extractFunction(admin, 'createLinePostRequest_').includes('saved.notification = linePostNotifyOutcome_('));
 });
 
 // ── S41: 設定の一括保存 ──────────────────────────────────────────────────

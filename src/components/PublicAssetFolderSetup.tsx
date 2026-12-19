@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { callApi } from '../shared/api-base';
+import { useSubmitGuard } from '../shared/useSubmitGuard';
 
 // 2026-11-29 docs/337 §3.2: 研修案内状・公式LINE投稿の添付の保存先を、公開用の共有ドライブの標準の場所に設定するボタン。
 // サーバー（ensurePublicAssetFolder_）が探し・作り・前の値を監査ログに残して設定へ保存する。マイドライブには作らない。
@@ -21,12 +22,13 @@ type Props = {
 };
 
 const PublicAssetFolderSetup: React.FC<Props> = ({ action, label, onDone }) => {
-  const [busy, setBusy] = useState(false);
+  // 2 回押しは同期的な印で弾く（再描画を待たない・UI/UX §7「送信中の操作」・TRD §3.3 W4）。
+  // 操作ID は付けない: 名前で探して無い段だけ作るので、2 回届いても同じフォルダになる（docs/340 §8）
+  const { busy, run: runGuarded } = useSubmitGuard();
   const [result, setResult] = useState<PublicAssetFolderSetupResult | null>(null);
   const [error, setError] = useState('');
 
-  const run = async () => {
-    setBusy(true);
+  const run = () => runGuarded(async () => {
     setResult(null);
     setError('');
     try {
@@ -35,10 +37,8 @@ const PublicAssetFolderSetup: React.FC<Props> = ({ action, label, onDone }) => {
       onDone(r);
     } catch (e) {
       setError(`${label}の保存先を設定できませんでした: ${e instanceof Error ? e.message : String(e)}`);
-    } finally {
-      setBusy(false);
     }
-  };
+  });
 
   return (
     <div>

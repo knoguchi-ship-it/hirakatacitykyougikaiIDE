@@ -1,7 +1,7 @@
 # 【5. データ・インターフェース定義書】
 
 枚方市介護支援専門員連絡協議会 会員システム
-版数: 2.4 ／ 初版: 2026-09-03 ／ 最終更新: 2026-12-19
+版数: 2.5 ／ 初版: 2026-09-03 ／ 最終更新: 2026-12-19
 
 > **本書の位置づけ**: **データ構造の規約と、内外のインターフェース契約**の正本。
 > 業務ルールは RD、技術構成は TRD、画面は UI/UX 定義書、作業範囲は SOW が正本であり、**本書には再掲しない**。
@@ -13,6 +13,7 @@
 
 | 版 | 日付 | 変更内容 |
 |---|---|---|
+| 2.5 | 2026-12-19 | §15.5 を新設: 公式 LINE の書き込みへの適用（`saveLinePostRequest` の新規・`transitionLinePostRequest`・`deleteLinePostRequest` は `operationId` 必須。下書きの編集・添付のアップロード・保存先の設定は対象外とその理由）（`docs/340` §8・段 3） |
 | 2.4 | 2026-12-19 | §15 を新設: 操作ID と操作記録（対象の操作・`operationId` の受け渡し・結果の照会・`T_操作記録`）。全機能の二重送信と応答の喪失を同じ形で扱う（TRD §3.3 W3・`docs/340` D1・D4）。**未実装** |
 | 2.3 | 2026-12-02 | §14 を新設: 研修の公開取消（取消用メールの送信・リンクでの取消）と外部申込者の確認待ちの回収の API 契約・列の追加予定。**未実装**（RD BR-23・BR-24・`docs/339`） |
 | 2.2 | 2026-12-01 | §5.7: 埋め込みが無いときの `getPublicTrainings` も研修の完成品を置く（応答は変えない・`docs/332` §14.12） |
@@ -419,7 +420,7 @@ Webhook URL は **この表・DB・API 応答・ログの対象外**であり、
 取消用のリンクと取消の確認の 2 種を足す。件名・本文は既存の研修受付メールと同じく設定から変えられる形にし、
 リンクの欠けた本文では送らない（認証コードのメールと同じ安全ガード）。受付メールの既定本文の「申込IDは取消の際に必要」は同時に直す。
 
-## 15. 操作ID と操作記録（2026-12-19・TRD §3.3 W3・`docs/340` D1・D4・**共通部品は実装済み（段 1）・各機能への適用は未**）
+## 15. 操作ID と操作記録（2026-12-19・TRD §3.3 W3・`docs/340` D1・D4・**共通部品は実装済み（段 1）・公式 LINE に適用済み（段 3・§15.5）・ほかの機能は未**）
 
 二重送信と「応答が届かなかった」を、全機能で同じ形で扱うための契約。会員種別の移行（`docs/316` §6）の形を全機能へ広げる。
 
@@ -451,3 +452,17 @@ Webhook URL は **この表・DB・API 応答・ログの対象外**であり、
 - 列の正本は `テーブル定義['T_操作記録']`（§7 の手順）。保持は **90 日**で、日次ジョブ `dailyWithdrawalPolicyTrigger` が物理削除する（`purgeExpiredOperationRecords_` → `takeRowsByMatch_`。実行日時が読めない行は消さない）
 - 部品: サーバーは `gas-src/06_core_operation.gs`（`normalizeOperationId_`・`runRecordedOperation_`・`getOperationResult_`・`operationActorOf_`）、画面は `src/shared/operationOutcome.ts`（`submitWithOutcomeCheck`・`createSubmitGuard`）と `src/shared/useSubmitGuard.ts`。照会の action は `getOperationResult`（3 境界）。検査: `npm run test:operation-record`・`test:operation-outcome`
 - 会員種別の移行は、今の `T_人物統合ログ` の完了記録を当面使い続ける（移すかは段 5 で決める）
+
+### 15.5 適用済みの action（公式 LINE・2026-12-19・`docs/340` §8）
+
+| action | `operationId` | 結果の要約（`結果JSON`） | 応答 `data` |
+|---|---|---|---|
+| `saveLinePostRequest`（`id` なし＝新規） | **必須** | `{ id, status }` | `{ item, id, status, operationId, alreadyApplied, notification? }`。`notification` は「投稿依頼をする」で新しく書いたときだけ |
+| `saveLinePostRequest`（`id` あり＝下書きの編集） | 使わない（1 行の上書き・§15.1 の対象外） | 記録しない | `{ item, id }` |
+| `transitionLinePostRequest` | **必須** | `{ id, status }` | `{ id, status, operationId, alreadyApplied, item?, notification? }`。同じ操作ID の 2 回目（`alreadyApplied: true`）は `item` と `notification` を返さず、通知メールも送らない |
+| `deleteLinePostRequest` | **必須** | `{ ok, id }` | `{ ok, id, operationId, alreadyApplied }` |
+| `uploadLinePostAttachment` | 使わない（DB に書かない。Drive のファイルと 1 回の書き込みにできない） | — | 今どおり |
+| `setupLinePostAssetsFolder` | 使わない（2 回押しても同じフォルダ・値が変わらなければ書かない） | — | 今どおり（§13） |
+
+- 3 本とも、表 `T_LINE投稿依頼` に定義の列が欠けている・同じ投稿依頼ID が 2 行ある・該当が無い・削除済み、のどれでも書かずに止める
+- 画面は通信が失敗したときだけ `getOperationResult` で照会し、見つかれば `結果JSON` で進める（新規の照会で戻ったときは `item` が無い。一覧を読み直して見せる）

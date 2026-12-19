@@ -1,4 +1,4 @@
-// BUILD_INPUT_SHA256: 249fdb6d9611073068ae45a68836ffb12bc2309a31618966c67c7b62e975d36e
+// BUILD_INPUT_SHA256: d1c9965c196cc0e54f22ef9d7bdcb71f62ba86009d5bdfbb7835f62222b45d29
 // gas-src/00_core_env.gs — 環境（本番かどうか）・DB の ID・設定のキー。
 // build はこのフォルダの .gs を名前順につなげてから 3 つの split を作る（scripts/lib/gas-source.mjs）。
 
@@ -2792,6 +2792,11 @@ function runRecordedOperation_(ctx, planFn) {
   }
   return { result: result, alreadyApplied: false, operationId: ctx.operationId };
 }
+
+/**
+ * 操作記録を付けない書き込みを 1 回の一括書き込みで書く（TRD §3.3 W2・データ・IF §15.1 の対象外の操作）。
+ * 1 行の上書き保存のように、2 回書いても結果が同じものに使う。結果が不明なら、送り直してよいことを伝えて止める。
+ */
 
 // 実行者: サーバーが確かめた本人だけを使う（payload の申告は信じない）。
 // 管理はログインID、会員は職員ID（事業所の職員）か会員ID、公開は空
@@ -7813,6 +7818,29 @@ var LINE_POST_ATTACHMENT_KIND_PDF = 'PDF';
 
 
 
+// ── 2026-12-19 書き込みの原則（TRD §3.3 W1〜W8・データ・IF §15.5・docs/340 §8 段 3）──────────────
+// - 新規・状態の変更・削除は操作ID 必須。本体の行と操作記録を 1 回の一括書き込みで書く（runRecordedOperation_）
+// - 下書きの編集は 1 行の上書きで、記録を付けず差分セルだけを 1 回で書く（commitUnrecordedWrite_）
+// - 表は 1 回だけ読む。列が欠けている・同じ ID が 2 行・該当なし・削除済みは、1 セルも書かずに止める
+// - 通知メールは書き込みが済んでから送る（鍵は使わない・同時編集は後勝ち・W7）。応答は書いた行から作り、読み直さない
+var LINE_POST_TABLE_ = 'T_LINE投稿依頼';
+
+// データの異常（列の欠け・ID の重複）は要確認通知に出してから止める（W6）。通常の入力の誤りは通知しない
+
+
+// 表を 1 回だけ読み、行番号と元の値を持った行の一覧を返す（W8）
+
+// 対象の行を 1 つに決める。見つからない・2 行ある・削除済みなら止める（W1）
+
+// 行の更新を書き込み計画に予約する（差分セルだけ）。書いた後の行（オブジェクト）を返す
+
+
+// 入力の確認（DB を読む前に済ませられるもの・W1）
+
+
+// 下書きの編集（作成中の 1 行の上書き・操作記録なし・データ・IF §15.1 の対象外）
+
+// 新規作成（行を足す操作・操作ID 必須）。v376.45: submitRequest=true なら即「投稿依頼中(REQUESTED)」で作成し通知。
 
 
 // v376.45: 投稿依頼登録の通知メール（saveLinePostRequest_ の submitRequest と transition 'request' で共用）。
@@ -7820,7 +7848,9 @@ var LINE_POST_ATTACHMENT_KIND_PDF = 'PDF';
 // 依頼者は担当者に伝わったと思い込んだ。呼び出し元は戻り値を画面へ返す（linePostNotifyOutcome_）。
 
 
+// 状態の変更（依頼・投稿済み・取り下げ）。状態を進める操作なので操作ID 必須（データ・IF §15.5）
 
+// 削除（論理削除）。状態を進める操作なので操作ID 必須（データ・IF §15.5）
 // gas-src/62_roster_designer.gs — 名簿出力のテンプレート。
 // build はこのフォルダの .gs を名前順につなげてから 3 つの split を作る（scripts/lib/gas-source.mjs）。
 

@@ -112,6 +112,21 @@ function runRecordedOperation_(ctx, planFn) {
   return { result: result, alreadyApplied: false, operationId: ctx.operationId };
 }
 
+/**
+ * 操作記録を付けない書き込みを 1 回の一括書き込みで書く（TRD §3.3 W2・データ・IF §15.1 の対象外の操作）。
+ * 1 行の上書き保存のように、2 回書いても結果が同じものに使う。結果が不明なら、送り直してよいことを伝えて止める。
+ */
+function commitUnrecordedWrite_(tx) {
+  var commit = txCommit_(tx);
+  if (commit.status === 'NOT_APPLIED') {
+    throw new Error('反映できませんでした。データは変わっていません。時間をおいて、もう一度お試しください。');
+  }
+  if (commit.status !== 'APPLIED') {
+    throw new Error('保存できたかを確認できませんでした。画面を開き直して内容を確かめてから、必要な場合だけもう一度保存してください。');
+  }
+  return commit;
+}
+
 // 実行者: サーバーが確かめた本人だけを使う（payload の申告は信じない）。
 // 管理はログインID、会員は職員ID（事業所の職員）か会員ID、公開は空
 function operationActorOf_(parsedPayload) {

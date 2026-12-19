@@ -1,4 +1,4 @@
-// BUILD_INPUT_SHA256: 2f8285a60284d44bcb74552621ef88865846995f8e5441d183366012252a7e71
+// BUILD_INPUT_SHA256: a3597ce6abc29557fe61780746eec83068c6a353686f9904d0cc258a8b5055f6
 // gas-src/00_core_env.gs — 環境（本番かどうか）・DB の ID・設定のキー。
 // build はこのフォルダの .gs を名前順につなげてから 3 つの split を作る（scripts/lib/gas-source.mjs）。
 
@@ -2384,30 +2384,6 @@ function getLastRowsAsObjects_(ss, sheetName, count) {
 /**
  * keyColumn が keyValue と一致する行の指定フィールドを更新する。
  */
-function updateRowByKey_(sheet, cols, keyColumn, keyValue, updates) {
-  if (sheet.getLastRow() < 2) return;
-  var headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
-  var colIndex = {};
-  for (var i = 0; i < headers.length; i += 1) {
-    colIndex[headers[i]] = i;
-  }
-  var keyIdx = colIndex[keyColumn];
-  if (keyIdx == null) return;
-  var data = sheet.getRange(2, 1, sheet.getLastRow() - 1, sheet.getLastColumn()).getValues();
-  for (var r = 0; r < data.length; r += 1) {
-    if (String(data[r][keyIdx] || '') === String(keyValue)) {
-      var updateKeys = Object.keys(updates);
-      for (var k = 0; k < updateKeys.length; k += 1) {
-        var col = updateKeys[k];
-        var idx = colIndex[col];
-        if (idx != null) {
-          sheet.getRange(r + 2, idx + 1).setValue(updates[col]);
-        }
-      }
-      return;
-    }
-  }
-}
 // gas-src/03_core_snapshot.gs — 完成品の置き場（スナップショット）。
 // build はこのフォルダの .gs を名前順につなげてから 3 つの split を作る（scripts/lib/gas-source.mjs）。
 
@@ -3947,6 +3923,21 @@ function runRecordedOperation_(ctx, planFn) {
     throw new Error('結果を確認できませんでした（操作ID: ' + ctx.operationId + '）。画面を開き直して状態を確かめてから、必要な場合だけもう一度お試しください。');
   }
   return { result: result, alreadyApplied: false, operationId: ctx.operationId };
+}
+
+/**
+ * 操作記録を付けない書き込みを 1 回の一括書き込みで書く（TRD §3.3 W2・データ・IF §15.1 の対象外の操作）。
+ * 1 行の上書き保存のように、2 回書いても結果が同じものに使う。結果が不明なら、送り直してよいことを伝えて止める。
+ */
+function commitUnrecordedWrite_(tx) {
+  var commit = txCommit_(tx);
+  if (commit.status === 'NOT_APPLIED') {
+    throw new Error('反映できませんでした。データは変わっていません。時間をおいて、もう一度お試しください。');
+  }
+  if (commit.status !== 'APPLIED') {
+    throw new Error('保存できたかを確認できませんでした。画面を開き直して内容を確かめてから、必要な場合だけもう一度保存してください。');
+  }
+  return commit;
 }
 
 // 実行者: サーバーが確かめた本人だけを使う（payload の申告は信じない）。
@@ -18398,14 +18389,73 @@ function getLinePostRequest_(payload) {
   throw new Error('投稿依頼が見つかりません。');
 }
 
-function saveLinePostRequest_(payload) {
-  var p = payload || {};
-  var session = p.__adminSession || null;
-  var caller = String((session && session.loginId) || Session.getActiveUser().getEmail() || '').toLowerCase();
-  var callerName = String((session && session.displayName) || '');
-  var canManage = lineCanManage_(session);
-  var ss = getOrCreateDatabase_();
-  ensureLinePostRequestSheet_(ss);
+// ── 2026-12-19 書き込みの原則（TRD §3.3 W1〜W8・データ・IF §15.5・docs/340 §8 段 3）──────────────
+// - 新規・状態の変更・削除は操作ID 必須。本体の行と操作記録を 1 回の一括書き込みで書く（runRecordedOperation_）
+// - 下書きの編集は 1 行の上書きで、記録を付けず差分セルだけを 1 回で書く（commitUnrecordedWrite_）
+// - 表は 1 回だけ読む。列が欠けている・同じ ID が 2 行・該当なし・削除済みは、1 セルも書かずに止める
+// - 通知メールは書き込みが済んでから送る（鍵は使わない・同時編集は後勝ち・W7）。応答は書いた行から作り、読み直さない
+var LINE_POST_TABLE_ = 'T_LINE投稿依頼';
+
+// データの異常（列の欠け・ID の重複）は要確認通知に出してから止める（W6）。通常の入力の誤りは通知しない
+function failLinePostAnomaly_(ss, message) {
+  notifyMembershipChatSafely_(ss, 'ANOMALY', {
+    '手続種別': '公式LINE投稿依頼',
+    '異常内容': message + ' 管理者がデータ構造を確認してください。',
+  });
+  throw new Error(message + ' 管理者に連絡してください（データは変わっていません）。');
+}
+
+function assertLinePostColumns_(ss, headers) {
+  var defined = テーブル定義[LINE_POST_TABLE_];
+  var missing = [];
+  for (var i = 0; i < defined.length; i += 1) {
+    if (headers.indexOf(defined[i]) < 0) missing.push(defined[i]);
+  }
+  if (missing.length) failLinePostAnomaly_(ss, '表「' + LINE_POST_TABLE_ + '」に列「' + missing.join('」「') + '」がありません。');
+}
+
+// 表を 1 回だけ読み、行番号と元の値を持った行の一覧を返す（W8）
+function readLinePostTable_(ss) {
+  var sheet = ensureLinePostRequestSheet_(ss);
+  var values = sheet.getRange(1, 1, Math.max(sheet.getLastRow(), 1), sheet.getLastColumn()).getValues();
+  var headers = (values[0] || []).map(String);
+  assertLinePostColumns_(ss, headers);
+  var rows = [];
+  for (var r = 1; r < values.length; r += 1) {
+    var obj = {};
+    for (var c = 0; c < headers.length; c += 1) obj[headers[c]] = values[r][c];
+    rows.push({ rowNumber: r + 1, values: values[r], obj: obj });
+  }
+  return { headers: headers, rows: rows };
+}
+
+// 対象の行を 1 つに決める。見つからない・2 行ある・削除済みなら止める（W1）
+function findLinePostRow_(ss, table, id) {
+  var hit = null;
+  for (var i = 0; i < table.rows.length; i += 1) {
+    if (String(table.rows[i].obj['投稿依頼ID']) !== id) continue;
+    if (hit) failLinePostAnomaly_(ss, '投稿依頼ID「' + id + '」の行が 2 行あり、対象を一意に決められません。');
+    hit = table.rows[i];
+  }
+  if (!hit) throw new Error('投稿依頼が見つかりません。');
+  if (String(hit.obj['削除フラグ'] || '').toLowerCase() === 'true') throw new Error('削除済みの投稿依頼です。');
+  return hit;
+}
+
+// 行の更新を書き込み計画に予約する（差分セルだけ）。書いた後の行（オブジェクト）を返す
+function txUpdateLinePostRow_(tx, table, entry, updates) {
+  var merged = Object.assign({}, entry.obj, updates);
+  var newValues = table.headers.map(function(h) { return merged[h]; });
+  txUpdateRow_(tx, LINE_POST_TABLE_, entry.rowNumber, entry.values, newValues);
+  return merged;
+}
+
+function linePostOperationCtx_(ss, p, actionName, operationId) {
+  return { ss: ss, operationId: operationId, actionName: actionName, boundary: APP_SECURITY_BOUNDARY, actorId: operationActorOf_(p) };
+}
+
+// 入力の確認（DB を読む前に済ませられるもの・W1）
+function validateLinePostInput_(p) {
   var text = String(p.text || '');
   if (!text) throw new Error('テキストを入力してください。');
   if (text.length > LINE_POST_TEXT_MAX) throw new Error('テキストは' + LINE_POST_TEXT_MAX + '文字以内で入力してください。');
@@ -18424,59 +18474,75 @@ function saveLinePostRequest_(payload) {
   if (targetType === LINE_POST_TARGET_TRAINING && !targetId) {
     throw new Error('対象種別が研修の場合は対象ID（研修ID）が必要です。');
   }
-  var now = new Date().toISOString();
+  return { text: text, trainingApplyUrl: trainingApplyUrl, targetType: targetType, targetId: targetId };
+}
+
+function saveLinePostRequest_(payload) {
+  var p = payload || {};
+  var session = p.__adminSession || null;
+  var caller = String((session && session.loginId) || Session.getActiveUser().getEmail() || '').toLowerCase();
+  var input = validateLinePostInput_(p);
   var id = String(p.id || '').trim();
-  var sheet = ss.getSheetByName('T_LINE投稿依頼');
-  if (id) {
-    // 既存更新（DRAFT のみ編集可）
-    var rows = getRowsAsObjects_(ss, 'T_LINE投稿依頼');
-    var foundIndex = -1;
-    for (var i = 0; i < rows.length; i++) {
-      if (String(rows[i]['投稿依頼ID']) === id) { foundIndex = i; break; }
-    }
-    if (foundIndex < 0) throw new Error('編集対象の投稿依頼が見つかりません。');
-    // v376.45: 管理権限が無ければ自分の依頼のみ編集可（IDOR 防止）
-    if (!canManage && String(rows[foundIndex]['作成者メール'] || '').toLowerCase() !== caller) {
-      throw new Error('この投稿依頼を編集する権限がありません。');
-    }
-    if (String(rows[foundIndex]['ステータス']) !== LINE_POST_STATUS_DRAFT) {
-      throw new Error('作成中（DRAFT）の投稿依頼のみ編集できます。先に「取り下げ」を実行してください。');
-    }
-    var existing = rows[foundIndex];
-    var updates = Object.assign({}, existing, {
-      'テキスト': text,
-      '研修申込リンク': trainingApplyUrl,
-      '添付ファイルURL': String(p.attachmentUrl || existing['添付ファイルURL'] || ''),
-      '添付ファイル種別': String(p.attachmentKind || existing['添付ファイル種別'] || ''),
-      '添付ファイル名': String(p.attachmentName || existing['添付ファイル名'] || ''),
-      '対象種別': targetType,
-      '対象ID': targetId,
-      '更新日時': now,
-      '備考': String(p.memo || ''),
-    });
-    // 添付削除リクエスト（明示 null）
-    if (p.clearAttachment === true) {
-      updates['添付ファイルURL'] = '';
-      updates['添付ファイル種別'] = '';
-      updates['添付ファイル名'] = '';
-    }
-    var saveSheet = ss.getSheetByName('T_LINE投稿依頼');
-    updateRowByKey_(saveSheet, テーブル定義['T_LINE投稿依頼'], '投稿依頼ID', id, updates);
-    return getLinePostRequest_({ id: id });
-  } else {
-    // 新規作成。v376.45: submitRequest=true なら即「投稿依頼中(REQUESTED)」で作成し通知。
-    var newId = Utilities.getUuid();
-    var doSubmit = p.submitRequest === true;
-    var newRow = {
-      '投稿依頼ID': newId,
+  var ss = getOrCreateDatabase_();
+  if (id) return updateLinePostDraft_(ss, p, id, caller, lineCanManage_(session), input);
+  return createLinePostRequest_(ss, p, caller, String((session && session.displayName) || ''), input);
+}
+
+// 下書きの編集（作成中の 1 行の上書き・操作記録なし・データ・IF §15.1 の対象外）
+function updateLinePostDraft_(ss, p, id, caller, canManage, input) {
+  var table = readLinePostTable_(ss);
+  var entry = findLinePostRow_(ss, table, id);
+  var existing = entry.obj;
+  // v376.45: 管理権限が無ければ自分の依頼のみ編集可（IDOR 防止）
+  if (!canManage && String(existing['作成者メール'] || '').toLowerCase() !== caller) {
+    throw new Error('この投稿依頼を編集する権限がありません。');
+  }
+  if (String(existing['ステータス']) !== LINE_POST_STATUS_DRAFT) {
+    throw new Error('作成中（DRAFT）の投稿依頼のみ編集できます。先に「取り下げ」を実行してください。');
+  }
+  var updates = {
+    'テキスト': input.text,
+    '研修申込リンク': input.trainingApplyUrl,
+    '添付ファイルURL': String(p.attachmentUrl || existing['添付ファイルURL'] || ''),
+    '添付ファイル種別': String(p.attachmentKind || existing['添付ファイル種別'] || ''),
+    '添付ファイル名': String(p.attachmentName || existing['添付ファイル名'] || ''),
+    '対象種別': input.targetType,
+    '対象ID': input.targetId,
+    '更新日時': new Date().toISOString(),
+    '備考': String(p.memo || ''),
+  };
+  // 添付削除リクエスト（明示 true）
+  if (p.clearAttachment === true) {
+    updates['添付ファイルURL'] = '';
+    updates['添付ファイル種別'] = '';
+    updates['添付ファイル名'] = '';
+  }
+  var tx = createSheetWriteTx_(ss);
+  var merged = txUpdateLinePostRow_(tx, table, entry, updates);
+  commitUnrecordedWrite_(tx);
+  return { item: rowToLinePostRequest_(merged), id: id };
+}
+
+// 新規作成（行を足す操作・操作ID 必須）。v376.45: submitRequest=true なら即「投稿依頼中(REQUESTED)」で作成し通知。
+function createLinePostRequest_(ss, p, caller, callerName, input) {
+  var operationId = normalizeOperationId_(p.operationId);
+  var ctx = linePostOperationCtx_(ss, p, 'saveLinePostRequest', operationId);
+  var doSubmit = p.submitRequest === true;
+  var newRow = null;
+  var outcome = runRecordedOperation_(ctx, function(tx) {
+    ensureLinePostRequestSheet_(ss);
+    assertLinePostColumns_(ss, txHeaders_(tx, LINE_POST_TABLE_));
+    var now = new Date().toISOString();
+    newRow = {
+      '投稿依頼ID': Utilities.getUuid(),
       'ステータス': doSubmit ? LINE_POST_STATUS_REQUESTED : LINE_POST_STATUS_DRAFT,
-      'テキスト': text,
-      '研修申込リンク': trainingApplyUrl,
+      'テキスト': input.text,
+      '研修申込リンク': input.trainingApplyUrl,
       '添付ファイルURL': String(p.attachmentUrl || ''),
       '添付ファイル種別': String(p.attachmentKind || ''),
       '添付ファイル名': String(p.attachmentName || ''),
-      '対象種別': targetType,
-      '対象ID': targetId,
+      '対象種別': input.targetType,
+      '対象ID': input.targetId,
       '作成者メール': caller,
       '作成日時': now,
       '更新日時': now,
@@ -18488,11 +18554,15 @@ function saveLinePostRequest_(payload) {
       '作成者名': callerName,
       '投稿マーク者名': '',
     };
-    appendRowsByHeaders_(ss, 'T_LINE投稿依頼', [newRow]);
-    var saved = getLinePostRequest_({ id: newId });
-    if (doSubmit) saved.notification = linePostNotifyOutcome_(ss, newId, newRow, caller);
-    return saved;
-  }
+    txAppend_(tx, LINE_POST_TABLE_, newRow);
+    return { id: newRow['投稿依頼ID'], status: newRow['ステータス'] };
+  });
+  var saved = { id: outcome.result.id, status: outcome.result.status, operationId: operationId, alreadyApplied: outcome.alreadyApplied };
+  if (outcome.alreadyApplied) return saved; // 2 回目: 書かない・通知しない（W3）
+  saved.item = rowToLinePostRequest_(newRow);
+  // W5: 通知は書き込みが済んでから
+  if (doSubmit) saved.notification = linePostNotifyOutcome_(ss, newRow['投稿依頼ID'], newRow, caller);
+  return saved;
 }
 
 function uploadLinePostAttachment_(payload) {
@@ -18555,6 +18625,7 @@ function linePostNotifyOutcome_(ss, id, row, caller) {
   }
 }
 
+// 状態の変更（依頼・投稿済み・取り下げ）。状態を進める操作なので操作ID 必須（データ・IF §15.5）
 function transitionLinePostRequest_(payload) {
   var p = payload || {};
   var id = String(p.id || '').trim();
@@ -18562,82 +18633,86 @@ function transitionLinePostRequest_(payload) {
   // パラメータ名は `transAction` を使用（payload.action は外部 API 名で固定のため受信側のみ別名）
   var transAction = String(p.action || '').trim(); // 'request' / 'post' / 'withdraw'
   if (!id) throw new Error('投稿依頼IDが必要です。');
+  if (transAction !== 'request' && transAction !== 'post' && transAction !== 'withdraw') {
+    throw new Error('不正な遷移アクションです。');
+  }
+  var operationId = normalizeOperationId_(p.operationId);
   var session = p.__adminSession || null;
   var caller = String((session && session.loginId) || Session.getActiveUser().getEmail() || '').toLowerCase();
   var callerName = String((session && session.displayName) || '');
   var canManage = lineCanManage_(session);
   var ss = getOrCreateDatabase_();
-  ensureLinePostRequestSheet_(ss);
-  var rows = getRowsAsObjects_(ss, 'T_LINE投稿依頼');
-  var found = null;
-  for (var i = 0; i < rows.length; i++) {
-    if (String(rows[i]['投稿依頼ID']) === id) { found = rows[i]; break; }
-  }
-  if (!found) throw new Error('投稿依頼が見つかりません。');
-  var isOwner = String(found['作成者メール'] || '').toLowerCase() === caller;
-  // v376.45: post（投稿済みマーク）は管理権限のみ。request/withdraw は所有者 or 管理権限。
-  if (transAction === 'post') {
-    if (!canManage) throw new Error('「投稿済み」にする権限がありません（LINE投稿 管理権限が必要です）。');
-  } else if (transAction === 'request' || transAction === 'withdraw') {
-    if (!canManage && !isOwner) throw new Error('この投稿依頼を操作する権限がありません。');
-  }
-  var now = new Date().toISOString();
-  var currentStatus = String(found['ステータス']);
-  var updates = { '更新日時': now };
-  if (transAction === 'request') {
-    if (currentStatus !== LINE_POST_STATUS_DRAFT) {
-      throw new Error('作成中（DRAFT）の投稿依頼のみ依頼へ移行できます。');
+  var before = null;
+  var after = null;
+  var outcome = runRecordedOperation_(linePostOperationCtx_(ss, p, 'transitionLinePostRequest', operationId), function(tx) {
+    var table = readLinePostTable_(ss);
+    var entry = findLinePostRow_(ss, table, id);
+    var found = entry.obj;
+    var isOwner = String(found['作成者メール'] || '').toLowerCase() === caller;
+    // v376.45: post（投稿済みマーク）は管理権限のみ。request/withdraw は所有者 or 管理権限。
+    if (transAction === 'post') {
+      if (!canManage) throw new Error('「投稿済み」にする権限がありません（LINE投稿 管理権限が必要です）。');
+    } else if (!canManage && !isOwner) {
+      throw new Error('この投稿依頼を操作する権限がありません。');
     }
-    updates['ステータス'] = LINE_POST_STATUS_REQUESTED;
-    updates['投稿依頼日時'] = now;
-  } else if (transAction === 'post') {
-    if (currentStatus !== LINE_POST_STATUS_REQUESTED) {
-      throw new Error('投稿依頼中（REQUESTED）の依頼のみ「投稿済み」に移行できます。');
+    var now = new Date().toISOString();
+    var currentStatus = String(found['ステータス']);
+    var updates = { '更新日時': now };
+    if (transAction === 'request') {
+      if (currentStatus !== LINE_POST_STATUS_DRAFT) {
+        throw new Error('作成中（DRAFT）の投稿依頼のみ依頼へ移行できます。');
+      }
+      updates['ステータス'] = LINE_POST_STATUS_REQUESTED;
+      updates['投稿依頼日時'] = now;
+    } else if (transAction === 'post') {
+      if (currentStatus !== LINE_POST_STATUS_REQUESTED) {
+        throw new Error('投稿依頼中（REQUESTED）の依頼のみ「投稿済み」に移行できます。');
+      }
+      updates['ステータス'] = LINE_POST_STATUS_POSTED;
+      updates['投稿日時'] = now;
+      updates['投稿マーク者メール'] = caller;
+      updates['投稿マーク者名'] = callerName;
+    } else {
+      if (currentStatus === LINE_POST_STATUS_POSTED) {
+        throw new Error('投稿済みの依頼は取下げできません。');
+      }
+      updates['ステータス'] = LINE_POST_STATUS_DRAFT;
+      updates['投稿依頼日時'] = '';
     }
-    updates['ステータス'] = LINE_POST_STATUS_POSTED;
-    updates['投稿日時'] = now;
-    updates['投稿マーク者メール'] = caller;
-    updates['投稿マーク者名'] = callerName;
-  } else if (transAction === 'withdraw') {
-    if (currentStatus === LINE_POST_STATUS_POSTED) {
-      throw new Error('投稿済みの依頼は取下げできません。');
-    }
-    updates['ステータス'] = LINE_POST_STATUS_DRAFT;
-    updates['投稿依頼日時'] = '';
-  } else {
-    throw new Error('不正な遷移アクションです。');
-  }
-  var transSheet = ss.getSheetByName('T_LINE投稿依頼');
-  updateRowByKey_(transSheet, テーブル定義['T_LINE投稿依頼'], '投稿依頼ID', id, updates);
-  var transitioned = getLinePostRequest_({ id: id });
-  // docs/307 S44: 通知は状態を保存してから送る（以前は先に送り、保存に失敗しても通知だけ届いた）
-  if (transAction === 'request') transitioned.notification = linePostNotifyOutcome_(ss, id, found, caller);
+    before = found;
+    after = txUpdateLinePostRow_(tx, table, entry, updates);
+    return { id: id, status: updates['ステータス'] };
+  });
+  var transitioned = { id: id, status: outcome.result.status, operationId: operationId, alreadyApplied: outcome.alreadyApplied };
+  if (outcome.alreadyApplied) return transitioned; // 2 回目: 書かない・通知しない（W3）
+  transitioned.item = rowToLinePostRequest_(after);
+  // docs/307 S44・W5: 通知は状態を保存してから送る（以前は先に送り、保存に失敗しても通知だけ届いた）
+  if (transAction === 'request') transitioned.notification = linePostNotifyOutcome_(ss, id, before, caller);
   return transitioned;
 }
 
+// 削除（論理削除）。状態を進める操作なので操作ID 必須（データ・IF §15.5）
 function deleteLinePostRequest_(payload) {
   var p = payload || {};
   var id = String(p.id || '').trim();
   if (!id) throw new Error('投稿依頼IDが必要です。');
-  var ss = getOrCreateDatabase_();
-  ensureLinePostRequestSheet_(ss);
-  // v376.45: 管理権限が無ければ自分の依頼のみ削除可
+  var operationId = normalizeOperationId_(p.operationId);
   var session = p.__adminSession || null;
-  if (session && !lineCanManage_(session)) {
-    var callerEmail = String(session.loginId || '').toLowerCase();
-    var rows = getRowsAsObjects_(ss, 'T_LINE投稿依頼');
-    var owns = false;
-    for (var i = 0; i < rows.length; i++) {
-      if (String(rows[i]['投稿依頼ID']) === id) { owns = String(rows[i]['作成者メール'] || '').toLowerCase() === callerEmail; break; }
+  var ss = getOrCreateDatabase_();
+  var outcome = runRecordedOperation_(linePostOperationCtx_(ss, p, 'deleteLinePostRequest', operationId), function(tx) {
+    var table = readLinePostTable_(ss);
+    var entry = findLinePostRow_(ss, table, id);
+    // v376.45: 管理権限が無ければ自分の依頼のみ削除可
+    if (!lineCanManage_(session)) {
+      var callerEmail = String((session && session.loginId) || '').toLowerCase();
+      if (String(entry.obj['作成者メール'] || '').toLowerCase() !== callerEmail) {
+        throw new Error('この投稿依頼を削除する権限がありません。');
+      }
     }
-    if (!owns) throw new Error('この投稿依頼を削除する権限がありません。');
-  }
-  var delSheet = ss.getSheetByName('T_LINE投稿依頼');
-  updateRowByKey_(delSheet, テーブル定義['T_LINE投稿依頼'], '投稿依頼ID', id, {
-    '削除フラグ': 'true',
-    '更新日時': new Date().toISOString(),
+    txUpdateLinePostRow_(tx, table, entry, { '削除フラグ': 'true', '更新日時': new Date().toISOString() });
+    return { ok: true, id: id };
   });
-  return { ok: true, id: id };
+  return { ok: true, id: id, operationId: operationId, alreadyApplied: outcome.alreadyApplied };
 }
 // gas-src/62_roster_designer.gs — 名簿出力のテンプレート。
 // build はこのフォルダの .gs を名前順につなげてから 3 つの split を作る（scripts/lib/gas-source.mjs）。

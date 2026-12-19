@@ -6,6 +6,8 @@ import { buildPublicTrainingApplyUrl } from '../config/publicPortal';
 import { useRevealOnChange } from '../shared/useRevealOnChange';
 import { formatTrainingDateJa } from '../shared/trainingDate.mjs';
 import { linePostNotNotifiedMessage } from '../shared/linePostNotice';
+import { useSubmitGuard } from '../shared/useSubmitGuard';
+import { newOperationId } from '../shared/operationOutcome';
 import DriveDownloadLink from './DriveDownloadLink';
 
 // v376.39: 公式LINE投稿依頼の編集モーダルを LinePostConsole から抽出し、
@@ -170,8 +172,13 @@ const TrainingPicker: React.FC<{
 const LinePostEditorModal: React.FC<LinePostEditorModalProps> = ({ api, trainings, initial, onClose, onSaved }) => {
   const [editing, setEditing] = useState<LinePostEditorForm>(() => ({ ...emptyLinePostForm(), ...initial }));
   const [editError, setEditError] = useState<string | null>(null);
-  const [saving, setSaving] = useState(false);
-  const [uploading, setUploading] = useState(false);
+  // 送信中（保存・添付のアップロード）は二重押しを同期的に止め、閉じる・キャンセル・入力欄も止める（UI/UX §7・TRD §3.3 W4）
+  const { busy, run } = useSubmitGuard();
+  const [busyKind, setBusyKind] = useState<'save' | 'upload' | null>(null);
+  const saving = busy && busyKind === 'save';
+  const uploading = busy && busyKind === 'upload';
+  // 新規の操作ID はモーダルを開いている間は同じ値を使う（送り直しで依頼が 2 件にならない・データ・IF §15.2）
+  const [createOperationId] = useState(() => newOperationId());
   const [dragOver, setDragOver] = useState(false);
   // エラーはモーダルの先頭、保存ボタンは下に固定。本文を下までスクロールした状態で失敗すると見えないため、出たら見える位置へ移す
   const editErrorRef = useRef<HTMLDivElement>(null);
@@ -201,19 +208,20 @@ const LinePostEditorModal: React.FC<LinePostEditorModalProps> = ({ api, training
   const remaining = LINE_POST_TEXT_MAX - charCount;
 
   const requestClose = () => {
-    if (!saving && !uploading) onClose();
+    if (!busy) onClose();
   };
 
   // v376.45: submit=true で新規を即「投稿依頼中」にする（既存編集時は submit 無効＝下書き更新のみ）。
-  const handleSave = async (submit: boolean) => {
+  const handleSave = (submit: boolean) => run(async () => {
     if (!editing.text.trim()) { showEditError('テキストを入力してください。'); return; }
     if (editing.text.length > LINE_POST_TEXT_MAX) { showEditError(`テキストは${LINE_POST_TEXT_MAX}文字以内で入力してください。`); return; }
     if (editing.targetType === 'TRAINING' && !editing.targetId) { showEditError('対象研修を選択してください。'); return; }
     if (submit && !editing.id && !window.confirm('この内容で投稿依頼をします。よろしいですか？')) return;
-    setSaving(true);
+    setBusyKind('save');
     setEditError(null);
     try {
       const res = await api.saveLinePostRequest({
+        operationId: editing.id ? undefined : createOperationId,
         id: editing.id || undefined,
         text: editing.text,
         trainingApplyUrl: editing.trainingApplyUrl,
@@ -232,16 +240,16 @@ const LinePostEditorModal: React.FC<LinePostEditorModalProps> = ({ api, training
     } catch (e) {
       showEditError(e instanceof Error ? e.message : '保存に失敗しました');
     } finally {
-      setSaving(false);
+      setBusyKind(null);
     }
-  };
+  });
 
-  const handleFile = async (file: File) => {
+  const handleFile = (file: File) => run(async () => {
     if (file.size > ATTACH_MAX_BYTES) { showEditError('ファイルサイズが上限（10MB）を超えています'); return; }
     const isImage = /^image\//.test(file.type);
     const isPdf = file.type === 'application/pdf';
     if (!isImage && !isPdf) { showEditError('画像（jpg/png/gif/webp）または PDF のみ添付可能です'); return; }
-    setUploading(true);
+    setBusyKind('upload');
     setEditError(null);
     try {
       const base64 = await new Promise<string>((resolve, reject) => {
@@ -265,9 +273,9 @@ const LinePostEditorModal: React.FC<LinePostEditorModalProps> = ({ api, training
     } catch (e) {
       showEditError(e instanceof Error ? e.message : 'アップロードに失敗しました');
     } finally {
-      setUploading(false);
+      setBusyKind(null);
     }
-  };
+  });
 
   return (
     <div
@@ -286,13 +294,15 @@ const LinePostEditorModal: React.FC<LinePostEditorModalProps> = ({ api, training
           <button
             type="button"
             onClick={requestClose}
+            disabled={busy}
             aria-label="閉じる"
-            className="rounded hover:bg-slate-100 p-2 min-h-[44px] min-w-[44px]"
+            className="rounded hover:bg-slate-100 p-2 min-h-[44px] min-w-[44px] disabled:opacity-50"
           >
             ✕
           </button>
         </div>
-        <div className="p-5 space-y-4">
+        {/* 送信中は入力欄・添付の操作をまとめて止める（UI/UX §7「送信中の操作」） */}
+        <fieldset disabled={busy} className="p-5 space-y-4 min-w-0">
           {editError && (
             <div ref={editErrorRef} tabIndex={-1} role="alert" className="rounded border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700 focus:outline-none">{editError}</div>
           )}
@@ -405,13 +415,13 @@ const LinePostEditorModal: React.FC<LinePostEditorModalProps> = ({ api, training
               </div>
             ) : (
               <div
-                onDragOver={(e) => { e.preventDefault(); if (!uploading) setDragOver(true); }}
-                onDragEnter={(e) => { e.preventDefault(); if (!uploading) setDragOver(true); }}
+                onDragOver={(e) => { e.preventDefault(); if (!busy) setDragOver(true); }}
+                onDragEnter={(e) => { e.preventDefault(); if (!busy) setDragOver(true); }}
                 onDragLeave={(e) => { e.preventDefault(); setDragOver(false); }}
                 onDrop={(e) => {
                   e.preventDefault();
                   setDragOver(false);
-                  if (uploading) return;
+                  if (busy) return;
                   const f = e.dataTransfer.files?.[0];
                   if (f) void handleFile(f);
                 }}
@@ -426,7 +436,7 @@ const LinePostEditorModal: React.FC<LinePostEditorModalProps> = ({ api, training
                     type="file"
                     accept="image/*,application/pdf"
                     onChange={(e) => { const f = e.target.files?.[0]; if (f) void handleFile(f); e.target.value = ''; }}
-                    disabled={uploading}
+                    disabled={busy}
                     className="sr-only"
                     aria-label="添付ファイルをアップロード"
                   />
@@ -461,20 +471,21 @@ const LinePostEditorModal: React.FC<LinePostEditorModalProps> = ({ api, training
               attachmentName={editing.attachmentName}
             />
           </div>
-        </div>
+        </fieldset>
 
         <div className="sticky bottom-0 bg-white border-t border-slate-200 px-5 py-3 flex justify-end gap-2">
           <button
             type="button"
             onClick={requestClose}
-            className="rounded border border-slate-300 bg-white px-4 py-2 text-sm text-slate-700 hover:bg-slate-50 min-h-[44px]"
+            disabled={busy}
+            className="rounded border border-slate-300 bg-white px-4 py-2 text-sm text-slate-700 hover:bg-slate-50 min-h-[44px] disabled:opacity-50"
           >
             キャンセル
           </button>
           <button
             type="button"
             onClick={() => handleSave(false)}
-            disabled={saving || uploading}
+            disabled={busy}
             className="rounded border border-slate-300 bg-white px-4 py-2 text-sm text-slate-700 hover:bg-slate-50 min-h-[44px] disabled:opacity-50"
           >
             {saving ? '保存中…' : '下書き保存'}
@@ -483,7 +494,7 @@ const LinePostEditorModal: React.FC<LinePostEditorModalProps> = ({ api, training
             <button
               type="button"
               onClick={() => handleSave(true)}
-              disabled={saving || uploading}
+              disabled={busy}
               className="rounded bg-primary-600 px-4 py-2 text-sm font-medium text-white hover:bg-primary-700 min-h-[44px] disabled:opacity-50"
             >
               {saving ? '保存中…' : '投稿依頼をする'}
