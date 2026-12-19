@@ -1,4 +1,4 @@
-// BUILD_INPUT_SHA256: 8a2941576e1b016b916d37a4a9aa2e36bfa5d02105b8cce4a5d0dd3db8048756
+// BUILD_INPUT_SHA256: 6d2df2828fcaab6c5648efc300e219dcb1bb3edcf8d8c2c817d0cda3392b095c
 // gas-src/00_core_env.gs — 環境（本番かどうか）・DB の ID・設定のキー。
 // build はこのフォルダの .gs を名前順につなげてから 3 つの split を作る（scripts/lib/gas-source.mjs）。
 
@@ -3901,7 +3901,10 @@ function confirmRecordAppliedViaApi_(ss, tableName, id) {
  * 戻り値: { result, alreadyApplied, operationId }
  */
 function runRecordedOperation_(ctx, planFn) {
+  // ctx.timing（任意）: 計測用に各段の終わりの時刻を入れる。結果には影響しない
+  var marks = ctx.timing || {};
   var previous = findOperationRecord_(ctx.ss, ctx.operationId);
+  marks.opRecordLookedUp = Date.now();
   if (previous) {
     // 同じ操作ID が別の操作・別の人・別の境界で届いた（画面の不具合か、使い回し）。記録を他人に見せない
     if (String(previous['action'] || '') !== ctx.actionName
@@ -3914,7 +3917,9 @@ function runRecordedOperation_(ctx, planFn) {
   var tx = createSheetWriteTx_(ctx.ss);
   var result = planFn(tx) || {};
   txRecordOperation_(tx, ctx, result);
+  marks.planned = Date.now();
   var commit = txCommit_(tx);
+  marks.commitCalled = Date.now();
   if (commit.status === 'UNKNOWN' && confirmRecordAppliedViaApi_(ctx.ss, OPERATION_RECORD_TABLE_, ctx.operationId) === 'APPLIED') {
     commit.status = 'APPLIED';
   }

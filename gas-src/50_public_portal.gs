@@ -863,7 +863,9 @@ function sendTrainingApplicationReceipt_(db, email, name, training, applyId) {
 }
 
 function applyTrainingExternal_(payload) {
+  var timing = { entered: Date.now(), evalToEntry: Date.now() - API_PROFILE_EVAL_STARTED_AT_MS_ };
   assertPublicPortalIntakeOpen_(getOrCreateDatabase_(), 'TRAINING');
+  timing.intakeChecked = Date.now();
   if (!payload) return JSON.stringify({ success: false, error: 'invalid_request' });
   // Honeypot チェック
   if (payload.honeypot) {
@@ -894,13 +896,14 @@ function applyTrainingExternal_(payload) {
     return JSON.stringify({ success: false, error: opErr.message });
   }
   consumePublicSubmissionQuota_('TRAINING', email);
+  timing.quota = Date.now();
 
   // 2026-12-19 docs/340 段 2（TRD §3.3 W1〜W8・データ・IF §15・BR-23 v2.8）:
   // 読むのは 1 回、書くのは 1 回の一括書き込み（外部申込者・申込・申込者数・操作記録をまとめて）。
   // 同じ操作ID の 2 回目は書かずに最初の申込ID を返す。受付メールとキャッシュの消去は鍵の外（W5）。
   // 以前は申込のたびに申込表の全行の区分の補正と、関係表の読み直しを
   // 3 回していた（ステージングで 12.2 秒）。補正は今の 3 経路が必ず区分を書くので、書き込みの途中では行わない。
-  var timing = { started: Date.now() };
+  timing.started = Date.now();
   var planned = null;
   var outcome;
   var lock = LockService.getScriptLock();
@@ -908,10 +911,11 @@ function applyTrainingExternal_(payload) {
   timing.locked = Date.now();
   try {
     var db = getOrCreateDatabase_();
+    timing.opened = Date.now();
     var snap = getRowsAsObjectsBatch_(db, TRAINING_APPLY_READ_TABLES_);
     timing.read = Date.now();
     outcome = runRecordedOperation_({
-      ss: db, operationId: operationId, actionName: 'applyTrainingExternal', boundary: 'public', actorId: '',
+      ss: db, operationId: operationId, actionName: 'applyTrainingExternal', boundary: 'public', actorId: '', timing: timing,
     }, function(tx) {
       planned = planExternalTrainingApplication_(tx, snap, {
         trainingId: trainingId, name: name, kana: furigana, email: email, phone: phone, officeName: office,
@@ -934,13 +938,24 @@ function applyTrainingExternal_(payload) {
   }
   clearAllDataCache_();
   clearAdminDashboardCache_();
+  timing.cacheCleared = Date.now();
   var confirmationMailSent = sendTrainingApplicationReceipt_(getOrCreateDatabase_(), email, name, planned.training, applyId);
   timing.mailed = Date.now();
-  console.log('[applyTrainingExternal] ms ' + JSON.stringify({
-    lockWait: timing.locked - timing.started, read: timing.read - timing.locked,
-    planAndCommit: timing.committed - timing.read, mail: timing.mailed - timing.committed, total: timing.mailed - timing.started,
-  }));
-  return JSON.stringify({ success: true, data: { applyId: applyId, confirmationMailSent: confirmationMailSent } });
+  var perf = {
+    evalToEntry: timing.evalToEntry, intakeCheck: timing.intakeChecked - timing.entered,
+    validateAndQuota: timing.quota - timing.intakeChecked, lockWait: timing.locked - timing.started,
+    openDb: timing.opened - timing.locked, read: timing.read - timing.opened,
+    opRecordLookup: timing.opRecordLookedUp - timing.read, plan: timing.planned - timing.opRecordLookedUp,
+    commit: timing.commitCalled - timing.planned, afterCommit: timing.committed - timing.commitCalled,
+    cacheClear: timing.cacheCleared - timing.committed,
+    mail: timing.mailed - timing.cacheCleared, total: timing.mailed - timing.entered,
+  };
+  console.log('[applyTrainingExternal] ms ' + JSON.stringify(perf));
+  var data = { applyId: applyId, confirmationMailSent: confirmationMailSent };
+  // 2026-12-19 計測（docs/340 段 2・D2 の判断材料）: 本番でないプロジェクトでだけ、内訳を応答に添える。
+  // 公開ポータルの実行ログは匿名の実行のため実行数の画面に出ない。値は所要時間（ミリ秒）だけ
+  if (!isProductionScript_()) data.stagingPerfMs = perf;
+  return JSON.stringify({ success: true, data: data });
 }
 
 

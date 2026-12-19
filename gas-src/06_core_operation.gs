@@ -86,7 +86,10 @@ function confirmRecordAppliedViaApi_(ss, tableName, id) {
  * 戻り値: { result, alreadyApplied, operationId }
  */
 function runRecordedOperation_(ctx, planFn) {
+  // ctx.timing（任意）: 計測用に各段の終わりの時刻を入れる。結果には影響しない
+  var marks = ctx.timing || {};
   var previous = findOperationRecord_(ctx.ss, ctx.operationId);
+  marks.opRecordLookedUp = Date.now();
   if (previous) {
     // 同じ操作ID が別の操作・別の人・別の境界で届いた（画面の不具合か、使い回し）。記録を他人に見せない
     if (String(previous['action'] || '') !== ctx.actionName
@@ -99,7 +102,9 @@ function runRecordedOperation_(ctx, planFn) {
   var tx = createSheetWriteTx_(ctx.ss);
   var result = planFn(tx) || {};
   txRecordOperation_(tx, ctx, result);
+  marks.planned = Date.now();
   var commit = txCommit_(tx);
+  marks.commitCalled = Date.now();
   if (commit.status === 'UNKNOWN' && confirmRecordAppliedViaApi_(ctx.ss, OPERATION_RECORD_TABLE_, ctx.operationId) === 'APPLIED') {
     commit.status = 'APPLIED';
   }
