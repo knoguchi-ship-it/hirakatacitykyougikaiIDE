@@ -291,26 +291,27 @@ export interface ApiClient {
   updateOfficerRecord(payload: { officerId: string; roleCode?: string; appointedDate?: string; resignationDate?: string; note?: string }): Promise<{ updated: boolean; officerId: string }>;
   // v295: 振込口座管理（管理者用）
   getAdminBankAccount(payload: { memberId?: string; staffId?: string }): Promise<import('../shared/types').BankAccount | null>;
-  saveAdminBankAccount(payload: import('../shared/types').SaveBankAccountPayload): Promise<{ accountId: string }>;
-  deleteAdminBankAccount(payload: { memberId?: string; staffId?: string }): Promise<{ deleted: boolean }>;
+  // 2026-12-20 docs/340 §10・データ・IF §15.7: 振込口座・請求の書き込み 10 本は操作ID をつけて送る（送り直しは同じ ID を渡す）
+  saveAdminBankAccount(payload: import('../shared/types').SaveBankAccountPayload & RecordedWriteInput): Promise<BankAccountWriteResult>;
+  deleteAdminBankAccount(payload: { memberId?: string; staffId?: string } & RecordedWriteInput): Promise<{ deleted: boolean; accountId?: string } & RecordedWriteOutput>;
   // v295: 支払い履歴管理
   getPaymentHistory(payload?: { memberId?: string; staffId?: string }): Promise<import('../shared/types').PaymentRecord[]>;
   savePayment(payload: import('../shared/types').SavePaymentPayload): Promise<{ paymentId: string; totalAmount: number }>;
   deletePayment(payload: { paymentId: string }): Promise<{ deleted: boolean; paymentId: string }>;
   // v295: 会員自己サービス（役員のみ）— sessionToken は API クライアントが自動付与
   getMyOfficerStatus(): Promise<import('../shared/types').MemberOfficerStatus>;
-  saveMyBankAccount(payload: Omit<import('../shared/types').SaveBankAccountPayload, 'memberId'>): Promise<{ accountId: string }>;
+  saveMyBankAccount(payload: Omit<import('../shared/types').SaveBankAccountPayload, 'memberId'> & RecordedWriteInput): Promise<BankAccountWriteResult>;
   // v296: 請求（会員自己サービス）
   getMyClaims(): Promise<import('../shared/types').ClaimRecord[]>;
-  submitClaim(payload: import('../shared/types').SaveClaimPayload): Promise<{ claimId: string }>;
-  deleteMyClaim(payload: { claimId: string }): Promise<{ deleted: boolean; claimId: string }>;
-  uploadClaimAttachment(payload: { claimId?: string; base64: string; filename: string; mimeType: string }): Promise<import('../shared/types').ClaimAttachment>;
-  removeClaimAttachment(payload: { claimId: string; fileId: string }): Promise<{ removed: boolean; fileId: string }>;
+  submitClaim(payload: import('../shared/types').SaveClaimPayload & RecordedWriteInput): Promise<{ claimId: string; created?: boolean } & RecordedWriteOutput>;
+  deleteMyClaim(payload: { claimId: string } & RecordedWriteInput): Promise<{ deleted: boolean; claimId: string } & RecordedWriteOutput>;
+  uploadClaimAttachment(payload: { claimId?: string; base64: string; filename: string; mimeType: string } & RecordedWriteInput): Promise<ClaimAttachmentUploadResult>;
+  removeClaimAttachment(payload: { claimId: string; fileId: string } & RecordedWriteInput): Promise<{ removed: boolean; fileId: string; fileTrashFailed?: boolean } & RecordedWriteOutput>;
   // v296: 請求管理（管理者）
   getClaims(payload?: { status?: string; memberId?: string; staffId?: string }): Promise<import('../shared/types').ClaimRecord[]>;
-  approveClaim(payload: { claimId: string }): Promise<{ approved: boolean; claimId: string }>;
-  rejectClaim(payload: { claimId: string; reason: string }): Promise<{ rejected: boolean; claimId: string }>;
-  adminDeleteClaim(payload: { claimId: string }): Promise<{ deleted: boolean; claimId: string }>;
+  approveClaim(payload: { claimId: string } & RecordedWriteInput): Promise<{ approved: boolean; claimId: string } & RecordedWriteOutput>;
+  rejectClaim(payload: { claimId: string; reason: string } & RecordedWriteInput): Promise<{ rejected: boolean; claimId: string } & RecordedWriteOutput>;
+  adminDeleteClaim(payload: { claimId: string } & RecordedWriteInput): Promise<{ deleted: boolean; claimId: string } & RecordedWriteOutput>;
   // v309: 共有メモ（申し送りホワイトボード）
   getSharedMemo(key: string): Promise<SharedMemo>;
   saveSharedMemo(key: string, content: string, version: number): Promise<SharedMemoSaveResult>;
@@ -350,6 +351,19 @@ export interface ApiClient {
  * 公式LINE投稿依頼の保存・状態の変更の応答（データ・IF §15.5）。
  * 同じ操作ID の 2 回目（alreadyApplied）と、通信の失敗の後に照会で分かったとき（recovered）は item と notification が無い。
  */
+// 操作ID つきで送る書き込みの入出力（データ・IF §15.2・§15.7）。送り直しには同じ operationId を渡す
+export interface RecordedWriteInput {
+  operationId?: string;
+}
+export interface RecordedWriteOutput {
+  operationId?: string;
+  alreadyApplied?: boolean;
+  recovered?: boolean;
+}
+export type BankAccountWriteResult = { accountId: string; created?: boolean } & RecordedWriteOutput;
+// 添付のアップロードの結果。照会で戻ったとき（recovered）は記録にファイル名・URL が無いので、名前は選んだファイル、URL は空
+export type ClaimAttachmentUploadResult = import('../shared/types').ClaimAttachment & RecordedWriteOutput & { sharingFailed?: boolean };
+
 export interface LinePostWriteResult {
   id?: string;
   status?: LinePostStatus;
@@ -1008,6 +1022,15 @@ class GasApiClient implements ApiClient {
       lookup: (operationId) => this.callAction<OperationLookup<R>>('getOperationResult', { operationId }),
     });
   }
+  // 操作ID をつけて送り、通信が途切れたら送り直さずに照会する（データ・IF §15.2・§15.3）。
+  // payload.operationId があればそれを使う（送り直しで同じ ID）。会員の操作はセッションをつけて送り・照会する（同じ会員にだけ答える）
+  private submitRecordedWrite<P extends object, R extends object>(action: string, payload: P, withMemberSession: boolean): Promise<R> {
+    const session = withMemberSession ? this.memberSessionPayload() : {};
+    return submitWithOutcomeCheck<P & { operationId?: string }, R>(payload, {
+      send: (p) => this.callAction<R>(action, { ...p, ...session }),
+      lookup: (operationId) => this.callAction<OperationLookup<R>>('getOperationResult', { operationId, ...session }),
+    });
+  }
   addRosterEntry(payload: { trainingId: string; memberId?: string; staffId?: string; memo?: string }) {
     return this.submitRosterWrite<typeof payload, { ok: boolean; applyId?: string; error?: string; capacityExceeded?: boolean; capacity?: number; applicants?: number }>('addRosterEntry', payload);
   }
@@ -1308,12 +1331,12 @@ class GasApiClient implements ApiClient {
     return this.callAction('getAdminBankAccount', payload);
   }
 
-  async saveAdminBankAccount(payload: import('../shared/types').SaveBankAccountPayload): Promise<{ accountId: string }> {
-    return this.callAction('saveAdminBankAccount', payload);
+  async saveAdminBankAccount(payload: import('../shared/types').SaveBankAccountPayload & RecordedWriteInput): Promise<BankAccountWriteResult> {
+    return this.submitRecordedWrite('saveAdminBankAccount', payload, false);
   }
 
-  async deleteAdminBankAccount(payload: { memberId?: string; staffId?: string }): Promise<{ deleted: boolean }> {
-    return this.callAction('deleteAdminBankAccount', payload);
+  async deleteAdminBankAccount(payload: { memberId?: string; staffId?: string } & RecordedWriteInput): Promise<{ deleted: boolean; accountId?: string } & RecordedWriteOutput> {
+    return this.submitRecordedWrite('deleteAdminBankAccount', payload, false);
   }
 
   // ---- v295: 支払い履歴管理 ----
@@ -1349,20 +1372,33 @@ class GasApiClient implements ApiClient {
     return this.callAction('getMyClaims', this.memberSessionPayload());
   }
 
-  async submitClaim(payload: import('../shared/types').SaveClaimPayload): Promise<{ claimId: string }> {
-    return this.callAction('submitClaim', { ...payload, ...this.memberSessionPayload() });
+  async submitClaim(payload: import('../shared/types').SaveClaimPayload & RecordedWriteInput): Promise<{ claimId: string; created?: boolean } & RecordedWriteOutput> {
+    return this.submitRecordedWrite('submitClaim', payload, true);
   }
 
-  async deleteMyClaim(payload: { claimId: string }): Promise<{ deleted: boolean; claimId: string }> {
-    return this.callAction('deleteMyClaim', { ...payload, ...this.memberSessionPayload() });
+  async deleteMyClaim(payload: { claimId: string } & RecordedWriteInput): Promise<{ deleted: boolean; claimId: string } & RecordedWriteOutput> {
+    return this.submitRecordedWrite('deleteMyClaim', payload, true);
   }
 
-  async uploadClaimAttachment(payload: { claimId?: string; base64: string; filename: string; mimeType: string }): Promise<import('../shared/types').ClaimAttachment> {
-    return this.callAction('uploadClaimAttachment', { ...payload, ...this.memberSessionPayload() });
+  async uploadClaimAttachment(payload: { claimId?: string; base64: string; filename: string; mimeType: string } & RecordedWriteInput): Promise<ClaimAttachmentUploadResult> {
+    type Raw = Partial<import('../shared/types').ClaimAttachment> & RecordedWriteOutput & { sharingFailed?: boolean };
+    const raw = await this.submitRecordedWrite<typeof payload, Raw>('uploadClaimAttachment', payload, true);
+    // 照会で戻ったとき（記録にファイル名・URL が無い）は、選んだファイルの名前で表示し、リンクは一覧を読み直すまで開けない
+    return {
+      name: raw.name || payload.filename,
+      url: raw.url || '',
+      fileId: String(raw.fileId || ''),
+      mimeType: raw.mimeType || payload.mimeType,
+      uploadedAt: raw.uploadedAt || '',
+      operationId: raw.operationId,
+      alreadyApplied: raw.alreadyApplied,
+      recovered: raw.recovered,
+      sharingFailed: raw.sharingFailed,
+    };
   }
 
-  async removeClaimAttachment(payload: { claimId: string; fileId: string }): Promise<{ removed: boolean; fileId: string }> {
-    return this.callAction('removeClaimAttachment', { ...payload, ...this.memberSessionPayload() });
+  async removeClaimAttachment(payload: { claimId: string; fileId: string } & RecordedWriteInput): Promise<{ removed: boolean; fileId: string; fileTrashFailed?: boolean } & RecordedWriteOutput> {
+    return this.submitRecordedWrite('removeClaimAttachment', payload, true);
   }
 
   async getClaims(payload?: { status?: string; memberId?: string; staffId?: string }): Promise<import('../shared/types').ClaimRecord[]> {
@@ -1375,16 +1411,16 @@ class GasApiClient implements ApiClient {
     });
   }
 
-  async approveClaim(payload: { claimId: string }): Promise<{ approved: boolean; claimId: string }> {
-    return this.callAction('approveClaim', payload);
+  async approveClaim(payload: { claimId: string } & RecordedWriteInput): Promise<{ approved: boolean; claimId: string } & RecordedWriteOutput> {
+    return this.submitRecordedWrite('approveClaim', payload, false);
   }
 
-  async rejectClaim(payload: { claimId: string; reason: string }): Promise<{ rejected: boolean; claimId: string }> {
-    return this.callAction('rejectClaim', payload);
+  async rejectClaim(payload: { claimId: string; reason: string } & RecordedWriteInput): Promise<{ rejected: boolean; claimId: string } & RecordedWriteOutput> {
+    return this.submitRecordedWrite('rejectClaim', payload, false);
   }
 
-  async adminDeleteClaim(payload: { claimId: string }): Promise<{ deleted: boolean; claimId: string }> {
-    return this.callAction('adminDeleteClaim', payload);
+  async adminDeleteClaim(payload: { claimId: string } & RecordedWriteInput): Promise<{ deleted: boolean; claimId: string } & RecordedWriteOutput> {
+    return this.submitRecordedWrite('adminDeleteClaim', payload, false);
   }
 
   // v372: 名簿出力 Visual Template Designer
@@ -1471,8 +1507,8 @@ class GasApiClient implements ApiClient {
     return this.callAction('saveSharedMemo', { key, content, version });
   }
 
-  async saveMyBankAccount(payload: Omit<import('../shared/types').SaveBankAccountPayload, 'memberId'>): Promise<{ accountId: string }> {
-    return this.callAction('saveMyBankAccount', { ...payload, ...this.memberSessionPayload() });
+  async saveMyBankAccount(payload: Omit<import('../shared/types').SaveBankAccountPayload, 'memberId'> & RecordedWriteInput): Promise<BankAccountWriteResult> {
+    return this.submitRecordedWrite('saveMyBankAccount', payload, true);
   }
 }
 

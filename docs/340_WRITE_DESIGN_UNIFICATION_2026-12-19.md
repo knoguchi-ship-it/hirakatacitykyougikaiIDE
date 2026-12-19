@@ -1,7 +1,7 @@
 # 340. 書き込みの設計原則の統一（全機能）（2026-12-19）
 
 枚方市介護支援専門員連絡協議会 会員システム
-版数: 1.0 ／ 作成: 2026-12-19 ／ 状態: **設計・仕様書へ反映済み・D1〜D6 決定済み（2026-12-19 operator「推奨通り」）・E1〜E4 決定済み（同日 operator「推奨通り」）・段 1・段 3（公式 LINE）・段 4 の 1 回目（承認のメールの順番・却下・送信中の画面）〜6 回目（公開の受付 2 本・会員本人の退会申請と情報変更）はローカルで実装済み（未リリース）**
+版数: 1.0 ／ 作成: 2026-12-19 ／ 状態: **設計・仕様書へ反映済み・D1〜D6 決定済み（2026-12-19 operator「推奨通り」）・E1〜E4 決定済み（同日 operator「推奨通り」）・段 1・段 3（公式 LINE）・段 4 の 1 回目（承認のメールの順番・却下・送信中の画面）〜6 回目（公開の受付 2 本・会員本人の退会申請と情報変更）はローカルで実装済み（未リリース）・振込口座と請求の書き込み 10 本（§10・2026-12-20）もローカルで実装済み（未リリース）**
 
 > **本書の位置づけ**: 書き込みの設計原則を、公開ポータル・会員マイページ・管理画面の**全機能**で統一するための経緯・現状の事実・棚卸し・進め方。
 > **原則そのものの正本は TRD §3.3（W1〜W8）**、画面の送信中の扱いは UI/UX 定義書 §7「送信中の操作」。本書には原則の条文を再掲しない。
@@ -60,9 +60,9 @@ operator の指摘（2026-12-19）: **ここまで改修した機能と未改修
 | 研修（登録・ファイル・メール） | `saveTraining`・`softDeleteTraining`・`restoreTraining`・`uploadTrainingFile`・`regenerateThumbnailForTraining`・`setupTrainingFileFolder`・`sendTrainingReminder`・`sendTrainingMail`・`generateTrainingEmail` | 未 |
 | 公式 LINE | `saveLinePostRequest`・`uploadLinePostAttachment`・`transitionLinePostRequest`・`deleteLinePostRequest`・`setupLinePostAssetsFolder` | **済（段 3・2026-12-19・ローカル・未リリース）**。action ごとの判断は §8 |
 | 入会・変更申請 | 公開 `submitMemberApplication`・`submitPublicChangeRequest`・`sendPublicOtp`・`verifyPublicOtp`・`verifyMemberIdentityForPublic` ／ 管理 `approveAdminChangeRequest`・`rejectAdminChangeRequest` | **済（段 4・2026-12-19〜20・ローカル・未リリース）**: 承認・却下・公開の受付 2 本。OTP・本人確認の 3 本はシートに書かない（§9.1） |
-| 会員本人の操作 | 会員 `memberLogin`・`requestPasswordReset`・`completePasswordReset`・`changePassword`・`updateMemberSelf`・`withdrawSelf`・`cancelWithdrawalSelf`・`saveMyBankAccount`・`submitClaim`・`deleteMyClaim`・`uploadClaimAttachment`・`removeClaimAttachment` | 一部済（段 4 の 6 回目・2026-12-20・ローカル・未リリース）: `updateMemberSelf`・`withdrawSelf`。ログイン・パスワードの 4 本は対象外（§9.2）。残りは未 |
+| 会員本人の操作 | 会員 `memberLogin`・`requestPasswordReset`・`completePasswordReset`・`changePassword`・`updateMemberSelf`・`withdrawSelf`・`cancelWithdrawalSelf`・`saveMyBankAccount`・`submitClaim`・`deleteMyClaim`・`uploadClaimAttachment`・`removeClaimAttachment` | 一部済（段 4 の 6 回目・2026-12-20・ローカル・未リリース）: `updateMemberSelf`・`withdrawSelf`、振込口座・請求・添付の 5 本（§10）。ログイン・パスワードの 4 本は対象外（§9.2）。残りは未 |
 | 会員・職員の管理 | `updateMember`・`updateStaff`・`updatePersonsBatch`・`removeStaffFromOffice`・`withdrawMember`・`scheduleWithdrawMember`・`cancelScheduledWithdraw`・`executeDeleteMember`・`adminResetMemberPassword`・`adminUnlockMemberAccount`・`adminIssueMemberCredential` | 未 |
-| 年会費・請求・支払い | `saveAnnualFeeRecord`・`saveAnnualFeeRecordsBatch`・`savePayment`・`deletePayment`・`approveClaim`・`rejectClaim`・`adminDeleteClaim`・`saveAdminBankAccount`・`deleteAdminBankAccount` | 未 |
+| 年会費・請求・支払い | `saveAnnualFeeRecord`・`saveAnnualFeeRecordsBatch`・`savePayment`・`deletePayment`・`approveClaim`・`rejectClaim`・`adminDeleteClaim`・`saveAdminBankAccount`・`deleteAdminBankAccount` | 請求の承認・却下・削除と口座の保存・削除の 5 本は**済（2026-12-20・ローカル・未リリース・§10）**。年会費・支払いは未 |
 | 役員・組織 | `assignOfficer`・`resignOfficer`・`updateOfficerLinkage`・`updateOfficerRecord`・`saveOrganization`・`deleteOrganization`・`saveOfficerRole`・`deleteOfficerRole` | 未 |
 | メール | `sendBulkMemberMail`・`saveMailTemplate`・`deleteMailTemplate`・`saveBulkMailTemplate`・`deleteBulkMailTemplate`・`saveCredentialEmailTemplate`・`deleteCredentialEmailTemplate` | 未 |
 | 設定・権限・マスタ | `updateSystemSettings`・`saveScreenTextTemplate`・`deleteScreenTextTemplate`・`saveAdminPermission`・`deleteAdminPermission`・`saveRole`・`deleteRole`・`duplicateRole`・`savePaymentType`・`deletePaymentType`・`saveWorkCategory`・`deleteWorkCategory`・`saveRegulation`・`saveRegulationsBatch`・`deleteRegulation`・`saveSharedMemo` | 未 |
@@ -317,4 +317,72 @@ operator の指摘（2026-12-19）: **ここまで改修した機能と未改修
 - 会員本人の情報変更で、代表者・管理者が職員を退職（`LEFT`）にしても、その職員の認証アカウントは止めない（直す前も同じ。`syncBusinessStaffRows_` は認証に触らない）。管理画面の職員の保存（`updateStaff_`）は止める。そろえるかは operator の判断が要る
 - 会員本人の情報変更で `T_事業所職員` の日付の列（入会日・退会日）は、以前は行全体を書き戻していた。今は文字列（yyyy-MM-dd）とセルの日付を別の値として比べるので、送られた職員の行の日付のセルを同じ日付で書き直す（値は同じ・一括書き込みの決まり `docs/316` P5）
 - 書けた後の Chat は `notifyMembershipChatForMember_` が `T_会員` を読み直して会員名を作る。一括書き込みの後なので古い内容が見えうる（TRD §3.3 W2）が、使うのは名前と種別で、本人の情報変更では個人会員の氏名が変わりうる（通知の会員名が古いことがある。中身の確認には影響しない）
-- 残り: 会員本人の退会の取消（`cancelWithdrawalSelf`）・振込口座（`saveMyBankAccount`）・立替の請求（`submitClaim`・`deleteMyClaim`）（§9.2）。役員・請求の書き込みは別の担当が触っている（`gas-src/70_officers_claims.gs`）
+- 残り: 会員本人の退会の取消（`cancelWithdrawalSelf`）（§9.2）。振込口座・請求・添付は §10 で済。役員・請求の書き込みは別の担当が触っている（`gas-src/70_officers_claims.gs`）
+
+## 10. 振込口座・活動報告と経費請求の書き込み（2026-12-20・ローカル・未リリース）
+
+対象は `gas-src/70_officers_claims.gs` の書き込み 10 本（会員 `saveMyBankAccount`・`submitClaim`・`deleteMyClaim`・`uploadClaimAttachment`・`removeClaimAttachment`、管理 `saveAdminBankAccount`・`deleteAdminBankAccount`・`approveClaim`・`rejectClaim`・`adminDeleteClaim`）と、画面 `OfficerStatusCard.tsx`・`ClaimCard.tsx`・`ClaimManagementConsole.tsx`・`OfficerManagement.tsx`（口座）。
+§9.2 の「振込口座・立替の請求」の行と、§4 の「年会費・請求・支払い」のうち請求と口座の分（段 5 の一部。請求と口座は同じ書き込みの部品を使うので一緒に直した）。
+
+### 10.1 直す前の事実（コードを読んで確かめた）
+
+- 10 本とも鍵・操作ID・一括書き込みを使っていない。行の更新は行全体の `setValues`、行の追加は `appendRowsByHeaders_`。口座の保存は「その人の有効な口座が無ければ足す」ので、2 回届くと口座が 2 行になりうる（鍵が無い）
+- 請求の保存・取下げ・承認・却下・削除は、行に無い列（`請求状態`・`承認者メール` など）を黙って書かずに成功を返す（`row[undefined] = …`）。同じ請求ID が 2 行あっても最初の行だけを見る
+- 請求の保存は `T_役員` を 2 回全件読む（役員かの確認と、選べる活動部）
+- 添付のアップロードは、ファイルを Drive に作って**すぐ「リンクを知っている全員が見られる」にし**、それから請求の行に書く。行の書き込みが失敗すると、どこからも指されない公開のファイルが残る
+- 添付の削除は、**先に Drive のファイルをゴミ箱へ移し**、それから請求の行から外す。行の書き込みが失敗すると、行がゴミ箱のファイルを指したまま残る
+- メール・Chat・監査ログは 10 本とも出していない（書けた後に回すものはキャッシュの消去と Drive の操作だけ）
+- 画面: 送信中の判定は `useState`（再描画頼み）。請求の「キャンセル」・口座の「キャンセル」は送信中も押せる。請求の添付の追加・削除と保存は同時に押せる
+
+### 10.2 したこと
+
+| action | 操作ID（W3） | 一括書き込み（W2） | 外への作用（W5） | 画面（W4） |
+|---|---|---|---|---|
+| `saveMyBankAccount`・`saveAdminBankAccount` | **必須**。口座が無ければ行を足す（§15.1）。上書きのときも同じ経路で記録する（照会で結果を確かめられるように） | 口座の行（追加、または差分セル）と操作記録を 1 回で。結果の要約は `{ accountId, created }` だけ（**口座番号・金融機関・名義・備考を入れない**） | なし（今どおりキャッシュも消さない） | 会員: 口座のフォーム全体（入力欄・保存・キャンセル）を止める。管理: 保存・削除・キャンセルを止める |
+| `deleteAdminBankAccount` | **必須**（削除・状態を進める） | 削除フラグ・更新日時と操作記録を 1 回で。`{ deleted, accountId }` | なし | 同上 |
+| `submitClaim` | **必須**。新規は行を足す。申請中の編集も同じ経路で記録する | 請求の行（追加、または差分セル）と操作記録を 1 回で。`{ claimId, created }`（金額・内容・添付を入れない） | 書けた後・鍵の外でキャッシュの消去（今どおり） | 請求のフォーム全体（入力欄・添付の追加と削除・保存・キャンセル）と一覧の編集・取下げを止める |
+| `deleteMyClaim`・`adminDeleteClaim` | **必須**（取下げ・削除） | 削除フラグ・更新日時と操作記録を 1 回で。`{ deleted, claimId }` | 同上 | 会員: 同上。管理: 一覧の承認・却下・削除を止める |
+| `approveClaim`・`rejectClaim` | **必須**（状態を進める） | 請求の状態・承認者・承認日時・却下理由・更新日時と操作記録を 1 回で。`{ approved, claimId }`／`{ rejected, claimId }`（却下理由を入れない） | 同上 | 管理: 一覧の承認・却下・削除と却下のフォームを止める |
+| `uploadClaimAttachment` | **必須**（§9.2 では「当てない」としていたのを変えた・10.3） | 請求に付けるとき: 請求の行の添付の列・更新日時と操作記録を 1 回で。請求の保存前（`claimId` なし）: 操作記録だけを 1 回で。`{ fileId, mimeType, uploadedAt, claimId }`（ファイル名・URL を入れない） | ファイルは書く前に**非公開で**作る（行に ID を書くため）。書けた後・鍵の外で「リンクを知っている全員が見られる」にする。順番と片付けは 10.3 | 請求のフォーム全体を止める |
+| `removeClaimAttachment` | **必須**（削除） | 請求の行の添付の列・更新日時と操作記録を 1 回で。`{ removed, fileId }` | **書けた後・鍵の外**で Drive のファイルをゴミ箱へ（以前は書く前） | 同上 |
+
+共通（W1・W6・W7・W8）:
+- 鍵（`LockService.getScriptLock`）の中で、読む → 確かめる → 計画 → 1 回の一括書き込み（`runRecordedOperation_`）。鍵は「確かめる＋書く」の間だけ持ち、キャッシュの消去・Drive の公開設定・ゴミ箱への移動は手放してから。部品は `runOfficerMoneyWrite_`（請求・口座の 10 本で共有）
+- 同じ操作ID の 2 回目は書かず、前の結果を返す（`alreadyApplied: true`）。キャッシュの消去・Drive の操作もしない（アップロードの 2 回目は、記録したファイルの公開設定だけをもう一度確かめる・冪等）
+- 表は 1 回だけ読む（`T_請求`・`T_振込口座`・`T_役員` は 1 リクエストで 1 回まで。請求の保存の `T_役員` の 2 回読みをやめた）
+- 書く列が表に無い・同じ請求ID が 2 行あるときは、1 セルも書かずに止め、要確認通知（`ANOMALY`）に出す。`請求種別`・`業務分類コード`・`単価`・`数量` は今どおり「列があれば書く」（古い表を止めない）
+- 状態を確かめるのは計画の中（同じ操作ID の 2 回目は確かめずに前の結果を返すため）。入力の形（口座の桁・ファイルの形式と大きさ・操作ID）は鍵を取る前に確かめる
+- 鍵はプロジェクトごとなので、会員の取下げと管理の承認が同時に届くと、両方が通りうる（直す前と同じ・W7 の「後勝ち」。上限を数える操作ではないので足さない）
+
+### 10.3 添付のアップロードの順番（Drive のファイルは一括書き込みに入らない）
+
+ファイルの ID を行に書くので、ファイルは一括書き込みより前に作るしかない。そこで、失敗しても**行は残らず、残るのは高々「非公開のファイル 1 つ」**になる順にした。
+
+1. 鍵を取る。同じ操作ID の記録があれば、そのファイルを返す（新しく作らない）
+2. 役員か・請求が本人のもので申請中か・列がそろっているかを確かめる（ここで断ればファイルは作らない）
+3. ファイルを**非公開のまま**作る（保存先フォルダは非公開）
+4. 請求の行の添付の列（と更新日時）・操作記録を 1 回で書く
+5. 鍵を手放し、書けたときだけファイルを「リンクを知っている全員が見られる」にする
+
+| 失敗した場所 | 行 | ファイル | 扱い |
+|---|---|---|---|
+| 2 まで | 書かない | 作らない | そのまま断る |
+| 3 の後・4 の前（計画の途中） | 書かない | 非公開で残る | **すぐゴミ箱へ移す** |
+| 4 が拒否された（データは変わっていない） | 書かない | 非公開で残る | **すぐゴミ箱へ移す** |
+| 4 の結果が不明（応答なし・5xx で操作記録も見えない） | 書けたか分からない | 非公開で残る | 消さない（行が指しているかもしれない）。実行ログと要確認通知（`ANOMALY`・操作ID とファイルID だけ）で知らせる。同じ操作ID で送り直すと、書けていれば 1 で同じファイルを返して公開にする |
+| 5 が失敗 | 書けた | 非公開 | 応答に `sharingFailed: true`。同じ操作ID で送り直すと公開にし直す |
+
+- 削除は逆の順（行から外して書けた後でゴミ箱へ）。ゴミ箱へ移せなかったら応答に `fileTrashFailed: true` を足し、要確認通知で知らせる（ファイルは公開のまま残るが、どの請求も指さない）
+- **請求の保存前のアップロード**（新しい請求の添付）は行が無いので操作記録だけを書く。添付したまま請求を保存しなかったファイルは、直す前と同じく片付けられずに残る（10.4）
+
+### 10.3.1 §9.2 からの変更（判断の記録）
+
+§9.2 では「添付のアップロード・削除は操作ID を当てない（Drive・§8 の LINE の添付と同じ）」とした。LINE の添付は DB に書かないが、請求の添付は**請求の行の添付の列を書く**ので、操作記録を同じ 1 回の書き込みに入れられる。データ・IF §15.1 も「添付の追加」を当てる側に置いている。そこで当てた。応答が届かず送り直すと、以前は同じファイルが 2 つ付いた（請求の行にも 2 つ）。
+
+### 10.4 残したこと・未確認
+
+- 応答が届かなかったアップロードの照会（`getOperationResult`）で戻ると、記録にファイル名・URL が無いので、画面は選んだファイルの名前で表示し、リンクは開けない（一覧を読み直せば開ける）
+- 請求の保存前に添付して保存しなかったファイル・応答が届かず別の操作として上げ直したファイルは、どの請求も指さない公開のファイルとして残る（直す前と同じ）。定期的な片付けは未
+- 承認・却下の `承認者メール` は今どおり `Session.getActiveUser().getEmail()`。管理者セッションのログインID（`AGENTS.md` L2.1）に寄せるかは未判断
+- 口座・請求の変更は直す前も監査ログを書いていない。足すかは段 5 で決める
+- ステージング・本番では未確認

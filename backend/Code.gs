@@ -1,4 +1,4 @@
-// BUILD_INPUT_SHA256: d6c7492a40bd1c33c5bfd25ceb18a746d1a3e4bc724d7188415fc962848f98f4
+// BUILD_INPUT_SHA256: d2166f2e440d2dce8aa31a125354e749aff8bd7605a9514adf42f556f9a241a0
 // gas-src/00_core_env.gs — 環境（本番かどうか）・DB の ID・設定のキー。
 // build はこのフォルダの .gs を名前順につなげてから 3 つの split を作る（scripts/lib/gas-source.mjs）。
 
@@ -8510,11 +8510,10 @@ var OFFICER_PERSON_TABLES_ = ['T_役員', 'T_振込口座', 'T_請求', 'T_支�
 
 // シートの見出しでの列の位置（無ければ -1）
 
-// findRowByColumnValue_ の結果（row 配列 + columns）がこの人物の請求か
-
 // 人物の表示名と所属（会員・職員の行から引く）
 
 // v297: memberId（個人/賛助）または staffId（事業所職員）のいずれかでチェック
+// officerRows（任意）: 同じリクエストで読んだ T_役員 の行（読み直さない・TRD §3.3 W8）
 
 // ---------- T_役員 管理 ----------
 
@@ -8525,7 +8524,44 @@ var OFFICER_PERSON_TABLES_ = ['T_役員', 'T_振込口座', 'T_請求', 'T_支�
 // ---------- T_振込口座 管理 ----------
 
 
+// ── 振込口座・活動報告と経費請求の書き込み（2026-12-20・TRD §3.3 W1〜W8・データ・IF §15.7・docs/340 §10）────
+// 会員の口座・請求・添付と、管理の口座・承認・却下・削除の 10 本が共有する。
+// - 操作ID 必須。鍵の中で、読む → 確かめる → 計画 → 本体の行と操作記録を 1 回の一括書き込み（runRecordedOperation_）
+// - 状態の確認は計画の中（同じ操作ID の 2 回目は確かめずに前の結果を返す）。入力の形は鍵を取る前に確かめる
+// - キャッシュの消去・Drive の操作は書けた後・鍵の外（W5）。結果の要約に口座番号・名義・金額・内容・ファイル名を入れない
+// - initializeSchemaIfNeeded_ は鍵を取る前に呼ぶ（中で同じスクリプトの鍵を取って手放すため）
+// ※ build pruner の罠を避けるため、正規表現リテラルと引数名 action を使わない（gas-admin-tool §4）
+var CLAIM_TABLE_ = 'T_請求';
+var BANK_ACCOUNT_TABLE_ = 'T_振込口座';
+var CLAIM_BASE_COLUMNS_ = ['請求ID', '会員ID', '職員ID', '請求状態', '削除フラグ', '更新日時'];
+var CLAIM_CONTENT_COLUMNS_ = ['役職コード', '組織コード', '種別コード', '請求金額', '活動日', '活動内容', '添付ファイルURL'];
+var CLAIM_DECISION_COLUMNS_ = ['承認者メール', '承認日時', '却下理由'];
+var BANK_ACCOUNT_COLUMNS_ = ['口座ID', '会員ID', '職員ID', '金融機関名', '金融機関コード', '支店名', '支店コード', '口座種別', '口座番号', '口座名義カナ', '備考', '削除フラグ', '作成日時', '更新日時'];
+// runRecordedOperation_ が「一括書き込みが拒否された（何も書いていない）」ときに返す文面の一部。
+// 添付のアップロードで、作ったファイルを片付けてよいか（行が指していないと言えるか）の判定にだけ使う
+var OFFICER_MONEY_NOT_APPLIED_TEXT_ = 'データは変わっていません';
 
+// 鍵の中で、記録つきの 1 操作を実行する。planFn(tx, ss) は確かめてから計画に積み、結果の要約（個人情報なし）を返す
+
+// 応答: 結果の要約 + 書けた後の作用の結果 + operationId・alreadyApplied（データ・IF §15.7）
+
+// データの異常（列の欠け・ID の重複）は要確認通知に出してから止める（W6）。通常の入力の誤りは通知しない
+
+
+// 読んだ行（found: { index, row }。行の位置 index はシートの index + 2 行目）の列を変える計画を積む（差分セルだけ）。
+// changes の列が表に無ければ書かない（必須の列は呼ぶ側が assertOfficerMoneyColumns_ で確かめる）
+
+// 数字だけで minLen〜maxLen 文字か（正規表現を使わない）
+
+// 口座の入力を整えて確かめる。画面（OfficerManagement・OfficerStatusCard）と同じ形を確かめる。画面の検査だけを防御にしない（AGENTS §6）
+
+// その人の削除されていない口座（最初の 1 行・今どおり）。{ index, row } か null
+
+// 口座の保存を計画に積む（無ければ行を足し、あれば差分セル）。person は officerPersonRef_ 済み
+
+// 管理画面の口座の保存（saveAdminBankAccount・対象の人は payload の memberId / staffId）
+
+// 管理画面の口座の削除（deleteAdminBankAccount・削除フラグ）
 
 // 会員自身の役員ステータス + 口座取得（会員ポータル用）
 // processApiRequest で sessionToken 検証済み → memberId・staffId が確定済み
@@ -8550,16 +8586,34 @@ var CLAIM_MAX_BYTES = 10 * 1024 * 1024; // 10 MB
 
 // ---------- 請求 CRUD ----------
 
+// 会員マイページの本人（セッションから決める。payload の申告は信じない）
+
+// 請求の行を探す。同じ請求ID が 2 行ならデータの異常で止める。無い・削除済みは「見つかりません」
+
+
+// 請求の提出・申請中の編集（submitClaim・docs/340 §10・データ・IF §15.7）
 
 
 
+// 管理画面の請求の承認・却下・削除（approveClaim・rejectClaim・adminDeleteClaim）が共有する。
+// changesFn(found, nowIso) は確かめてから変える列を返す
 
 
+
+// 会員の取下げ（deleteMyClaim・本人の申請中の請求だけ）
 
 
 // ---------- 添付ファイル管理 ----------
 
+// data URL の先頭（data:…;base64,）を外す（正規表現を使わない）
 
+// 添付のアップロード（uploadClaimAttachment・docs/340 §10.3）。
+// Drive のファイルは一括書き込みに入らないので、失敗しても行は残らず、残るのは高々非公開のファイル 1 つになる順にする:
+//   確かめる → ファイルを非公開で作る → 請求の行の添付の列（保存前の請求は操作記録だけ）を 1 回で書く → 鍵の外で公開
+
+// 書けなかった（または書けたか分からない）ときに、作ったファイルを片付けるか知らせる（docs/340 §10.3）
+
+// 添付の削除（removeClaimAttachment）。行から外して書けた後・鍵の外でゴミ箱へ移す（以前は書く前に移していた）
 
 // ============================================================
 // v297: 役員紐づけ変更 / 退職自動退任

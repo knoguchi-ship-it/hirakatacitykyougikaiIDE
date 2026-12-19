@@ -4,11 +4,20 @@
 //         onSubmit = () => run(async () => { ...送信... });
 //         <fieldset disabled={busy}> で入力欄と「戻る」を包み、送信ボタンも disabled={busy} にする
 import { useRef, useState } from 'react';
-import { createSubmitGuard } from './operationOutcome.ts';
+import { createOperationIdsByAction, createSubmitGuard } from './operationOutcome.ts';
 
 export function useSubmitGuard() {
   const [busy, setBusy] = useState(false);
   const guardRef = useRef<ReturnType<typeof createSubmitGuard> | null>(null);
   if (!guardRef.current) guardRef.current = createSubmitGuard(setBusy);
   return { busy, run: guardRef.current.run };
+}
+
+// 送り直しで同じ操作ID を使う（画面が開いている間だけ持つ・createOperationIdsByAction）。
+// 使い方: const opIds = useRetainedOperationIds();
+//         api.x({ ...payload, operationId: opIds.idFor('save') }); 成功したら opIds.done('save')
+export function useRetainedOperationIds() {
+  const keeperRef = useRef<ReturnType<typeof createOperationIdsByAction> | null>(null);
+  if (!keeperRef.current) keeperRef.current = createOperationIdsByAction();
+  return keeperRef.current;
 }

@@ -8,6 +8,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { api } from '../services/api';
 import ClaimCard from './ClaimCard';
+import { useRetainedOperationIds, useSubmitGuard } from '../shared/useSubmitGuard';
 import {
   BankAccount,
   MemberActiveRole,
@@ -89,7 +90,7 @@ const fieldErrCls = 'w-full rounded-md border border-red-400 bg-red-50 px-3 py-2
 const fi = (e?: string) => (e ? fieldErrCls : fieldCls);
 
 const btnPrimary = 'rounded-lg bg-primary-600 px-4 py-2 text-sm font-semibold text-white hover:bg-primary-700 disabled:cursor-not-allowed disabled:opacity-50';
-const btnSec = 'rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50';
+const btnSec = 'rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50';
 
 const ACCOUNT_TYPES = ['普通', '当座', '貯蓄'];
 
@@ -206,11 +207,15 @@ const BankAccountSection: React.FC<{
   const [formVisible, setFormVisible] = useState(false);
   const [form, setForm] = useState<BankFormFields>(BLANK);
   const [errors, setErrors] = useState<BankFormErrors>({});
-  const [saving, setSaving] = useState(false);
+  // 2026-12-20 docs/340 §10（TRD §3.3 W3・W4）: 送信中は入力欄・保存・キャンセルを止める。押し直しでは同じ操作ID
+  const { busy, run } = useSubmitGuard();
+  const saving = busy;
+  const opIds = useRetainedOperationIds();
   const [serverError, setServerError] = useState<string | null>(null);
   const [success, setSuccess] = useState(false);
 
   const openEdit = () => {
+    opIds.done('save'); // 開き直したフォームは新しい操作
     setForm(account ? formFromAccount(account) : BLANK);
     setErrors({});
     setServerError(null);
@@ -223,45 +228,46 @@ const BankAccountSection: React.FC<{
     setErrors(errs);
     if (Object.keys(errs).length > 0) return;
 
-    setSaving(true);
-    setServerError(null);
-    try {
-      await api.saveMyBankAccount({
-        bankName: form.bankName.trim(),
-        bankCode: form.bankCode.trim(),
-        branchName: form.branchName.trim(),
-        branchCode: form.branchCode.trim(),
-        accountType: form.accountType,
-        accountNumber: form.accountNumber.trim(),
-        accountHolderKana: form.accountHolderKana.trim(),
-        note: form.note.trim(),
-      });
-      // 保存後は画面表示用に楽観的更新（実際の口座IDは不要）
-      const updated: BankAccount = {
-        口座ID: account?.口座ID ?? '',
-        会員ID: '',
-        金融機関名: form.bankName.trim(),
-        金融機関コード: form.bankCode.trim(),
-        支店名: form.branchName.trim(),
-        支店コード: form.branchCode.trim(),
-        口座種別: form.accountType,
-        口座番号: form.accountNumber.trim(),
-        口座名義カナ: form.accountHolderKana.trim(),
-        備考: form.note.trim(),
-        削除フラグ: false,
-        作成日時: account?.作成日時 ?? '',
-        更新日時: new Date().toISOString(),
-      };
-      setAccount(updated);
-      onSaved(updated);
-      setFormVisible(false);
-      setSuccess(true);
-      setTimeout(() => setSuccess(false), 4000);
-    } catch (e: any) {
-      setServerError(e?.message || '保存に失敗しました。もう一度お試しください。');
-    } finally {
-      setSaving(false);
-    }
+    await run(async () => {
+      setServerError(null);
+      try {
+        await api.saveMyBankAccount({
+          operationId: opIds.idFor('save'),
+          bankName: form.bankName.trim(),
+          bankCode: form.bankCode.trim(),
+          branchName: form.branchName.trim(),
+          branchCode: form.branchCode.trim(),
+          accountType: form.accountType,
+          accountNumber: form.accountNumber.trim(),
+          accountHolderKana: form.accountHolderKana.trim(),
+          note: form.note.trim(),
+        });
+        opIds.done('save');
+        // 保存後は画面表示用に楽観的更新（実際の口座IDは不要）
+        const updated: BankAccount = {
+          口座ID: account?.口座ID ?? '',
+          会員ID: '',
+          金融機関名: form.bankName.trim(),
+          金融機関コード: form.bankCode.trim(),
+          支店名: form.branchName.trim(),
+          支店コード: form.branchCode.trim(),
+          口座種別: form.accountType,
+          口座番号: form.accountNumber.trim(),
+          口座名義カナ: form.accountHolderKana.trim(),
+          備考: form.note.trim(),
+          削除フラグ: false,
+          作成日時: account?.作成日時 ?? '',
+          更新日時: new Date().toISOString(),
+        };
+        setAccount(updated);
+        onSaved(updated);
+        setFormVisible(false);
+        setSuccess(true);
+        setTimeout(() => setSuccess(false), 4000);
+      } catch (e: any) {
+        setServerError(e?.message || '保存に失敗しました。もう一度お試しください。');
+      }
+    });
   };
 
   // ラベル・補足文・エラー文と入力欄を結び付ける id（Field 側の id 規則と揃える）
@@ -321,7 +327,8 @@ const BankAccountSection: React.FC<{
 
       {/* 入力フォーム */}
       {formVisible && (
-        <div className="rounded-xl border border-primary-200 bg-primary-50/40 p-5 space-y-4">
+        // 送信中は入力欄・保存・キャンセルを止める（UI/UX §7「送信中の操作」）
+        <fieldset disabled={busy} className="min-w-0 rounded-xl border border-primary-200 bg-primary-50/40 p-5 space-y-4">
           <p className="text-sm font-semibold text-slate-700">
             {account ? '振込口座情報を変更' : '振込口座を登録'}
           </p>
@@ -471,12 +478,13 @@ const BankAccountSection: React.FC<{
             <button
               type="button"
               onClick={() => { setFormVisible(false); setErrors({}); setServerError(null); }}
+              disabled={saving}
               className={btnSec}
             >
               キャンセル
             </button>
           </div>
-        </div>
+        </fieldset>
       )}
     </div>
   );

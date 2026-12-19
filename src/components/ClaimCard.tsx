@@ -5,6 +5,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../services/api';
 import { loadHeic2any } from '../lib/heic2anyLoader';
 import { formatClaimUnitQuantity } from '../shared/claimFormat';
+import { useRetainedOperationIds, useSubmitGuard } from '../shared/useSubmitGuard';
 import {
   ClaimAttachment,
   ClaimRecord,
@@ -107,18 +108,25 @@ const AttachmentList: React.FC<{
   attachments: ClaimAttachment[];
   canRemove: boolean;
   removing: string | null;
+  // 送信中（どの送信でも）は削除を押せない（UI/UX §7「送信中の操作」）
+  busy: boolean;
   onRemove: (fileId: string) => void;
-}> = ({ attachments, canRemove, removing, onRemove }) => {
+}> = ({ attachments, canRemove, removing, busy, onRemove }) => {
   if (attachments.length === 0) return <p className="text-xs text-slate-400">添付ファイルなし</p>;
   return (
     <ul className="space-y-1.5">
       {attachments.map(a => (
         <li key={a.fileId} className="flex items-center gap-2">
-          <a href={a.url} target="_blank" rel="noopener noreferrer" className="flex-1 truncate text-xs text-primary-600 underline hover:no-underline" title={a.name}>
-            {a.name}
-          </a>
+          {a.url ? (
+            <a href={a.url} target="_blank" rel="noopener noreferrer" className="flex-1 truncate text-xs text-primary-600 underline hover:no-underline" title={a.name}>
+              {a.name}
+            </a>
+          ) : (
+            // 応答が届かず照会で戻った添付は URL が分からない（一覧を読み直すと開ける・データ・IF §15.7）
+            <span className="flex-1 truncate text-xs text-slate-600" title={a.name}>{a.name}</span>
+          )}
           {canRemove && (
-            <button type="button" onClick={() => onRemove(a.fileId)} disabled={removing === a.fileId} className="shrink-0 rounded px-2 py-1 text-xs font-medium text-red-500 hover:bg-red-50 disabled:opacity-50" aria-label={`${a.name} を削除`}>
+            <button type="button" onClick={() => onRemove(a.fileId)} disabled={busy} className="shrink-0 rounded px-2 py-1 text-xs font-medium text-red-500 hover:bg-red-50 disabled:opacity-50" aria-label={`${a.name} を削除`}>
               {removing === a.fileId ? '…' : '削除'}
             </button>
           )}
@@ -150,13 +158,19 @@ const ClaimCard: React.FC<ClaimCardProps> = ({ activeRoles }) => {
   });
   const [formErrors, setFormErrors] = useState<ClaimFormErrors>({});
   const [formAttachments, setFormAttachments] = useState<ClaimAttachment[]>([]);
-  const [saving, setSaving] = useState(false);
-  const [uploadingFile, setUploadingFile] = useState(false);
   const [serverError, setServerError] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
-  const [removingFile, setRemovingFile] = useState<string | null>(null);
-  const [deletingClaimId, setDeletingClaimId] = useState<string | null>(null);
+  // 2026-12-20 docs/340 §10（TRD §3.3 W3・W4）: 送信中の二重押しは同期的な印で止める。
+  // pending は「何を送っているか」の表示だけに使う（'save'・'upload'・'remove:ファイルID'・'delete:請求ID'）
+  const { busy, run } = useSubmitGuard();
+  const [pending, setPending] = useState<string | null>(null);
+  // 送り直し（押し直し）では同じ操作ID を使う。成功したら捨てる
+  const opIds = useRetainedOperationIds();
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const saving = pending === 'save';
+  const uploadingFile = pending === 'upload';
+  const removingFile = pending && pending.startsWith('remove:') ? pending.slice('remove:'.length) : null;
+  const deletingClaimId = pending && pending.startsWith('delete:') ? pending.slice('delete:'.length) : null;
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -211,6 +225,8 @@ const ClaimCard: React.FC<ClaimCardProps> = ({ activeRoles }) => {
   };
 
   const openForm = (claimType: ClaimType, claim?: ClaimRecord) => {
+    if (busy) return;
+    opIds.done('save'); // 開き直したフォームは新しい操作
     if (claim) {
       const existingType = getClaimType(claim);
       setForm({
@@ -248,52 +264,64 @@ const ClaimCard: React.FC<ClaimCardProps> = ({ activeRoles }) => {
     e.target.value = '';
     if (!originalFile) return;
 
-    setUploadingFile(true);
-    setServerError(null);
-    try {
-      const file = await normalizeAttachmentFile(originalFile);
-      if (!ALLOWED_MIME_TYPES.includes(file.type)) throw new Error('PDF・JPG・PNG・HEIC のみアップロードできます。');
-      if (file.size > MAX_FILE_BYTES) throw new Error('ファイルサイズが 10MB を超えています。');
-      const base64 = await fileToBase64(file);
-      const attachment = await api.uploadClaimAttachment({
-        claimId: form.claimId || undefined,
-        base64,
-        filename: file.name,
-        mimeType: file.type,
-      });
-      setFormAttachments(prev => [...prev, attachment]);
-      setFormErrors(prev => ({ ...prev, attachments: undefined }));
-      if (form.claimId) {
-        setClaims(prev => prev.map(c => {
-          if (c.請求ID !== form.claimId) return c;
-          return { ...c, 添付ファイルURL: JSON.stringify([...parseAttachments(c.添付ファイルURL), attachment]) };
-        }));
+    // ファイルを選び直すのは新しい操作（操作ID は送るたびに新しく作る。通信が途切れたときの照会は同じ ID）
+    await run(async () => {
+      setPending('upload');
+      setServerError(null);
+      try {
+        const file = await normalizeAttachmentFile(originalFile);
+        if (!ALLOWED_MIME_TYPES.includes(file.type)) throw new Error('PDF・JPG・PNG・HEIC のみアップロードできます。');
+        if (file.size > MAX_FILE_BYTES) throw new Error('ファイルサイズが 10MB を超えています。');
+        const base64 = await fileToBase64(file);
+        const uploaded = await api.uploadClaimAttachment({
+          claimId: form.claimId || undefined,
+          base64,
+          filename: file.name,
+          mimeType: file.type,
+        });
+        const attachment: ClaimAttachment = {
+          name: uploaded.name, url: uploaded.url, fileId: uploaded.fileId, mimeType: uploaded.mimeType, uploadedAt: uploaded.uploadedAt,
+        };
+        setFormAttachments(prev => [...prev, attachment]);
+        setFormErrors(prev => ({ ...prev, attachments: undefined }));
+        if (form.claimId) {
+          setClaims(prev => prev.map(c => {
+            if (c.請求ID !== form.claimId) return c;
+            return { ...c, 添付ファイルURL: JSON.stringify([...parseAttachments(c.添付ファイルURL), attachment]) };
+          }));
+        }
+        if (uploaded.sharingFailed) {
+          setServerError('ファイルは保存しましたが、事務局が開ける設定にできませんでした。お手数ですが事務局にお知らせください。');
+        }
+      } catch (err: any) {
+        setServerError(err?.message || 'アップロードに失敗しました。');
+      } finally {
+        setPending(null);
       }
-    } catch (err: any) {
-      setServerError(err?.message || 'アップロードに失敗しました。');
-    } finally {
-      setUploadingFile(false);
-    }
+    });
   };
 
-  const handleRemoveFormFile = async (fileId: string) => {
-    setRemovingFile(fileId);
+  // 請求の添付を外す（フォームと一覧で共有）。成功したら true
+  const removeAttachmentOfClaim = async (claimId: string, fileId: string): Promise<boolean> => {
+    const key = `remove:${claimId}:${fileId}`;
+    await api.removeClaimAttachment({ claimId, fileId, operationId: opIds.idFor(key) });
+    opIds.done(key);
+    setClaims(prev => prev.map(c => c.請求ID !== claimId ? c : { ...c, 添付ファイルURL: JSON.stringify(parseAttachments(c.添付ファイルURL).filter(a => a.fileId !== fileId)) }));
+    return true;
+  };
+
+  const handleRemoveFormFile = (fileId: string) => run(async () => {
+    setPending(`remove:${fileId}`);
     setServerError(null);
     try {
-      if (form.claimId) {
-        await api.removeClaimAttachment({ claimId: form.claimId, fileId });
-        setClaims(prev => prev.map(c => {
-          if (c.請求ID !== form.claimId) return c;
-          return { ...c, 添付ファイルURL: JSON.stringify(parseAttachments(c.添付ファイルURL).filter(a => a.fileId !== fileId)) };
-        }));
-      }
+      if (form.claimId) await removeAttachmentOfClaim(form.claimId, fileId);
       setFormAttachments(prev => prev.filter(a => a.fileId !== fileId));
     } catch (e: any) {
       setServerError(e?.message || 'ファイルの削除に失敗しました。');
     } finally {
-      setRemovingFile(null);
+      setPending(null);
     }
-  };
+  });
 
   const handleSave = async () => {
     const errs = validateClaimForm(form);
@@ -301,47 +329,56 @@ const ClaimCard: React.FC<ClaimCardProps> = ({ activeRoles }) => {
     if (Object.keys(errs).length > 0) return;
 
     const activityAmount = selectedCategory ? Number(selectedCategory.単価 || 0) : 0;
-    setSaving(true);
-    setServerError(null);
-    try {
-      const res = await api.submitClaim({
-        claimId: form.claimId || undefined,
-        claimType: form.claimType,
-        roleCode: form.roleCode || undefined,
-        organizationCode: form.organizationCode,
-        workCategoryCode: form.claimType === 'ACTIVITY_REPORT' ? form.workCategoryCode : undefined,
-        amount: form.claimType === 'ACTIVITY_REPORT' ? activityAmount : Number(form.amount),
-        activityDate: form.activityDate,
-        activityDescription: form.claimType === 'ACTIVITY_REPORT'
-          ? (selectedCategory?.業務分類名 ?? '')
-          : form.description.trim(),
-        attachmentsJson: formAttachments.length > 0 ? formAttachments : undefined,
-      });
-      await load();
-      setFormVisible(false);
-      setSuccessMsg(form.claimType === 'ACTIVITY_REPORT' ? '活動報告を提出しました。' : '経費請求を申請しました。');
-      setTimeout(() => setSuccessMsg(null), 4000);
-      if (!form.claimId) setExpandedIds(prev => new Set([...prev, res.claimId]));
-    } catch (e: any) {
-      setServerError(e?.message || '保存に失敗しました。');
-    } finally {
-      setSaving(false);
-    }
+    await run(async () => {
+      setPending('save');
+      setServerError(null);
+      try {
+        const res = await api.submitClaim({
+          operationId: opIds.idFor('save'),
+          claimId: form.claimId || undefined,
+          claimType: form.claimType,
+          roleCode: form.roleCode || undefined,
+          organizationCode: form.organizationCode,
+          workCategoryCode: form.claimType === 'ACTIVITY_REPORT' ? form.workCategoryCode : undefined,
+          amount: form.claimType === 'ACTIVITY_REPORT' ? activityAmount : Number(form.amount),
+          activityDate: form.activityDate,
+          activityDescription: form.claimType === 'ACTIVITY_REPORT'
+            ? (selectedCategory?.業務分類名 ?? '')
+            : form.description.trim(),
+          attachmentsJson: formAttachments.length > 0 ? formAttachments : undefined,
+        });
+        opIds.done('save');
+        await load();
+        setFormVisible(false);
+        setSuccessMsg(form.claimType === 'ACTIVITY_REPORT' ? '活動報告を提出しました。' : '経費請求を申請しました。');
+        setTimeout(() => setSuccessMsg(null), 4000);
+        if (!form.claimId) setExpandedIds(prev => new Set([...prev, res.claimId]));
+      } catch (e: any) {
+        setServerError(e?.message || '保存に失敗しました。');
+      } finally {
+        setPending(null);
+      }
+    });
   };
 
   const handleDelete = async (claimId: string) => {
+    if (busy) return;
     if (!window.confirm('この申請を取り下げますか？取り下げ後は元に戻せません。')) return;
-    setDeletingClaimId(claimId);
-    try {
-      await api.deleteMyClaim({ claimId });
-      setClaims(prev => prev.filter(c => c.請求ID !== claimId));
-      setSuccessMsg('申請を取り下げました。');
-      setTimeout(() => setSuccessMsg(null), 4000);
-    } catch (e: any) {
-      alert(e?.message || '取り下げに失敗しました。');
-    } finally {
-      setDeletingClaimId(null);
-    }
+    await run(async () => {
+      setPending(`delete:${claimId}`);
+      const key = `delete:${claimId}`;
+      try {
+        await api.deleteMyClaim({ claimId, operationId: opIds.idFor(key) });
+        opIds.done(key);
+        setClaims(prev => prev.filter(c => c.請求ID !== claimId));
+        setSuccessMsg('申請を取り下げました。');
+        setTimeout(() => setSuccessMsg(null), 4000);
+      } catch (e: any) {
+        alert(e?.message || '取り下げに失敗しました。');
+      } finally {
+        setPending(null);
+      }
+    });
   };
 
   if (loading) return <div className="mt-2 text-sm text-slate-400">請求情報を読み込み中…</div>;
@@ -367,10 +404,10 @@ const ClaimCard: React.FC<ClaimCardProps> = ({ activeRoles }) => {
         <h3 className="text-sm font-semibold text-slate-700">活動報告・経費請求</h3>
         {!formVisible && (
           <div className="flex flex-col gap-2 sm:flex-row">
-            <button type="button" onClick={() => openForm('ACTIVITY_REPORT')} className="rounded-lg bg-indigo-600 px-3 py-2 text-xs font-semibold text-white hover:bg-indigo-700">
+            <button type="button" onClick={() => openForm('ACTIVITY_REPORT')} disabled={busy} className="rounded-lg bg-indigo-600 px-3 py-2 text-xs font-semibold text-white hover:bg-indigo-700">
               ＋ 活動報告を提出
             </button>
-            <button type="button" onClick={() => openForm('EXPENSE_CLAIM')} className="rounded-lg bg-primary-600 px-3 py-2 text-xs font-semibold text-white hover:bg-primary-700">
+            <button type="button" onClick={() => openForm('EXPENSE_CLAIM')} disabled={busy} className="rounded-lg bg-primary-600 px-3 py-2 text-xs font-semibold text-white hover:bg-primary-700">
               ＋ 経費請求を申請
             </button>
           </div>
@@ -384,7 +421,8 @@ const ClaimCard: React.FC<ClaimCardProps> = ({ activeRoles }) => {
       )}
 
       {formVisible && (
-        <div className="mb-4 rounded-xl border border-primary-200 bg-primary-50/40 p-5 space-y-4">
+        // 送信中（保存・添付の追加と削除）は入力欄・添付・保存・キャンセルを止める（UI/UX §7「送信中の操作」）
+        <fieldset disabled={busy} className="mb-4 min-w-0 rounded-xl border border-primary-200 bg-primary-50/40 p-5 space-y-4">
           <p className="text-sm font-semibold text-slate-700">{form.claimType === 'ACTIVITY_REPORT' ? '活動報告' : '経費請求'}</p>
 
           <div className="grid gap-4 sm:grid-cols-2">
@@ -442,9 +480,9 @@ const ClaimCard: React.FC<ClaimCardProps> = ({ activeRoles }) => {
                 </div>
                 <div role="group" aria-labelledby={`${uid}-attach-label`} aria-describedby={`${uid}-attach-hint`} className="sm:col-span-2">
                   <p id={`${uid}-attach-label`} className="mb-1 block text-xs font-medium text-slate-700">添付ファイル（領収書等）<span className="text-red-500">*</span></p>
-                  <AttachmentList attachments={formAttachments} canRemove removing={removingFile} onRemove={handleRemoveFormFile} />
+                  <AttachmentList attachments={formAttachments} canRemove removing={removingFile} busy={busy} onRemove={handleRemoveFormFile} />
                   <div className="mt-2 flex flex-wrap items-center gap-2">
-                    <button type="button" onClick={() => fileInputRef.current?.click()} disabled={uploadingFile} className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50">
+                    <button type="button" onClick={() => fileInputRef.current?.click()} disabled={busy} className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50">
                       {uploadingFile ? 'アップロード中…' : '＋ ファイルを追加'}
                     </button>
                     <span id={`${uid}-attach-hint`} className="text-xs text-slate-500">PDF / JPG / PNG / HEIC、10MB以内</span>
@@ -459,14 +497,14 @@ const ClaimCard: React.FC<ClaimCardProps> = ({ activeRoles }) => {
           {serverError && <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700" role="alert">{serverError}</div>}
 
           <div className="flex flex-wrap gap-2">
-            <button type="button" onClick={handleSave} disabled={saving || uploadingFile} className="rounded-lg bg-primary-600 px-4 py-2 text-sm font-semibold text-white hover:bg-primary-700 disabled:cursor-not-allowed disabled:opacity-50">
+            <button type="button" onClick={handleSave} disabled={busy} className="rounded-lg bg-primary-600 px-4 py-2 text-sm font-semibold text-white hover:bg-primary-700 disabled:cursor-not-allowed disabled:opacity-50">
               {saving ? '提出中…' : (form.claimType === 'ACTIVITY_REPORT' ? '活動報告を提出' : '経費請求を申請')}
             </button>
-            <button type="button" onClick={() => { setFormVisible(false); setFormErrors({}); setServerError(null); }} className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50">
+            <button type="button" onClick={() => { setFormVisible(false); setFormErrors({}); setServerError(null); }} disabled={busy} className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50">
               キャンセル
             </button>
           </div>
-        </div>
+        </fieldset>
       )}
 
       {claims.length === 0 ? (
@@ -501,8 +539,8 @@ const ClaimCard: React.FC<ClaimCardProps> = ({ activeRoles }) => {
                   <div className="flex shrink-0 gap-1.5">
                     {canEdit && (
                       <>
-                        <button type="button" onClick={() => openForm(claimType, claim)} className="rounded border border-sky-200 bg-sky-50 px-2 py-1 text-xs font-semibold text-sky-700 hover:bg-sky-100">編集</button>
-                        <button type="button" onClick={() => handleDelete(claim.請求ID)} disabled={deletingClaimId === claim.請求ID} className="rounded border border-red-200 bg-red-50 px-2 py-1 text-xs font-semibold text-red-600 hover:bg-red-100 disabled:opacity-50">
+                        <button type="button" onClick={() => openForm(claimType, claim)} disabled={busy} className="rounded border border-sky-200 bg-sky-50 px-2 py-1 text-xs font-semibold text-sky-700 hover:bg-sky-100 disabled:opacity-50">編集</button>
+                        <button type="button" onClick={() => handleDelete(claim.請求ID)} disabled={busy} className="rounded border border-red-200 bg-red-50 px-2 py-1 text-xs font-semibold text-red-600 hover:bg-red-100 disabled:opacity-50">
                           {deletingClaimId === claim.請求ID ? '…' : '取下げ'}
                         </button>
                       </>
@@ -523,14 +561,13 @@ const ClaimCard: React.FC<ClaimCardProps> = ({ activeRoles }) => {
                         <p><span className="font-medium text-slate-600">請求内容: </span><span className="text-slate-700">{claim.活動内容}</span></p>
                         <div>
                           <p className="mb-1 font-medium text-slate-600">添付ファイル:</p>
-                          <AttachmentList attachments={attachments} canRemove={canEdit} removing={removingFile} onRemove={async fid => {
-                            setRemovingFile(fid);
+                          <AttachmentList attachments={attachments} canRemove={canEdit} removing={removingFile} busy={busy} onRemove={fid => run(async () => {
+                            setPending(`remove:${fid}`);
                             try {
-                              await api.removeClaimAttachment({ claimId: claim.請求ID, fileId: fid });
-                              setClaims(prev => prev.map(c => c.請求ID !== claim.請求ID ? c : { ...c, 添付ファイルURL: JSON.stringify(parseAttachments(c.添付ファイルURL).filter(a => a.fileId !== fid)) }));
+                              await removeAttachmentOfClaim(claim.請求ID, fid);
                             } catch (e: any) { alert(e?.message || 'ファイルの削除に失敗しました。'); }
-                            finally { setRemovingFile(null); }
-                          }} />
+                            finally { setPending(null); }
+                          })} />
                         </div>
                       </>
                     )}

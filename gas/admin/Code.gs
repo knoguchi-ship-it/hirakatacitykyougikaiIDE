@@ -1,4 +1,4 @@
-// BUILD_INPUT_SHA256: 6753761ce07e875eab2f237bd679118ade1b2f90506596dc2b6dcd1489411f38
+// BUILD_INPUT_SHA256: 8ef7775f8aecee465884cc6f23262e1f3f2b2d7fe3eeb42e3931b3d3977d7c0d
 // gas-src/00_core_env.gs — 環境（本番かどうか）・DB の ID・設定のキー。
 // build はこのフォルダの .gs を名前順につなげてから 3 つの split を作る（scripts/lib/gas-source.mjs）。
 
@@ -20836,8 +20836,6 @@ function getSheetHeaderIndex_(ss, tableName, header) {
   return sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0].indexOf(header);
 }
 
-// findRowByColumnValue_ の結果（row 配列 + columns）がこの人物の請求か
-
 // 人物の表示名と所属（会員・職員の行から引く）
 function officerPersonDisplay_(ref, memberMap, staffMap) {
   if (ref.staffId) {
@@ -20856,8 +20854,9 @@ function officerPersonDisplay_(ref, memberMap, staffMap) {
 }
 
 // v297: memberId（個人/賛助）または staffId（事業所職員）のいずれかでチェック
-function isActiveOfficer_(memberId, staffId, ss) {
-  var officers = getRowsAsObjects_(ss, 'T_役員').filter(function(r) {
+// officerRows（任意）: 同じリクエストで読んだ T_役員 の行（読み直さない・TRD §3.3 W8）
+function isActiveOfficer_(memberId, staffId, ss, officerRows) {
+  var officers = (officerRows || getRowsAsObjects_(ss, 'T_役員')).filter(function(r) {
     if (toBoolean_(r['削除フラグ'])) return false;
     if (r['退任日'] && String(r['退任日'] || '') !== '') return false;
     return rowBelongsToOfficerPerson_(r, memberId, staffId);
@@ -21083,77 +21082,161 @@ function getBankAccount_(payload) {
   return rows.length > 0 ? rows[0] : null;
 }
 
+// ── 振込口座・活動報告と経費請求の書き込み（2026-12-20・TRD §3.3 W1〜W8・データ・IF §15.7・docs/340 §10）────
+// 会員の口座・請求・添付と、管理の口座・承認・却下・削除の 10 本が共有する。
+// - 操作ID 必須。鍵の中で、読む → 確かめる → 計画 → 本体の行と操作記録を 1 回の一括書き込み（runRecordedOperation_）
+// - 状態の確認は計画の中（同じ操作ID の 2 回目は確かめずに前の結果を返す）。入力の形は鍵を取る前に確かめる
+// - キャッシュの消去・Drive の操作は書けた後・鍵の外（W5）。結果の要約に口座番号・名義・金額・内容・ファイル名を入れない
+// - initializeSchemaIfNeeded_ は鍵を取る前に呼ぶ（中で同じスクリプトの鍵を取って手放すため）
+// ※ build pruner の罠を避けるため、正規表現リテラルと引数名 action を使わない（gas-admin-tool §4）
+var CLAIM_TABLE_ = 'T_請求';
+var BANK_ACCOUNT_TABLE_ = 'T_振込口座';
+var CLAIM_BASE_COLUMNS_ = ['請求ID', '会員ID', '職員ID', '請求状態', '削除フラグ', '更新日時'];
+var CLAIM_CONTENT_COLUMNS_ = ['役職コード', '組織コード', '種別コード', '請求金額', '活動日', '活動内容', '添付ファイルURL'];
+var CLAIM_DECISION_COLUMNS_ = ['承認者メール', '承認日時', '却下理由'];
+var BANK_ACCOUNT_COLUMNS_ = ['口座ID', '会員ID', '職員ID', '金融機関名', '金融機関コード', '支店名', '支店コード', '口座種別', '口座番号', '口座名義カナ', '備考', '削除フラグ', '作成日時', '更新日時'];
+// runRecordedOperation_ が「一括書き込みが拒否された（何も書いていない）」ときに返す文面の一部。
+// 添付のアップロードで、作ったファイルを片付けてよいか（行が指していないと言えるか）の判定にだけ使う
+var OFFICER_MONEY_NOT_APPLIED_TEXT_ = 'データは変わっていません';
+
+// 鍵の中で、記録つきの 1 操作を実行する。planFn(tx, ss) は確かめてから計画に積み、結果の要約（個人情報なし）を返す
+function runOfficerMoneyWrite_(payload, actionName, planFn) {
+  var operationId = normalizeOperationId_(payload && payload.operationId);
+  var actorId = operationActorOf_(payload);
+  var ss = getOrCreateDatabase_();
+  initializeSchemaIfNeeded_(ss);
+  var lock = LockService.getScriptLock();
+  lock.waitLock(LOCK_WAIT_TIMEOUT_MS);
+  try {
+    return runRecordedOperation_({
+      ss: ss, operationId: operationId, actionName: actionName, boundary: APP_SECURITY_BOUNDARY, actorId: actorId,
+    }, function(tx) { return planFn(tx, ss); });
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+// 応答: 結果の要約 + 書けた後の作用の結果 + operationId・alreadyApplied（データ・IF §15.7）
+function officerMoneyAnswer_(outcome, extra) {
+  return Object.assign({}, outcome.result, extra || {}, { operationId: outcome.operationId, alreadyApplied: outcome.alreadyApplied });
+}
+
+// データの異常（列の欠け・ID の重複）は要確認通知に出してから止める（W6）。通常の入力の誤りは通知しない
+function failOfficerMoneyAnomaly_(ss, message) {
+  notifyMembershipChatSafely_(ss, 'ANOMALY', {
+    '手続種別': '役員の振込口座・請求',
+    '異常内容': message + ' 管理者がデータ構造を確認してください。',
+  });
+  throw new Error(message + ' 管理者に連絡してください（データは変わっていません）。');
+}
+
+function assertOfficerMoneyColumns_(ss, tableName, headers, names) {
+  var missing = [];
+  for (var i = 0; i < names.length; i += 1) if (headers.indexOf(names[i]) < 0) missing.push(names[i]);
+  if (missing.length) failOfficerMoneyAnomaly_(ss, '表「' + tableName + '」に列「' + missing.join('」「') + '」がありません。');
+}
+
+// 読んだ行（found: { index, row }。行の位置 index はシートの index + 2 行目）の列を変える計画を積む（差分セルだけ）。
+// changes の列が表に無ければ書かない（必須の列は呼ぶ側が assertOfficerMoneyColumns_ で確かめる）
+function txUpdateOfficerMoneyRow_(tx, tableName, found, changes) {
+  var headers = txHeaders_(tx, tableName);
+  var orig = headers.map(function(h) { return found.row[h] === undefined ? '' : found.row[h]; });
+  var next = orig.slice();
+  Object.keys(changes).forEach(function(key) {
+    var c = headers.indexOf(key);
+    if (c >= 0) next[c] = changes[key];
+  });
+  txUpdateRow_(tx, tableName, found.index + 2, orig, next);
+}
+
+// 数字だけで minLen〜maxLen 文字か（正規表現を使わない）
+function isDigitsOfLength_(s, minLen, maxLen) {
+  if (s.length < minLen || s.length > maxLen) return false;
+  for (var i = 0; i < s.length; i += 1) {
+    var ch = s.charCodeAt(i);
+    if (ch < 48 || ch > 57) return false;
+  }
+  return true;
+}
+
+// 口座の入力を整えて確かめる。画面（OfficerManagement・OfficerStatusCard）と同じ形を確かめる。画面の検査だけを防御にしない（AGENTS §6）
+function bankAccountFieldsFromPayload_(payload) {
+  var f = {
+    bankName: String(payload.bankName || '').trim(),
+    bankCode: String(payload.bankCode || '').trim(),
+    branchName: String(payload.branchName || '').trim(),
+    branchCode: String(payload.branchCode || '').trim(),
+    accountType: String(payload.accountType || '普通').trim(),
+    accountNumber: String(payload.accountNumber || '').trim(),
+    accountHolderKana: String(payload.accountHolderKana || '').trim(),
+    note: String(payload.note || '').trim(),
+  };
+  if (!isDigitsOfLength_(f.bankCode, 4, 4)) throw new Error('金融機関コードは4桁の数字で入力してください。');
+  if (!isDigitsOfLength_(f.branchCode, 3, 3)) throw new Error('支店コードは3桁の数字で入力してください。');
+  if (!isDigitsOfLength_(f.accountNumber, 1, 7)) throw new Error('口座番号は1〜7桁の数字で入力してください。');
+  return f;
+}
+
+// その人の削除されていない口座（最初の 1 行・今どおり）。{ index, row } か null
+function findActiveBankAccount_(ss, person) {
+  var rows = getRowsAsObjects_(ss, BANK_ACCOUNT_TABLE_);
+  for (var i = 0; i < rows.length; i += 1) {
+    if (toBoolean_(rows[i]['削除フラグ'])) continue;
+    if (rowBelongsToOfficerPerson_(rows[i], person.memberId, person.staffId)) return { index: i, row: rows[i] };
+  }
+  return null;
+}
+
+// 口座の保存を計画に積む（無ければ行を足し、あれば差分セル）。person は officerPersonRef_ 済み
+function planBankAccountSave_(tx, ss, person, fields) {
+  assertOfficerMoneyColumns_(ss, BANK_ACCOUNT_TABLE_, txHeaders_(tx, BANK_ACCOUNT_TABLE_), BANK_ACCOUNT_COLUMNS_);
+  var found = findActiveBankAccount_(ss, person);
+  var nowIso = new Date().toISOString();
+  var values = {
+    '会員ID': person.memberId, '職員ID': person.staffId,
+    '金融機関名': fields.bankName, '金融機関コード': fields.bankCode,
+    '支店名': fields.branchName, '支店コード': fields.branchCode,
+    '口座種別': fields.accountType, '口座番号': fields.accountNumber,
+    '口座名義カナ': fields.accountHolderKana, '備考': fields.note,
+    '削除フラグ': false, '更新日時': nowIso,
+  };
+  if (found) {
+    if (!found.row['作成日時']) values['作成日時'] = nowIso;
+    txUpdateOfficerMoneyRow_(tx, BANK_ACCOUNT_TABLE_, found, values);
+    return { accountId: String(found.row['口座ID'] || ''), created: false };
+  }
+  var accountId = Utilities.getUuid();
+  txAppend_(tx, BANK_ACCOUNT_TABLE_, Object.assign({ '口座ID': accountId, '作成日時': nowIso }, values));
+  return { accountId: accountId, created: true };
+}
+
+// 管理画面の口座の保存（saveAdminBankAccount・対象の人は payload の memberId / staffId）
 function saveBankAccount_(payload) {
   var memberId = String(payload.memberId || '').trim();
   var staffId  = String(payload.staffId  || '').trim();
   if (!memberId && !staffId) throw new Error('会員IDまたは職員IDが必要です。');
-  // 画面（OfficerManagement）と同じ形を確かめる。画面の検査だけを防御にしない（AGENTS §6）
-  if (!/^\d{4}$/.test(String(payload.bankCode || '').trim())) throw new Error('金融機関コードは4桁の数字で入力してください。');
-  if (!/^\d{3}$/.test(String(payload.branchCode || '').trim())) throw new Error('支店コードは3桁の数字で入力してください。');
-  if (!/^\d{1,7}$/.test(String(payload.accountNumber || '').trim())) throw new Error('口座番号は1〜7桁の数字で入力してください。');
-
-  var ss    = getOrCreateDatabase_();
-  initializeSchemaIfNeeded_(ss);
-  var sheet = ss.getSheetByName('T_振込口座');
-  if (!sheet) throw new Error('T_振込口座 が見つかりません。');
-
-  var existing = getRowsAsObjects_(ss, 'T_振込口座');
-  var found = null;
-  for (var i = 0; i < existing.length; i += 1) {
-    if (toBoolean_(existing[i]['削除フラグ'])) continue;
-    if (rowBelongsToOfficerPerson_(existing[i], memberId, staffId)) { found = findRowByColumnValue_(sheet, '口座ID', existing[i]['口座ID']); break; }
-  }
+  var fields = bankAccountFieldsFromPayload_(payload);
   var person = officerPersonRef_(memberId, staffId);
-
-  var nowIso    = new Date().toISOString();
-  var accountId = found ? String(found.row[found.columns['口座ID']] || '') : Utilities.getUuid();
-  var newData   = {
-    '口座ID': accountId, '会員ID': person.memberId, '職員ID': person.staffId,
-    '金融機関名':   String(payload.bankName          || '').trim(),
-    '金融機関コード': String(payload.bankCode        || '').trim(),
-    '支店名':       String(payload.branchName        || '').trim(),
-    '支店コード':   String(payload.branchCode        || '').trim(),
-    '口座種別':     String(payload.accountType       || '普通').trim(),
-    '口座番号':     String(payload.accountNumber     || '').trim(),
-    '口座名義カナ': String(payload.accountHolderKana || '').trim(),
-    '備考':         String(payload.note              || '').trim(),
-    '削除フラグ': false,
-    '作成日時': found ? String(found.row[found.columns['作成日時']] || nowIso) : nowIso,
-    '更新日時': nowIso,
-  };
-
-  if (found) {
-    var row = found.row.slice();
-    var cols = found.columns;
-    Object.keys(newData).forEach(function(key) { if (cols[key] != null) row[cols[key]] = newData[key]; });
-    sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
-  } else {
-    appendRowsByHeaders_(ss, 'T_振込口座', [newData]);
-  }
-  return { accountId: accountId };
+  var outcome = runOfficerMoneyWrite_(payload, 'saveAdminBankAccount', function(tx, ss) {
+    return planBankAccountSave_(tx, ss, person, fields);
+  });
+  return officerMoneyAnswer_(outcome);
 }
 
+// 管理画面の口座の削除（deleteAdminBankAccount・削除フラグ）
 function deleteBankAccount_(payload) {
   var memberId = String(payload.memberId || '').trim();
   var staffId  = String(payload.staffId  || '').trim();
-
-  var ss    = getOrCreateDatabase_();
-  initializeSchemaIfNeeded_(ss);
-  var sheet = ss.getSheetByName('T_振込口座');
-  var rows  = getRowsAsObjects_(ss, 'T_振込口座');
-  var found = null;
   if (!officerPersonKey_(memberId, staffId)) throw new Error('会員IDまたは職員IDが必要です。');
-  for (var i = 0; i < rows.length; i += 1) {
-    if (toBoolean_(rows[i]['削除フラグ'])) continue;
-    if (rowBelongsToOfficerPerson_(rows[i], memberId, staffId)) { found = findRowByColumnValue_(sheet, '口座ID', rows[i]['口座ID']); break; }
-  }
-  if (!found) throw new Error('口座情報が見つかりません。');
-
-  var row = found.row.slice();
-  row[found.columns['削除フラグ']] = true;
-  row[found.columns['更新日時']]   = new Date().toISOString();
-  sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
-  return { deleted: true };
+  var person = officerPersonRef_(memberId, staffId);
+  var outcome = runOfficerMoneyWrite_(payload, 'deleteAdminBankAccount', function(tx, ss) {
+    assertOfficerMoneyColumns_(ss, BANK_ACCOUNT_TABLE_, txHeaders_(tx, BANK_ACCOUNT_TABLE_), BANK_ACCOUNT_COLUMNS_);
+    var found = findActiveBankAccount_(ss, person);
+    if (!found) throw new Error('口座情報が見つかりません。');
+    txUpdateOfficerMoneyRow_(tx, BANK_ACCOUNT_TABLE_, found, { '削除フラグ': true, '更新日時': new Date().toISOString() });
+    return { deleted: true, accountId: String(found.row['口座ID'] || '') };
+  });
+  return officerMoneyAnswer_(outcome);
 }
 
 // 会員自身の役員ステータス + 口座取得（会員ポータル用）
@@ -21357,6 +21440,24 @@ var CLAIM_MAX_BYTES = 10 * 1024 * 1024; // 10 MB
 
 // ---------- 請求 CRUD ----------
 
+// 会員マイページの本人（セッションから決める。payload の申告は信じない）
+
+// 請求の行を探す。同じ請求ID が 2 行ならデータの異常で止める。無い・削除済みは「見つかりません」
+function findClaimForWrite_(tx, ss, claimId) {
+  assertOfficerMoneyColumns_(ss, CLAIM_TABLE_, txHeaders_(tx, CLAIM_TABLE_), CLAIM_BASE_COLUMNS_);
+  var rows = getRowsAsObjects_(ss, CLAIM_TABLE_);
+  var found = null;
+  for (var i = 0; i < rows.length; i += 1) {
+    if (String(rows[i]['請求ID'] || '') !== claimId) continue;
+    if (found) failOfficerMoneyAnomaly_(ss, '表「' + CLAIM_TABLE_ + '」に同じ請求IDの行が 2 行あります。');
+    found = { index: i, row: rows[i] };
+  }
+  if (!found || toBoolean_(found.row['削除フラグ'])) throw new Error('請求が見つかりません。');
+  return found;
+}
+
+
+// 請求の提出・申請中の編集（submitClaim・docs/340 §10・データ・IF §15.7）
 
 
 function getClaims_(payload) {
@@ -21390,73 +21491,60 @@ function getClaims_(payload) {
   }).sort(function(a, b) { return (b['作成日時'] || '').localeCompare(a['作成日時'] || ''); });
 }
 
-function approveClaim_(payload) {
+// 管理画面の請求の承認・却下・削除（approveClaim・rejectClaim・adminDeleteClaim）が共有する。
+// changesFn(found, nowIso) は確かめてから変える列を返す
+function decideClaimByAdmin_(payload, actionName, columns, changesFn, resultOf) {
   var claimId = String(payload.claimId || '').trim();
   if (!claimId) throw new Error('請求IDは必須です。');
+  var outcome = runOfficerMoneyWrite_(payload, actionName, function(tx, ss) {
+    var found = findClaimForWrite_(tx, ss, claimId);
+    if (columns.length) assertOfficerMoneyColumns_(ss, CLAIM_TABLE_, txHeaders_(tx, CLAIM_TABLE_), columns);
+    txUpdateOfficerMoneyRow_(tx, CLAIM_TABLE_, found, changesFn(found, new Date().toISOString()));
+    return resultOf(claimId);
+  });
+  if (!outcome.alreadyApplied) clearAllDataCache_();
+  return officerMoneyAnswer_(outcome);
+}
 
-  var ss = getOrCreateDatabase_();
-  var sheet = ss.getSheetByName('T_請求');
-  var found = findRowByColumnValue_(sheet, '請求ID', claimId);
-  if (!found || toBoolean_(found.row[found.columns['削除フラグ']])) throw new Error('請求が見つかりません。');
-  if (String(found.row[found.columns['請求状態']] || '') === '支払い済み') throw new Error('支払い済みの請求は状態を変更できません。');
-
-  var nowIso = new Date().toISOString();
-  var row = found.row.slice();
-  row[found.columns['請求状態']]    = '承認済み';
-  row[found.columns['承認者メール']] = String(Session.getActiveUser().getEmail() || '').toLowerCase();
-  row[found.columns['承認日時']]     = nowIso;
-  row[found.columns['却下理由']]     = '';
-  row[found.columns['更新日時']]     = nowIso;
-  sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
-  clearAllDataCache_();
-  return { approved: true, claimId: claimId };
+function approveClaim_(payload) {
+  var approver = String(Session.getActiveUser().getEmail() || '').toLowerCase();
+  return decideClaimByAdmin_(payload, 'approveClaim', CLAIM_DECISION_COLUMNS_, function(found, nowIso) {
+    if (String(found.row['請求状態'] || '') === '支払い済み') throw new Error('支払い済みの請求は状態を変更できません。');
+    return { '請求状態': '承認済み', '承認者メール': approver, '承認日時': nowIso, '却下理由': '', '更新日時': nowIso };
+  }, function(claimId) { return { approved: true, claimId: claimId }; });
 }
 
 function rejectClaim_(payload) {
-  var claimId = String(payload.claimId || '').trim();
   var reason  = String(payload.reason  || '').trim();
-  if (!claimId)         throw new Error('請求IDは必須です。');
+  if (!String(payload.claimId || '').trim()) throw new Error('請求IDは必須です。');
   if (reason.length < 5) throw new Error('却下理由は5文字以上入力してください。');
-
-  var ss = getOrCreateDatabase_();
-  var sheet = ss.getSheetByName('T_請求');
-  var found = findRowByColumnValue_(sheet, '請求ID', claimId);
-  if (!found || toBoolean_(found.row[found.columns['削除フラグ']])) throw new Error('請求が見つかりません。');
-  if (String(found.row[found.columns['請求状態']] || '') === '支払い済み') throw new Error('支払い済みの請求は却下できません。');
-
-  var nowIso = new Date().toISOString();
-  var row = found.row.slice();
-  row[found.columns['請求状態']]    = '却下';
-  row[found.columns['却下理由']]    = reason;
-  row[found.columns['承認者メール']] = String(Session.getActiveUser().getEmail() || '').toLowerCase();
-  row[found.columns['承認日時']]    = nowIso;
-  row[found.columns['更新日時']]    = nowIso;
-  sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
-  clearAllDataCache_();
-  return { rejected: true, claimId: claimId };
+  var approver = String(Session.getActiveUser().getEmail() || '').toLowerCase();
+  // 却下理由は行にだけ書き、結果の要約（操作記録）には入れない
+  return decideClaimByAdmin_(payload, 'rejectClaim', CLAIM_DECISION_COLUMNS_, function(found, nowIso) {
+    if (String(found.row['請求状態'] || '') === '支払い済み') throw new Error('支払い済みの請求は却下できません。');
+    return { '請求状態': '却下', '却下理由': reason, '承認者メール': approver, '承認日時': nowIso, '更新日時': nowIso };
+  }, function(claimId) { return { rejected: true, claimId: claimId }; });
 }
 
+// 会員の取下げ（deleteMyClaim・本人の申請中の請求だけ）
 
 function adminDeleteClaim_(payload) {
-  var claimId = String(payload.claimId || '').trim();
-  if (!claimId) throw new Error('請求IDは必須です。');
-
-  var ss = getOrCreateDatabase_();
-  var sheet = ss.getSheetByName('T_請求');
-  var found = findRowByColumnValue_(sheet, '請求ID', claimId);
-  if (!found || toBoolean_(found.row[found.columns['削除フラグ']])) throw new Error('請求が見つかりません。');
-
-  var row = found.row.slice();
-  row[found.columns['削除フラグ']] = true;
-  row[found.columns['更新日時']]   = new Date().toISOString();
-  sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
-  clearAllDataCache_();
-  return { deleted: true, claimId: claimId };
+  return decideClaimByAdmin_(payload, 'adminDeleteClaim', [], function(found, nowIso) {
+    return { '削除フラグ': true, '更新日時': nowIso };
+  }, function(claimId) { return { deleted: true, claimId: claimId }; });
 }
 
 // ---------- 添付ファイル管理 ----------
 
+// data URL の先頭（data:…;base64,）を外す（正規表現を使わない）
 
+// 添付のアップロード（uploadClaimAttachment・docs/340 §10.3）。
+// Drive のファイルは一括書き込みに入らないので、失敗しても行は残らず、残るのは高々非公開のファイル 1 つになる順にする:
+//   確かめる → ファイルを非公開で作る → 請求の行の添付の列（保存前の請求は操作記録だけ）を 1 回で書く → 鍵の外で公開
+
+// 書けなかった（または書けたか分からない）ときに、作ったファイルを片付けるか知らせる（docs/340 §10.3）
+
+// 添付の削除（removeClaimAttachment）。行から外して書けた後・鍵の外でゴミ箱へ移す（以前は書く前に移していた）
 
 // ============================================================
 // v297: 役員紐づけ変更 / 退職自動退任

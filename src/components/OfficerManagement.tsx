@@ -10,6 +10,7 @@ import {
 } from '../shared/types';
 import { matchesSearchQuery } from '../utils/search';
 import { useRevealOnChange } from '../shared/useRevealOnChange';
+import { useRetainedOperationIds, useSubmitGuard } from '../shared/useSubmitGuard';
 
 interface OfficerManagementProps {
   api: ApiClient;
@@ -935,8 +936,13 @@ const BankAccountTab: React.FC<{
   const [formVisible, setFormVisible] = useState(false);
   const [form, setForm] = useState<BankFormState>(BANK_INITIAL);
   const [formErrors, setFormErrors] = useState<BankFormErrors>({});
-  const [saving, setSaving] = useState(false);
-  const [deleting, setDeleting] = useState(false);
+  // 2026-12-20 docs/340 §10（TRD §3.3 W3・W4）: 送信中は役員の選択・編集・削除・入力欄・保存・キャンセルを止める。
+  // pending は「何を送っているか」の表示だけ。押し直しでは同じ操作ID
+  const { busy, run } = useSubmitGuard();
+  const opIds = useRetainedOperationIds();
+  const [pending, setPending] = useState<'save' | 'delete' | null>(null);
+  const saving = pending === 'save';
+  const deleting = pending === 'delete';
   const [serverError, setServerError] = useState<string | null>(null);
 
   const selectedSubject = useMemo(
@@ -972,6 +978,8 @@ const BankAccountTab: React.FC<{
   };
 
   const openForm = () => {
+    if (busy) return;
+    if (selectedSubject) opIds.done(`save:${selectedSubject.key}`); // 開き直したフォームは新しい操作
     setForm(
       account
         ? {
@@ -1000,28 +1008,34 @@ const BankAccountTab: React.FC<{
     setFormErrors(errs);
     if (Object.keys(errs).length > 0) return;
 
-    setSaving(true);
-    setServerError(null);
-    try {
-      const payload: SaveBankAccountPayload = {
-        ...bankAccountSubjectPayload(selectedSubject),
-        bankName: form.bankName.trim(),
-        bankCode: form.bankCode.trim(),
-        branchName: form.branchName.trim(),
-        branchCode: form.branchCode.trim(),
-        accountType: form.accountType,
-        accountNumber: form.accountNumber.trim(),
-        accountHolderKana: form.accountHolderKana.trim(),
-        note: form.note.trim(),
-      };
-      await api.saveAdminBankAccount(payload);
-      await loadAccount(selectedSubject);
-      setFormVisible(false);
-    } catch (e: any) {
-      setServerError(e?.message || '保存に失敗しました。');
-    } finally {
-      setSaving(false);
-    }
+    const subject = selectedSubject;
+    const key = `save:${subject.key}`;
+    await run(async () => {
+      setPending('save');
+      setServerError(null);
+      try {
+        const payload: SaveBankAccountPayload & { operationId: string } = {
+          operationId: opIds.idFor(key),
+          ...bankAccountSubjectPayload(subject),
+          bankName: form.bankName.trim(),
+          bankCode: form.bankCode.trim(),
+          branchName: form.branchName.trim(),
+          branchCode: form.branchCode.trim(),
+          accountType: form.accountType,
+          accountNumber: form.accountNumber.trim(),
+          accountHolderKana: form.accountHolderKana.trim(),
+          note: form.note.trim(),
+        };
+        await api.saveAdminBankAccount(payload);
+        opIds.done(key);
+        await loadAccount(subject);
+        setFormVisible(false);
+      } catch (e: any) {
+        setServerError(e?.message || '保存に失敗しました。');
+      } finally {
+        setPending(null);
+      }
+    });
   };
 
   const handleDelete = async () => {
@@ -1029,18 +1043,24 @@ const BankAccountTab: React.FC<{
       setServerError('対象役員を選択してください。');
       return;
     }
+    if (busy) return;
     if (!window.confirm('この口座情報を削除しますか？')) return;
-    setDeleting(true);
-    setServerError(null);
-    try {
-      await api.deleteAdminBankAccount(bankAccountSubjectPayload(selectedSubject));
-      setAccount(null);
-      setFormVisible(false);
-    } catch (e: any) {
-      setServerError(e?.message || '削除に失敗しました。');
-    } finally {
-      setDeleting(false);
-    }
+    const subject = selectedSubject;
+    const key = `delete:${subject.key}`;
+    await run(async () => {
+      setPending('delete');
+      setServerError(null);
+      try {
+        await api.deleteAdminBankAccount({ ...bankAccountSubjectPayload(subject), operationId: opIds.idFor(key) });
+        opIds.done(key);
+        setAccount(null);
+        setFormVisible(false);
+      } catch (e: any) {
+        setServerError(e?.message || '削除に失敗しました。');
+      } finally {
+        setPending(null);
+      }
+    });
   };
 
   // 口座フォームの id（Field の htmlFor と入力欄の id を揃える）
@@ -1059,6 +1079,7 @@ const BankAccountTab: React.FC<{
             aria-label="対象役員"
             aria-describedby={bid('subject-hint')}
             value={selectedSubjectKey}
+            disabled={busy}
             onChange={e => handleSelectSubject(e.target.value)}
             className={inputCls}
           >
@@ -1080,11 +1101,11 @@ const BankAccountTab: React.FC<{
             <h3 className="text-sm font-semibold text-slate-800">振込口座情報</h3>
             {!formVisible && account !== undefined && (
               <div className="flex gap-2">
-                <button type="button" onClick={openForm} className={btnAction}>
+                <button type="button" onClick={openForm} disabled={busy} className={`${btnAction} disabled:opacity-50`}>
                   {account ? '編集' : '口座を登録'}
                 </button>
                 {account && (
-                  <button type="button" onClick={handleDelete} disabled={deleting} className={btnDanger}>
+                  <button type="button" onClick={handleDelete} disabled={busy} className={btnDanger}>
                     {deleting ? '…' : '削除'}
                   </button>
                 )}
@@ -1128,7 +1149,8 @@ const BankAccountTab: React.FC<{
 
           {/* 入力フォーム */}
           {formVisible && (
-            <div className="space-y-4 pt-2">
+            // 送信中は入力欄・保存・キャンセルを止める（UI/UX §7「送信中の操作」）
+            <fieldset disabled={busy} className="min-w-0 space-y-4 pt-2">
               <div className="grid gap-4 sm:grid-cols-2">
                 <Field id={bid('bankName')} label="金融機関名" required error={formErrors.bankName}>
                   <input
@@ -1236,14 +1258,14 @@ const BankAccountTab: React.FC<{
                 <p className="rounded-lg bg-red-50 border border-red-200 px-3 py-2 text-sm text-red-700">{serverError}</p>
               )}
               <div className="flex gap-2">
-                <button type="button" onClick={handleSave} disabled={saving} className={btnPrimary}>
+                <button type="button" onClick={handleSave} disabled={busy} className={btnPrimary}>
                   {saving ? '保存中…' : '口座情報を保存'}
                 </button>
-                <button type="button" onClick={() => { setFormVisible(false); setFormErrors({}); setServerError(null); }} className={btnSecondary}>
+                <button type="button" onClick={() => { setFormVisible(false); setFormErrors({}); setServerError(null); }} disabled={busy} className={btnSecondary}>
                   キャンセル
                 </button>
               </div>
-            </div>
+            </fieldset>
           )}
         </div>
       )}
