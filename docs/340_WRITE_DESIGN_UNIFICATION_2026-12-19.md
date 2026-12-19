@@ -1,0 +1,105 @@
+# 340. 書き込みの設計原則の統一（全機能）（2026-12-19）
+
+枚方市介護支援専門員連絡協議会 会員システム
+版数: 1.0 ／ 作成: 2026-12-19 ／ 状態: **設計・仕様書へ反映済み・未実装（判断 D1〜D6 待ち）**
+
+> **本書の位置づけ**: 書き込みの設計原則を、公開ポータル・会員マイページ・管理画面の**全機能**で統一するための経緯・現状の事実・棚卸し・進め方。
+> **原則そのものの正本は TRD §3.3（W1〜W8）**、画面の送信中の扱いは UI/UX 定義書 §7「送信中の操作」。本書には原則の条文を再掲しない。
+
+## 1. 背景
+
+2026-12-19、ステージングで研修の公開申込を確かめた（`docs/338` 付録 A §4 の #4）。そこで次が見つかった。
+
+- 「申込する」は送信中に押せなくなるが、判定が再描画頼みで、再描画の前の 2 回押しを止められない。**「戻る」は送信中も押せる**
+- 申込に操作ID（冪等キー）が無い。応答が届かず再送すると「既に申込済みです」と返り、**申込ID を失う**
+- 外部申込者・申込・申込者数を別々に書く。途中で失敗すると**外部申込者だけが残る**。「受付の準備中」の確認が外部申込者を書いた後にある
+- 鍵を持ったまま受付メールを送ろうとする
+- **申込の送信が 12.2 秒**（開発者ツールと同じ情報で計測。サーバーの処理待ちが 12.2 秒・接続 0 秒・応答 176 バイト）
+
+operator の指摘（2026-12-19）: **ここまで改修した機能と未改修の機能で、設計思想が大きく違う。研修だけでなく LINE など改修前の機能も含め、公開ポータル・管理画面のすべてで統一する。まず文書から。**
+
+## 2. 現状の事実（コードで確かめた・2026-12-19）
+
+### 2.1 改修済みの側にある原則
+
+| 原則 | 出どころ | 実装 |
+|---|---|---|
+| 確かめてから書く・書く計画・1 回の一括書き込み | `docs/316` §2・§4・§5 | `createSheetWriteTx_`・`txUpdateRow_`・`txAppend_`・`txCommit_`（`gas-src/02_core_data.gs`） |
+| 操作ID・完了の記録・結果の照会 | `docs/316` §6 | `src/shared/memberConversionOutcome.ts`・`confirmConversionAppliedViaApi_`・`getMemberConversionResult` |
+| 外への作用は DB の後 | `docs/316` §4 の 5 | 会員種別の移行 |
+| データ異常の要確認通知 | `docs/316` §5 | `notifyMembershipChatSafely_` の `ANOMALY` |
+| 画面の初期表示は完成品・書き込みの最下層で古い印 | `docs/325`・`328`・`332` | `markSnapshotStale_` ほか |
+
+### 2.2 全体への適用状況
+
+- 書き込みをしうる action（読み取りの接頭辞 `PREVIEW_READ_ACTION_PREFIXES` で始まらないもの）は **公開 8・会員 14・管理 84 の計 106 本**（`gas-src/10_api_entry.gs` の 3 つの登録簿から機械的に抽出。読み取りしかしないものも含みうる）
+- **一括書き込み（`txCommit_`）を使うのは 1 か所だけ**（会員種別の移行 `convertMemberType`・`gas-src/30_members.gs`）
+- **操作ID を使うのも会員種別の移行だけ**
+- 研修の書き込み 9 関数は、どちらも使っていない。公開の取消 `cancelTrainingExternal_` と、名簿の追加・ゲスト追加・取消・更新は**鍵も使っていない**（申込だけが鍵を使う）
+
+### 2.3 統一の前提になる制約（新しく分かったこと）
+
+1. **Sheets API を呼ぶ `sheetsApiBatchUpdate_` が保守ツールのファイル（`gas-src/90_ops_maintenance.gs`）にあり、公開・会員の生成物に入っていない。** 一括書き込みを全機能で使うには、共通の層へ移す必要がある。公開・会員の OAuth の範囲（`spreadsheets`・`script.external_request`）は既にあり、範囲を広げる必要はない（2026-12-19 に 3 つの `appsscript.json` を確認）
+2. **スクリプトの鍵（`LockService.getScriptLock`）はプロジェクトごとに別。** 公開・会員・管理のプロジェクトからの書き込みは互いに待ち合わせない（`docs/316` §2 の 1 にも記載）。研修の定員のように**3 つのプロジェクトから数が動くもの**は、鍵だけでは定員を守れない（D2）
+3. **Sheets API で書いた直後は、同じ実行の SpreadsheetApp が古い内容を返す**（`docs/316` §5・`docs/317` P0 で実測）。書き込みの後で読む今の作り（申込者数の更新など）は、そのまま一括書き込みへ移せない
+
+## 3. 統一の方針
+
+- 原則は **TRD §3.3（W1〜W8）を正本**とし、全 action・定期ジョブに当てる。新しく作る機能は最初から従う。既存の機能は §5 の順で直す
+- **部品は 1 つ**: 一括書き込み・操作ID・結果の照会・送信中の画面の扱いを共通部品にし、機能ごとに作り直さない（`AGENTS.md` L2.1 の単一情報源のレジストリに登録する）
+- 直すたびに、その機能の**検査を先に書き、直す前のコードで落ちる**ことを確かめる（`AGENTS.md` L3.1 のテストの 3 通り）
+
+## 4. 棚卸し（書き込みの action を領域ごとに）
+
+状態の凡例: **済** = W1〜W3 を満たす ／ **未** = 一括書き込みも操作ID も使っていない（2.2 の事実から確定） ／ W4〜W8 の個別の状況は、直す段で 1 本ずつ確かめる（**未調査**）。
+
+| 領域 | action（公開・会員・管理） | 状態 |
+|---|---|---|
+| 会員種別の移行 | `convertMemberType` | **済**（W1〜W3。W4・W5 は未調査） |
+| 研修（申込・取消・名簿） | 公開 `applyTrainingExternal`・`cancelTrainingExternal` ／ 会員 `applyTraining`・`cancelTraining` ／ 管理 `addRosterEntry`・`addGuestRosterEntry`・`cancelRosterEntry`・`updateRosterEntry`・`saveAttendance`・`saveAttendanceBatch` | 未 |
+| 研修（登録・ファイル・メール） | `saveTraining`・`softDeleteTraining`・`restoreTraining`・`uploadTrainingFile`・`regenerateThumbnailForTraining`・`setupTrainingFileFolder`・`sendTrainingReminder`・`sendTrainingMail`・`generateTrainingEmail` | 未 |
+| 公式 LINE | `saveLinePostRequest`・`uploadLinePostAttachment`・`transitionLinePostRequest`・`deleteLinePostRequest`・`setupLinePostAssetsFolder` | 未 |
+| 入会・変更申請 | 公開 `submitMemberApplication`・`submitPublicChangeRequest`・`sendPublicOtp`・`verifyPublicOtp`・`verifyMemberIdentityForPublic` ／ 管理 `approveAdminChangeRequest`・`rejectAdminChangeRequest` | 未 |
+| 会員本人の操作 | 会員 `memberLogin`・`requestPasswordReset`・`completePasswordReset`・`changePassword`・`updateMemberSelf`・`withdrawSelf`・`cancelWithdrawalSelf`・`saveMyBankAccount`・`submitClaim`・`deleteMyClaim`・`uploadClaimAttachment`・`removeClaimAttachment` | 未 |
+| 会員・職員の管理 | `updateMember`・`updateStaff`・`updatePersonsBatch`・`removeStaffFromOffice`・`withdrawMember`・`scheduleWithdrawMember`・`cancelScheduledWithdraw`・`executeDeleteMember`・`adminResetMemberPassword`・`adminUnlockMemberAccount`・`adminIssueMemberCredential` | 未 |
+| 年会費・請求・支払い | `saveAnnualFeeRecord`・`saveAnnualFeeRecordsBatch`・`savePayment`・`deletePayment`・`approveClaim`・`rejectClaim`・`adminDeleteClaim`・`saveAdminBankAccount`・`deleteAdminBankAccount` | 未 |
+| 役員・組織 | `assignOfficer`・`resignOfficer`・`updateOfficerLinkage`・`updateOfficerRecord`・`saveOrganization`・`deleteOrganization`・`saveOfficerRole`・`deleteOfficerRole` | 未 |
+| メール | `sendBulkMemberMail`・`saveMailTemplate`・`deleteMailTemplate`・`saveBulkMailTemplate`・`deleteBulkMailTemplate`・`saveCredentialEmailTemplate`・`deleteCredentialEmailTemplate` | 未 |
+| 設定・権限・マスタ | `updateSystemSettings`・`saveScreenTextTemplate`・`deleteScreenTextTemplate`・`saveAdminPermission`・`deleteAdminPermission`・`saveRole`・`deleteRole`・`duplicateRole`・`savePaymentType`・`deletePaymentType`・`saveWorkCategory`・`deleteWorkCategory`・`saveRegulation`・`saveRegulationsBatch`・`deleteRegulation`・`saveSharedMemo` | 未 |
+| 名簿の書式・出力 | `saveRosterTemplateV2`・`deleteRosterTemplateV2`・`duplicateRosterTemplateV2`・`exportTableCsv`・`generateMailingListExcel` | 未（出力は読み取りのみの可能性・未調査） |
+| 保守・移行 | `repairDuplicateStaffRecords`・`repairTrainingApplicationApplicantIds`・`repairMemberCareManagerDuplicates`・`backupMigrationTargets`・`seedDemoData` | 対象外の候補（D5） |
+| 公開の表示 | `refreshPublicBoot` | 完成品の書き込みだけ（`docs/332` §14）。W2・W3 の対象外の候補 |
+
+定期ジョブ（時間トリガー）は `scripts/menu-registry.mjs` と別の登録になっているため、直す段で一覧にする（未調査）。
+
+## 5. 進め方（案）
+
+| 段 | 中身 | 備考 |
+|---|---|---|
+| 0 | 仕様書に原則を書く（TRD §3.3・UI/UX §7）。本書 | **本書と同時に反映済み** |
+| 1 | 共通部品: `sheetsApiBatchUpdate_` を共通の層へ移す・操作ID の記録と照会を機能に依らない形にする（D1）・送信中の画面の共通部品（W4） | 境界の検査（`security:public-boundary` ほか）が通ることを確かめる |
+| 2 | 研修の申込・取消・名簿（定員が絡む書き込み） | 1 本目の募集（`docs/338`）の前に要る。D2 の決定が前提 |
+| 3 | 公式 LINE | operator 指定（2026-12-19） |
+| 4 | 入会・変更申請・会員本人の操作（公開・会員の書き込み） | 外から届く書き込み。二重送信が起きやすい |
+| 5 | 会員・職員の管理・年会費・請求・役員 | 複数表に書くものから |
+| 6 | 設定・権限・マスタ・メールの書式 | 1 行の上書き保存が多く、W3 の対象外になるものが多い見込み |
+
+段ごとに「仕様書 → 検査（直す前に落ちる）→ 実装 → ステージングで再テスト」。
+
+## 6. 決めること
+
+| No | 事項 | AI の推奨 |
+|---|---|---|
+| D1 | 操作ID の完了記録の置き場所。今は会員種別の移行だけが `T_人物統合ログ` に書いている | 新しい表 `T_操作記録`（操作ID・action・結果の要約・日時）を 1 つ作り、全機能が同じ一括書き込みで書く。保持期間を決める（例: 90 日で物理削除） |
+| D2 | 定員の守り方。鍵はプロジェクトごとに別で、公開・会員・管理からの申込・取消・名簿の追加は互いに並ばない | 書いた後に Sheets API で数え直し、定員を超えていたら**その申込だけを取り消して「満員」と返す**（補償）。または、定員の数に影響する書き込みをすべて 1 つのプロジェクト経由にする。どちらも実測してから決める |
+| D3 | 同じ人が別のブラウザ・別のセッションから同じ研修に申し込んだとき。operator（2026-12-19）: 意図して送るもので、会員登録も無いので止められない | 二重送信の防止は操作ID（W3）だけで行い、BR-23 の「同じ研修・同じ外部申込者は断る」を外すかを決める（RD の変更） |
+| D4 | W3（操作ID）を当てる範囲 | 「行を足す操作」「複数の表に書く操作」「状態を進める操作（承認・取消など）」は必須。1 行の上書き保存で、2 回書いても結果が同じものは対象外 |
+| D5 | 保守ツール（`_APPLY`）と移行の action に当てるか | 対象外。保守ツールは `/dbops` の手順と operator の承認で守る |
+| D6 | 段 2 以降の順番 | §5 の順 |
+
+## 7. 未確認・推測
+
+- 12.2 秒の内訳（関数の中に時間の記録が無い）。表の全件読みの回数（申込 1 件で 6〜7 回）はコードを読んだ推測
+- D2 の補償方式で、数え直しの間に別の申込が入る場合の扱い
+- 106 本のうち、実際には読み取りしかしない action の数
+- 定期ジョブの一覧
