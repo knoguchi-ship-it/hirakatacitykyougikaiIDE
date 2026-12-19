@@ -917,6 +917,7 @@ function applyTrainingExternalMemoized_(payload, timing) {
   timing.started = Date.now();
   var planned = null;
   var outcome;
+  var overflow = false;
   var lock = LockService.getScriptLock();
   lock.waitLock(LOCK_WAIT_TIMEOUT_MS);
   timing.locked = Date.now();
@@ -925,16 +926,26 @@ function applyTrainingExternalMemoized_(payload, timing) {
     timing.opened = Date.now();
     var snap = readTrainingApplySnap_(db);
     timing.read = Date.now();
+    var nowIso = new Date().toISOString();
     outcome = runRecordedOperation_({
       ss: db, operationId: operationId, actionName: 'applyTrainingExternal', boundary: 'public', actorId: '', timing: timing,
     }, function(tx) {
       planned = planExternalTrainingApplication_(tx, snap, {
         trainingId: trainingId, name: name, kana: furigana, email: email, phone: phone, officeName: office,
         declaredCm: declaredCm,
-      }, new Date().toISOString());
+      }, nowIso);
       return { applyId: planned.applyId };
     });
     timing.committed = Date.now();
+    // D2: 書いた後に定員を数え直し、超えていたら自分の申込だけを取り消す。送り直しは最初の申込が取り消されていたかを見る
+    var writtenApplyId = String((outcome.result && outcome.result.applyId) || '');
+    if (outcome.alreadyApplied) {
+      overflow = isCapacityOverflowCanceledInSnap_(snap, writtenApplyId);
+    } else {
+      overflow = settleTrainingCapacityAfterCommit_(db, { index: planned.trainingIndex, row: planned.training },
+        writtenApplyId, planned.applicants, nowIso).overflow;
+    }
+    timing.settled = Date.now();
   } catch (e) {
     if (e && e.publicApplyMessage) return JSON.stringify({ success: false, error: e.publicApplyMessage });
     throw e;
@@ -943,6 +954,11 @@ function applyTrainingExternalMemoized_(payload, timing) {
   }
 
   var applyId = String((outcome.result && outcome.result.applyId) || '');
+  if (overflow) {
+    // 定員超過で取り消した（同時に届いた申込に席を譲った）。受付メールは送らない
+    if (!outcome.alreadyApplied) { clearAllDataCache_(); clearAdminDashboardCache_(); }
+    return JSON.stringify({ success: false, error: '定員に達しています' });
+  }
   if (outcome.alreadyApplied) {
     // 同じ申込の送り直し。メールは最初の送信のときに扱った（2 通目を送らない）
     return JSON.stringify({ success: true, data: { applyId: applyId, alreadyApplied: true } });
@@ -958,7 +974,8 @@ function applyTrainingExternalMemoized_(payload, timing) {
     openDb: timing.opened - timing.locked, read: timing.read - timing.opened,
     opRecordLookup: timing.opRecordLookedUp - timing.read, plan: timing.planned - timing.opRecordLookedUp,
     commit: timing.commitCalled - timing.planned, afterCommit: timing.committed - timing.commitCalled,
-    cacheClear: timing.cacheCleared - timing.committed,
+    capacityRecount: timing.settled - timing.committed,
+    cacheClear: timing.cacheCleared - timing.settled,
     mail: timing.mailed - timing.cacheCleared, total: timing.mailed - timing.entered,
   };
   console.log('[applyTrainingExternal] ms ' + JSON.stringify(perf));
@@ -1038,7 +1055,7 @@ function planExternalTrainingApplication_(tx, snap, input, nowIso) {
   if (tHeaders.indexOf('更新日時') >= 0) tNext[tHeaders.indexOf('更新日時')] = nowIso;
   txUpdateRow_(tx, 'T_研修', tIndex + 2, tOrig, tNext);
 
-  return { applyId: applyId, externalId: externalId, training: training, applicants: applicants };
+  return { applyId: applyId, externalId: externalId, training: training, trainingIndex: tIndex, applicants: applicants };
 }
 
 function cancelTrainingExternal_(payload) {

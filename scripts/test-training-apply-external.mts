@@ -46,7 +46,8 @@ const NAMES = ['publicApplyRefusal_', 'planExternalTrainingApplication_', 'planE
   'normalizeOperationId_', 'findOperationRecord_', 'operationRecordResult_', 'txRecordOperation_',
   'confirmRecordAppliedViaApi_', 'runRecordedOperation_',
   'rehearsalCellKey_', 'createSheetWriteTx_', 'txHeaders_', 'txUpdateRow_', 'txAppend_', 'isPlainDateString_', 'isPlainNumberString_',
-  'dateStringToSheetSerial_', 'sheetsApiUserEnteredCell_', 'txBuildRequests_', 'txCommit_'];
+  'dateStringToSheetSerial_', 'sheetsApiUserEnteredCell_', 'txBuildRequests_', 'txCommit_',
+  'rowsFromValues_', 'settleTrainingCapacityAfterCommit_', 'readTrainingApplyRowsViaApi_', 'isCapacityOverflowCanceledInSnap_'];
 
 function load(db: ReturnType<typeof fakeDb>) {
   const env = `
@@ -58,6 +59,12 @@ function load(db: ReturnType<typeof fakeDb>) {
     var Utilities = { getUuid: function() { deps.uuid += 1; return 'abcdef' + deps.uuid + '0-0000-0000'; } };
     var UrlFetchApp = { fetch: function() { return { getResponseCode: function() { return 500; }, getContentText: function() { return ''; } }; } };
     function getRowsAsObjects_(ss, name) { return deps.rowsOf(ss, name); }
+    // Sheets API の読み込み（書いた後の内容を返す）。deps.apiDown なら失敗
+    function fetchSheetsValuesBatch_(ss, ranges, dim) {
+      if (deps.apiDown) return null;
+      return ranges.map(function(r) { return JSON.parse(JSON.stringify(deps.db.sheets[r.slice(1, -1)].values)); });
+    }
+    ${(source.match(/^var TRAINING_CAPACITY_OVERFLOW_NOTE_ = .*;$/m) || [''])[0]}
     function sheetsApiBatchUpdate_(id, requests) { return deps.batch(requests); }
     function toBoolean_(v) { return v === true || String(v).toUpperCase() === 'TRUE'; }
     // 研修の受付期間・申込方法・会員照合は別の検査（test:training-apply-rules ほか）が持つ。ここは差し替える
@@ -80,8 +87,10 @@ function load(db: ReturnType<typeof fakeDb>) {
     function generateTrainingApplyId_() { deps.applySeq += 1; return 'AP-TEST' + deps.applySeq; }
   `;
   const body = env + NAMES.map(fn).join('\n') + `\nreturn { ${NAMES.map((n) => `${n}: ${n}`).join(', ')} };`;
-  const deps = { db, rowsOf, uuid: 0, applySeq: 0, batch: (requests: any[]) => applyBatch(db, requests) };
-  return new Function(body)(deps) as Record<string, (...a: any[]) => any>;
+  const deps: any = { db, rowsOf, uuid: 0, applySeq: 0, batch: (requests: any[]) => applyBatch(db, requests), apiDown: false };
+  const api = new Function(body)(deps) as Record<string, any>;
+  api.__deps = deps;
+  return api as Record<string, (...a: any[]) => any>;
 }
 
 function newDb(opts: { capacity?: number; applied?: unknown[][]; externals?: unknown[][]; mode?: string; asks?: boolean } = {}) {
@@ -551,4 +560,76 @@ test('表の読み込み: T_研修 は SpreadsheetApp、残りの 4 表は 1 回
   assert.deepEqual(viaApi, fallback, '行の数・位置（空行を含む）・末尾の空欄は同じ');
   assert.equal(viaApi['T_会員'][2]['会員ID'], 3, '空行の後の行も同じ位置（シートの 4 行目 = 位置 2）');
   assert.equal(viaApi['T_研修申込'][0]['備考'], '', '末尾の空欄は空文字');
+});
+
+// ── D2: 書いた後に定員を数え直す（別のプロジェクトから同時に届いた申込）──────────────────────────
+function raceTwo(capacity: number, already: number) {
+  const applied = Array.from({ length: already }, (_, i) => {
+    const r: unknown[] = AP_H.map(() => '');
+    r[AP_H.indexOf('申込ID')] = `AP-OLD${i}`; r[AP_H.indexOf('研修ID')] = 'T1'; r[AP_H.indexOf('申込状態コード')] = 'APPLIED'; r[AP_H.indexOf('削除フラグ')] = false;
+    return r;
+  });
+  const db = newDb({ capacity, applied });
+  const gas = load(db);
+  // 2 つのプロジェクトが、どちらも相手が書く前の内容を読んで計画した（鍵は別々）
+  const before = snapOf(db);
+  const plans: any[] = [];
+  const outs = ['op-race-0001', 'op-race-0002'].map((op, k) => gas.runRecordedOperation_(
+    { ss: db, operationId: op, actionName: 'applyTrainingExternal', boundary: 'public', actorId: '' },
+    (tx: any) => { const p = gas.planExternalTrainingApplication_(tx, before, { ...INPUT, email: `race${k}@example.test` }, NOW); plans.push(p); return { applyId: p.applyId }; }));
+  // それぞれ書いた後に数え直す
+  const settled = plans.map((p, k) => gas.settleTrainingCapacityAfterCommit_(db, { index: 0, row: before['T_研修'][0] }, outs[k].result.applyId, p.applicants, NOW));
+  return { db, gas, plans, outs, settled };
+}
+
+test('★D2: 最後の 1 席に 2 つの経路から同時に申し込むと、後に書かれた申込だけを取り消して「満員」にする', () => {
+  const { db, settled, outs } = raceTwo(2, 1);
+  assert.deepEqual(settled.map((x: any) => x.overflow), [false, true], '先に書かれた方は残り、後の方だけ取り消す');
+  const rows = applyRows(db);
+  const applied = rows.filter((r: any) => r['申込状態コード'] === 'APPLIED');
+  assert.equal(applied.length, 2, '定員ちょうど');
+  const canceled = rows.find((r: any) => r['申込ID'] === outs[1].result.applyId);
+  assert.equal(canceled['申込状態コード'], 'CANCELED');
+  assert.match(String(canceled['備考']), /定員超過/);
+  assert.notEqual(String(canceled['取消日時']), '');
+  assert.equal(rowsOf(db, 'T_研修')[0]['申込者数'], 2, '申込者数（表示用の写し）も数え直した値');
+});
+
+test('D2: 席に余裕があれば何も変えない・定員なしは数え直さない', () => {
+  const roomy = raceTwo(5, 1);
+  assert.deepEqual(roomy.settled.map((x: any) => x.overflow), [false, false]);
+  assert.equal(applyRows(roomy.db).filter((r: any) => r['申込状態コード'] === 'APPLIED').length, 3);
+  const unlimited = raceTwo(0, 1);
+  assert.deepEqual(unlimited.settled.map((x: any) => x.checked), [true, true]);
+  assert.equal(applyRows(unlimited.db).filter((r: any) => r['申込状態コード'] === 'APPLIED').length, 3);
+});
+
+test('D2: 読み直しに失敗したら取り消さない（数え直せなかったと返す）・送り直しは取り消し済みを見分ける', () => {
+  const db = newDb({ capacity: 1 });
+  const gas = load(db);
+  const before = snapOf(db);
+  const { out, planned } = apply(gas, db);
+  (gas as any).__deps.apiDown = true;
+  const r = gas.settleTrainingCapacityAfterCommit_(db, { index: 0, row: before['T_研修'][0] }, out.result.applyId, planned.applicants, NOW);
+  assert.deepEqual(r, { checked: false, overflow: false });
+  assert.equal(applyRows(db)[0]['申込状態コード'], 'APPLIED');
+  // 送り直しの判定
+  const race = raceTwo(2, 1);
+  const after = snapOf(race.db);
+  assert.equal(race.gas.isCapacityOverflowCanceledInSnap_(after, race.outs[1].result.applyId), true);
+  assert.equal(race.gas.isCapacityOverflowCanceledInSnap_(after, race.outs[0].result.applyId), false);
+});
+
+test('★D2 の配線: 公開と会員の申込は書いた後に数え直し、超えたら「満員」で返してメールを送らない。名簿の追加は対象外', () => {
+  const pub = fn('applyTrainingExternalMemoized_');
+  const commitAt = pub.indexOf('runRecordedOperation_(');
+  const settleAt = pub.indexOf('settleTrainingCapacityAfterCommit_(');
+  assert.ok(commitAt > 0 && settleAt > commitAt && settleAt < pub.indexOf('lock.releaseLock()'), '書いた後・鍵の中で数え直す');
+  assert.match(pub, /isCapacityOverflowCanceledInSnap_\(snap, writtenApplyId\)/, '送り直しは取り消し済みを見る');
+  const overflowReturn = pub.indexOf("error: '定員に達しています'");
+  assert.ok(overflowReturn > 0 && overflowReturn < pub.indexOf('sendTrainingApplicationReceipt_('), '満員ならメールの前に返す');
+  const mem = fn('runMemberTrainingWrite_');
+  assert.match(mem, /settleTrainingCapacityAfterCommit_\(/);
+  assert.match(mem, /isCapacityOverflowCanceledInSnap_\(/);
+  assert.doesNotMatch(fn('runRosterWrite_'), /settleTrainingCapacityAfterCommit_/);
 });

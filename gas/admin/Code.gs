@@ -1,4 +1,4 @@
-// BUILD_INPUT_SHA256: beeb15c24bc8bff63f6fdc35e75ba6a24b68fccd2b5dd60bce2f013222809c98
+// BUILD_INPUT_SHA256: dd9eee66d82ce8da237abb0cb5d531df99395e76bcd22cd4c3dd022751238636
 // gas-src/00_core_env.gs — 環境（本番かどうか）・DB の ID・設定のキー。
 // build はこのフォルダの .gs を名前順につなげてから 3 つの split を作る（scripts/lib/gas-source.mjs）。
 
@@ -13799,6 +13799,20 @@ function readTrainingApplySnap_(ss) {
   for (var i = 0; i < restNames.length; i += 1) snap[restNames[i]] = rowsFromValues_(values[i]);
   return snap;
 }
+
+// ── D2: 書いた後に定員を数え直す（2026-12-19 operator 決定・TRD §3.3 W7・docs/340 §6）──────────
+// 鍵はプロジェクトごとなので、公開・会員・管理からの申込は互いに並ばない（鍵を持つ間は実測 2.4〜5 秒）。
+// 申込を書いた後に、申込の表を Sheets API で読み直し（同じ実行の SpreadsheetApp は一括書き込みの後を返さない）、
+// その研修の有効な申込を行の順（書かれた順）に並べる。自分の申込が定員より後ろなら、自分の申込だけを取り消す。
+// どの経路も同じ順で判定するので、超えた分だけが取り消される。管理画面の名簿の追加は、定員を超えても事務局の判断で入れるので対象外。
+var TRAINING_CAPACITY_OVERFLOW_NOTE_ = '定員超過のため自動で取り消し（同時に届いた申込）';
+
+// found: { index, row }（書く前に読んだ研修の行）、writtenApplicants: さっき書いた申込者数（表示用の写し）
+// 戻り値: { checked: 数え直せたか, overflow: 自分の申込を取り消したか }
+
+// 数え直しに使う 4 表を Sheets API の 1 回の通信で読む（失敗したら null・SpreadsheetApp では読まない）。T_研修 は書く前に読んだ行を使う
+
+// 送り直し（同じ操作ID）で、最初の申込が定員超過で取り消されていたか（読んだ行で）
 
 
 /**

@@ -807,6 +807,79 @@ function readTrainingApplySnap_(ss) {
   return snap;
 }
 
+// ── D2: 書いた後に定員を数え直す（2026-12-19 operator 決定・TRD §3.3 W7・docs/340 §6）──────────
+// 鍵はプロジェクトごとなので、公開・会員・管理からの申込は互いに並ばない（鍵を持つ間は実測 2.4〜5 秒）。
+// 申込を書いた後に、申込の表を Sheets API で読み直し（同じ実行の SpreadsheetApp は一括書き込みの後を返さない）、
+// その研修の有効な申込を行の順（書かれた順）に並べる。自分の申込が定員より後ろなら、自分の申込だけを取り消す。
+// どの経路も同じ順で判定するので、超えた分だけが取り消される。管理画面の名簿の追加は、定員を超えても事務局の判断で入れるので対象外。
+var TRAINING_CAPACITY_OVERFLOW_NOTE_ = '定員超過のため自動で取り消し（同時に届いた申込）';
+
+// found: { index, row }（書く前に読んだ研修の行）、writtenApplicants: さっき書いた申込者数（表示用の写し）
+// 戻り値: { checked: 数え直せたか, overflow: 自分の申込を取り消したか }
+function settleTrainingCapacityAfterCommit_(ss, found, applyId, writtenApplicants, nowIso) {
+  var capacity = Number(found.row['定員'] || 0);
+  if (!(capacity > 0)) return { checked: true, overflow: false };
+  var fresh = readTrainingApplyRowsViaApi_(ss, found.row);
+  if (!fresh) return { checked: false, overflow: false };
+  var applyRows = fresh['T_研修申込'];
+  var applied = getTrainingApplicationRows_(ss, {
+    appliedOnly: true, trainingId: String(found.row['研修ID'] || ''),
+    context: buildTrainingApplicationRelationContextFromRows_(fresh), rows: applyRows,
+  });
+  var rank = -1;
+  for (var i = 0; i < applied.length; i += 1) if (String(applied[i]['申込ID'] || '') === applyId) { rank = i; break; }
+  if (rank < 0) return { checked: false, overflow: false };
+  if (rank < capacity) return { checked: true, overflow: false };
+
+  var tx = createSheetWriteTx_(ss);
+  var aHeaders = txHeaders_(tx, 'T_研修申込');
+  var needed = ['申込状態コード', '取消日時', '更新日時', '備考'];
+  for (var n = 0; n < needed.length; n += 1) if (aHeaders.indexOf(needed[n]) < 0) return { checked: false, overflow: false };
+  var rowIndex = applyRows.indexOf(applied[rank]);
+  var aOrig = aHeaders.map(function(h) { return applied[rank][h] === undefined ? '' : applied[rank][h]; });
+  var aNext = aOrig.slice();
+  aNext[aHeaders.indexOf('申込状態コード')] = 'CANCELED';
+  aNext[aHeaders.indexOf('取消日時')] = nowIso;
+  aNext[aHeaders.indexOf('更新日時')] = nowIso;
+  aNext[aHeaders.indexOf('備考')] = TRAINING_CAPACITY_OVERFLOW_NOTE_;
+  txUpdateRow_(tx, 'T_研修申込', rowIndex + 2, aOrig, aNext);
+  // 申込者数（表示用の写し）は、さっき書いた値から数え直した値へ
+  var tHeaders = txHeaders_(tx, 'T_研修');
+  var countCol = tHeaders.indexOf('申込者数');
+  if (countCol >= 0) {
+    var tOrig = tHeaders.map(function(h) { return found.row[h] === undefined ? '' : found.row[h]; });
+    tOrig[countCol] = writtenApplicants;
+    var tNext = tOrig.slice();
+    tNext[countCol] = applied.length - 1;
+    txUpdateRow_(tx, 'T_研修', found.index + 2, tOrig, tNext);
+  }
+  var commit = txCommit_(tx);
+  if (commit.status === 'APPLIED') return { checked: true, overflow: true };
+  // 取り消せなかった（定員を 1 人超えたまま）。申込は有効なので受け付けとして返し、事務局が名簿で気づけるよう記録する
+  console.error('[capacity] 定員超過の申込を取り消せませんでした（研修ID ' + String(found.row['研修ID'] || '') + '・' + commit.status + '）');
+  return { checked: true, overflow: false, compensationFailed: true };
+}
+
+// 数え直しに使う 4 表を Sheets API の 1 回の通信で読む（失敗したら null・SpreadsheetApp では読まない）。T_研修 は書く前に読んだ行を使う
+function readTrainingApplyRowsViaApi_(ss, trainingRow) {
+  var restNames = ['T_会員', 'T_事業所職員', 'T_外部申込者', 'T_研修申込'];
+  var values = fetchSheetsValuesBatch_(ss, restNames.map(function(n) { return "'" + n + "'"; }), 'ROWS');
+  if (!values) return null;
+  var out = { 'T_研修': [trainingRow] };
+  for (var i = 0; i < restNames.length; i += 1) out[restNames[i]] = rowsFromValues_(values[i]);
+  return out;
+}
+
+// 送り直し（同じ操作ID）で、最初の申込が定員超過で取り消されていたか（読んだ行で）
+function isCapacityOverflowCanceledInSnap_(snap, applyId) {
+  var rows = snap['T_研修申込'] || [];
+  for (var i = 0; i < rows.length; i += 1) {
+    if (String(rows[i]['申込ID'] || '') !== applyId) continue;
+    return String(rows[i]['申込状態コード'] || '') === 'CANCELED' && String(rows[i]['備考'] || '') === TRAINING_CAPACITY_OVERFLOW_NOTE_;
+  }
+  return false;
+}
+
 function applyTraining_(payload) {
   return runMemberTrainingWrite_(payload, 'applyTraining', planMemberTrainingApplication_);
 }
@@ -831,24 +904,37 @@ function runMemberTrainingWrite_(payload, actionName, planFn) {
   var actorId = operationActorOf_(payload);
 
   var outcome;
+  var overflow = false;
   var lock = LockService.getScriptLock();
   lock.waitLock(LOCK_WAIT_TIMEOUT_MS);
   try {
     var ss = getOrCreateDatabase_();
     var snap = readTrainingApplySnap_(ss);
+    var nowIso = new Date().toISOString();
     outcome = runRecordedOperation_({
       ss: ss, operationId: operationId, actionName: actionName, boundary: APP_SECURITY_BOUNDARY, actorId: actorId,
     }, function(tx) {
-      return planFn(tx, snap, input, new Date().toISOString());
+      return planFn(tx, snap, input, nowIso);
     });
+    // D2: 新しく申込を書いたときだけ定員を数え直す。送り直しは最初の申込が取り消されていたかを見る
+    var applied = outcome.result || {};
+    if (actionName === 'applyTraining' && applied.applicationId && !applied.duplicate) {
+      if (outcome.alreadyApplied) {
+        overflow = isCapacityOverflowCanceledInSnap_(snap, String(applied.applicationId));
+      } else {
+        overflow = settleTrainingCapacityAfterCommit_(ss, findTrainingInSnap_(snap, input.trainingId),
+          String(applied.applicationId), applied.applicants, nowIso).overflow;
+      }
+    }
   } finally {
     lock.releaseLock();
   }
-  if (!outcome.alreadyApplied) {
+  if (!outcome.alreadyApplied || overflow) {
     clearAllDataCache_();
     clearAdminDashboardCache_();
     clearTrainingManagementCache_();
   }
+  if (overflow) throw new Error('定員に達したため、申し込みできません。');
   return outcome.result;
 }
 
