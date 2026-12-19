@@ -1,4 +1,4 @@
-// BUILD_INPUT_SHA256: 75b44d8f53b2ef8079b8cc41dfe3d8cd832bd3a0d378f3b35bce9868802f02cc
+// BUILD_INPUT_SHA256: d88ed5344b8963fb4b1527bc19869ff98f2ed5b940040a5dcbe339a84dc25029
 // gas-src/00_core_env.gs — 環境（本番かどうか）・DB の ID・設定のキー。
 // build はこのフォルダの .gs を名前順につなげてから 3 つの split を作る（scripts/lib/gas-source.mjs）。
 
@@ -8676,7 +8676,10 @@ function withdrawMember_(payload) {
 
 // ── 事業所職員の除籍処理 ──────────────────────────────────────
 // T_事業所職員の状態を LEFT に変更し、T_認証アカウントの有効フラグを false にする
-function removeStaffFromOffice_(payload) {
+// 2026-12-20（docs/340 §9.5・段 4 の 3 回目）: planTx（書き込み計画）を渡すと、同じ確認と同じ値で差分セルを計画に積み、
+// その場では書かずキャッシュも消さない（変更申請の承認が、申請・操作記録と 1 回の一括書き込みで書くため。消すのは呼ぶ側が書けた後）。
+// 渡さなければ今までどおりその場で書く（管理画面の除籍）。
+function removeStaffFromOffice_(payload, planTx) {
   if (!payload || !payload.memberId || !payload.staffId) {
     throw new Error('会員IDまたは職員IDが未指定です。');
   }
@@ -8695,8 +8698,9 @@ function removeStaffFromOffice_(payload) {
     throw new Error('職員IDと会員IDが一致しません。');
   }
 
-  // 既に除籍済みチェック
-  if (String(sRow[sCols['職員状態コード']] || '') === 'LEFT') {
+  // 既に除籍済みチェック（計画では、同じ計画で先に除籍を積んだ職員も除籍済みとして扱う）
+  var plannedRemovals = planTx ? (planTx.plannedStaffRemovals || (planTx.plannedStaffRemovals = {})) : null;
+  if (String(sRow[sCols['職員状態コード']] || '') === 'LEFT' || (plannedRemovals && plannedRemovals[String(payload.staffId)])) {
     throw new Error('この職員は既に除籍済みです。');
   }
 
@@ -8712,6 +8716,18 @@ function removeStaffFromOffice_(payload) {
   sRow[sCols['退会日']] = today;
   sRow[sCols['職員権限コード']] = 'STAFF';
   sRow[sCols['更新日時']] = nowIso;
+  var removed = {
+    removed: true,
+    memberId: String(payload.memberId),
+    staffId: String(payload.staffId),
+    withdrawnDate: today,
+  };
+  if (planTx) {
+    txUpdateRow_(planTx, 'T_事業所職員', staffFound.rowNumber, staffFound.row, sRow);
+    plannedRemovals[String(payload.staffId)] = true;
+    disableAuthAccountsByStaffId_(ss, String(payload.staffId), planTx);
+    return removed;
+  }
   staffSheet.getRange(staffFound.rowNumber, 1, 1, sRow.length).setValues([sRow]);
 
   // T_認証アカウントの有効フラグを false にする
@@ -8720,12 +8736,7 @@ function removeStaffFromOffice_(payload) {
   clearAllDataCache_();
   clearAdminDashboardCache_();
   clearTrainingManagementCache_();
-  return {
-    removed: true,
-    memberId: String(payload.memberId),
-    staffId: String(payload.staffId),
-    withdrawnDate: today,
-  };
+  return removed;
 }
 
 // ── 会員IDに紐づく全認証アカウントの有効フラグを false にする ──
@@ -8837,7 +8848,9 @@ function syncStaffLoginIdToCmNumber_(ss, staffId, newCmNumber) {
   return { changed: updated.changed, before: updated.before, after: updated.after, staffEmail: '' };
 }
 
-function disableAuthAccountsByStaffId_(ss, staffId) {
+// 2026-12-20（docs/340 §9.5・段 4 の 3 回目）: planTx（書き込み計画）を渡すと、その場で書かずに差分セルを計画に積む
+// （職員の除籍の承認が 1 回の一括書き込みで書くため）。渡さなければ今までどおりその場で書く。
+function disableAuthAccountsByStaffId_(ss, staffId, planTx) {
   var authSheet = ss.getSheetByName('T_認証アカウント');
   if (!authSheet || authSheet.getLastRow() < 2) return;
   var headers = authSheet.getRange(1, 1, 1, authSheet.getLastColumn()).getValues()[0];
@@ -8848,9 +8861,11 @@ function disableAuthAccountsByStaffId_(ss, staffId) {
   var data = authSheet.getRange(2, 1, authSheet.getLastRow() - 1, authSheet.getLastColumn()).getValues();
   for (var r = 0; r < data.length; r++) {
     if (String(data[r][cols['職員ID']] || '') === staffId) {
-      data[r][cols['アカウント有効フラグ']] = false;
-      data[r][cols['更新日時']] = new Date().toISOString();
-      authSheet.getRange(r + 2, 1, 1, data[r].length).setValues([data[r]]);
+      var nextAuthRow = data[r].slice();
+      nextAuthRow[cols['アカウント有効フラグ']] = false;
+      nextAuthRow[cols['更新日時']] = new Date().toISOString();
+      if (planTx) txUpdateRow_(planTx, 'T_認証アカウント', r + 2, data[r], nextAuthRow);
+      else authSheet.getRange(r + 2, 1, 1, nextAuthRow.length).setValues([nextAuthRow]);
     }
   }
 }
@@ -12328,20 +12343,24 @@ function withChangeRequestDecisionLock_(fn) {
   }
 }
 
-// 承認の入口（2026-12-20・docs/340 §9.5・段 4 の 2 回目）。鍵はここで取り、却下と同じく入口では取らない。
-// 退会の申請は鍵の中で 1 回の一括書き込みまで済ませ、キャッシュの消去・監査ログ・メール・Chat は鍵を手放してから行う（W5）。
-// ほかの申請種別は、申請種別ごとに作り直すまで今どおり鍵の中ですべて行う（docs/340 §9.2 の順）。
+// 承認の入口（2026-12-20・docs/340 §9.5・段 4 の 2 回目・3 回目）。鍵はここで取り、却下と同じく入口では取らない。
+// 退会・職員の除籍・職員の追加の申請は鍵の中で 1 回の一括書き込みまで済ませ、キャッシュの消去・監査ログ・メール・Chat は
+// 鍵を手放してから行う（W5）。入会・情報変更は、申請種別ごとに作り直すまで今どおり鍵の中ですべて行う（docs/340 §9.2 の順）。
 function approveChangeRequestWithLock_(payload) {
   var after = {};
   var answer = withChangeRequestDecisionLock_(function() { return approveAdminChangeRequest_(payload, after); });
-  if (after.withdrawal && answer && answer.success === true) {
-    changeRequestFinishWithdrawalApproval_(after.withdrawal, answer);
+  if (after.finish && answer && answer.success === true) {
+    if (after.finish.requestType === 'WITHDRAWAL') changeRequestFinishWithdrawalApproval_(after.finish, answer);
+    else changeRequestFinishStaffChangeApproval_(after.finish, answer);
   }
   return answer;
 }
 
+// 計画と 1 回の一括書き込みで承認する申請種別（操作ID 必須・データ・IF §15.6）
+var CHANGE_REQUEST_RECORDED_APPROVAL_TYPES_ = ['WITHDRAWAL', 'STAFF_REMOVE', 'STAFF_ADD'];
+
 // 承認の本体。鍵（withChangeRequestDecisionLock_）の中で approveChangeRequestWithLock_ からだけ呼ぶ。
-// after: 鍵を手放した後に行う作用を受け取る箱（退会の申請）
+// after: 鍵を手放した後に行う作用を受け取る箱（退会・職員の除籍・職員の追加の申請）
 function approveAdminChangeRequest_(payload, after) {
   var requestId = String(payload.requestId || '').trim();
   if (!requestId) return { success: false, error: '申請IDが必要です' };
@@ -12358,11 +12377,12 @@ function approveAdminChangeRequest_(payload, after) {
 
   var cols = found.columns;
   var row = found.row;
-  // 2026-12-20: 退会の申請は計画と 1 回の一括書き込みで承認する（操作ID 必須）。状態の確認は操作記録を見た後で行う
-  // （同じ操作ID の 2 回目は、申請がもう APPROVED でも前の結果を返すため）
-  if (String(row[cols['申請種別コード']] || '') === 'WITHDRAWAL') {
-    if (!after) throw new Error('退会の承認は approveChangeRequestWithLock_ から呼んでください。');
-    return changeRequestApproveWithdrawal_(ss, found, payload, adminSession, after);
+  // 2026-12-20: 退会・職員の除籍・職員の追加の申請は計画と 1 回の一括書き込みで承認する（操作ID 必須）。
+  // 状態の確認は操作記録を見た後で行う（同じ操作ID の 2 回目は、申請がもう APPROVED でも前の結果を返すため）
+  var recordedType = String(row[cols['申請種別コード']] || '');
+  if (CHANGE_REQUEST_RECORDED_APPROVAL_TYPES_.indexOf(recordedType) >= 0) {
+    if (!after) throw new Error('この申請種別の承認は approveChangeRequestWithLock_ から呼んでください。');
+    return changeRequestApproveRecorded_(ss, found, payload, adminSession, after, recordedType);
   }
   var statusVal = String(row[cols['申請状態コード']] || '');
   if (statusVal !== 'PENDING') return { success: false, error: 'この申請はすでに処理済みです（' + statusVal + '）' };
@@ -12388,39 +12408,9 @@ function approveAdminChangeRequest_(payload, after) {
   // 受付済みデータを確定する段階の不整合だけを通知する。公開入力の検証失敗は通知しない。
   var chatAnomalies = [];
 
-  // 職員数の上限は、何かを書き込む前に申請全体で確かめる。超える申請は承認せず差し戻してもらう
-  // （2026-10-13 operator 判断）。以前は 1 人ずつ追加して超えた分だけ黙って飛ばし、申請は承認済に
-  // なっていた。公開ポータルは在籍人数を見せないので、ここが上限の唯一の関門になる。
-  // 追加は除籍より先に適用されるため、同じ申請の除籍分は差し引かない。
-  var staffAddCount = (requestType === 'MEMBER_UPDATE' || requestType === 'STAFF_ADD')
-    ? (changeData.staffAdd || []).length : 0;
-  if (staffAddCount > 0) {
-    // 2026-10-13 operator 判断: 追加する職員の介護支援専門員番号が既存の会員・職員と重なるときは承認で止める。
-    var addCmConflicts = findCareManagerRegistrationConflicts_(buildMemberApplicationRegistrationIndex_(ss),
-      (changeData.staffAdd || []).map(function(sa) { return sa && sa.careManagerNumber; }));
-    if (addCmConflicts.length > 0) {
-      return { success: false, error: addCmConflicts.join('\n') + '\n' + CARE_MANAGER_CONFLICT_GUIDANCE_ };
-    }
-    var staffLimitInfo = getBusinessStaffLimitInfo_(ss, memberId);
-    if (staffLimitInfo.limit > 0 && staffLimitInfo.enrolled + staffAddCount > staffLimitInfo.limit) {
-      return { success: false, error: '職員数の上限を超えるため承認できません（在籍 ' + staffLimitInfo.enrolled
-        + ' 名＋追加 ' + staffAddCount + ' 名、上限 ' + staffLimitInfo.limit + ' 名）。申請を差し戻してください。' };
-    }
-  }
-
-  // 2026-10-13: 代表者の除籍は、何かを書き込む前に止める。以前は適用の途中で removeStaffFromOffice_ が
-  // 例外を投げ、会員情報と職員追加だけが書き込まれたまま申請が PENDING に残った（再承認で重複エラー）。
-  var removeTargets = (requestType === 'MEMBER_UPDATE' || requestType === 'STAFF_REMOVE') ? (changeData.staffRemove || []) : [];
-  if (removeTargets.length > 0) {
-    var staffRowsForRemoveCheck = getRowsAsObjects_(ss, 'T_事業所職員');
-    for (var rti = 0; rti < removeTargets.length; rti++) {
-      var rtMatches = findPublicEnrolledStaffByIdentity_(staffRowsForRemoveCheck, memberId, removeTargets[rti]);
-      if (rtMatches.length === 1 && String(rtMatches[0]['職員権限コード'] || '') === 'REPRESENTATIVE') {
-        return { success: false, error: '除籍の対象に代表者（' + joinHumanNameParts_(rtMatches[0]['姓'], rtMatches[0]['名']).trim()
-          + '）が含まれています。代表者の変更は事務局で行ってから、申請を差し戻してください。' };
-      }
-    }
-  }
+  // 職員数の上限・番号の重なり・代表者の除籍は、何かを書き込む前に申請全体で確かめる（changeRequestStaffPrecheckError_）
+  var staffPrecheckError = changeRequestStaffPrecheckError_(ss, memberId, requestType, changeData);
+  if (staffPrecheckError) return { success: false, error: staffPrecheckError };
 
   // ── 変更内容の適用 ────────────────────────────────────────────────────────
   if (requestType === 'MEMBER_APPLICATION') {
@@ -12468,20 +12458,7 @@ function approveAdminChangeRequest_(payload, after) {
     // 2026-10-13 operator 判断: 登録情報変更と一緒に申請された職員追加でも案内メールを送る
     // （職員追加だけの申請と同じ処理。送るかどうかは設定画面の職員追加メールの設定が決める）。
     applyApprovedStaffAdds_(ss, memberId, applicantName, changeData.staffAdd || [], approvalResult, chatAnomalies);
-    var staffToRemoveMixed = changeData.staffRemove || [];
-    // v376.9 perf: staffToRemoveMixed.length 回の T_事業所職員 sheet 読込を 1 回にホイスト
-    var allStaffRowsForRemoval = staffToRemoveMixed.length > 0 ? getRowsAsObjects_(ss, 'T_事業所職員') : [];
-    for (var kr = 0; kr < staffToRemoveMixed.length; kr++) {
-      var srm = staffToRemoveMixed[kr];
-      var staffRowsMixed = findPublicEnrolledStaffByIdentity_(allStaffRowsForRemoval, memberId, srm);
-      if (staffRowsMixed.length === 1) {
-        var sIdMixed = String(staffRowsMixed[0]['職員ID'] || '');
-        if (sIdMixed) removeStaffFromOffice_({ memberId: memberId, staffId: sIdMixed });
-      } else {
-        // 受付時には照合できていた職員が、承認までに変わった（改姓・除籍済み等）。黙って飛ばさない。
-        chatAnomalies.push('除籍する職員を特定できなかったため、除籍しませんでした。管理画面で確認してください。');
-      }
-    }
+    changeRequestRemoveStaff_(ss, memberId, changeData.staffRemove || [], chatAnomalies);
 
     // v372.5: 既存職員情報の更新（staffUpdate）
     var staffUpdates = changeData.staffUpdate || [];
@@ -12595,22 +12572,8 @@ function approveAdminChangeRequest_(payload, after) {
       });
     }
 
-  } else if (requestType === 'STAFF_ADD') {
-    applyApprovedStaffAdds_(ss, memberId, applicantName, changeData.staffAdd || [], approvalResult, chatAnomalies);
-
-  } else if (requestType === 'STAFF_REMOVE') {
-    var staffToRemove = changeData.staffRemove || [];
-    for (var k = 0; k < staffToRemove.length; k++) {
-      var sr = staffToRemove[k];
-      var staffRows = findPublicEnrolledStaffByIdentity_(getRowsAsObjects_(ss, 'T_事業所職員'), memberId, sr);
-      if (staffRows.length === 1) {
-        var sId = String(staffRows[0]['職員ID'] || '');
-        if (sId) removeStaffFromOffice_({ memberId: memberId, staffId: sId });
-      } else {
-        chatAnomalies.push('除籍する職員を特定できなかったため、除籍しませんでした。管理画面で確認してください。');
-      }
-    }
   }
+  // 職員の除籍・追加だけの申請（STAFF_REMOVE・STAFF_ADD）は changeRequestPlanApproveStaffChange_ が承認する（2026-12-20）
 
   // ステータス更新
   row[cols['申請状態コード']] = 'APPROVED';
@@ -12698,33 +12661,228 @@ function approveAdminChangeRequest_(payload, after) {
   return { success: true, requestId: requestId, result: approvalResult, warnings: chatAnomalies, memberMailHeld: memberMailHeld };
 }
 
-// ── 退会の承認（2026-12-20・docs/340 §9.5・段 4 の 2 回目・E1・E2・TRD §3.3 W1〜W3・W5・データ・IF §15.6）──────
-// 会員の行（updateMember_ → saveMemberCore_ が保存するのと同じ値）・認証アカウントの停止（即時退会）・申請の APPROVED・
-// 操作記録を 1 回の一括書き込みで書く。以前は会員・認証・申請を別々に書き、途中で止まると「会員は退会したのに
-// 申請は審査待ち」が残った。鍵の中で呼ぶ。断るとき（処理済みなど）は以前と同じ { success:false, error } を返す
-function changeRequestApproveWithdrawal_(ss, found, payload, adminSession, after) {
+// ── 計画と 1 回の一括書き込みで承認する（2026-12-20・docs/340 §9.5・段 4 の 2 回目・3 回目・E1・E2・TRD §3.3 W1〜W3・W5・データ・IF §15.6）──
+// 退会: 会員の行（updateMember_ → saveMemberCore_ が保存するのと同じ値）・認証アカウントの停止（即時退会）。
+// 職員の除籍: 職員の行（removeStaffFromOffice_ と同じ値）・その職員の認証アカウントの停止。
+// 職員の追加: 職員の行と認証アカウントの行（addApprovedStaffMember_・ensureStaffAuthAccount_ と同じ値）。
+// どれも申請の APPROVED・操作記録と 1 回の一括書き込みで書く。以前は表ごとに別々に書き、途中で止まると
+// 「会員・職員は変わったのに申請は審査待ち」が残った。鍵の中で呼ぶ。断るとき（処理済みなど）は以前と同じ { success:false, error } を返す
+function changeRequestApproveRecorded_(ss, found, payload, adminSession, after, requestType) {
   var operationId = normalizeOperationId_(payload.operationId);
   var actorId = operationActorOf_(payload);
   var input = { requestId: String(payload.requestId || '').trim(), processorLoginId: adminSession.loginId, note: String(payload.note || '') };
-  var info = { ss: ss, processorName: adminSession.displayName || adminSession.loginId || '事務局' };
+  var info = { ss: ss, requestType: requestType, processorName: adminSession.displayName || adminSession.loginId || '事務局' };
+  var planFn = requestType === 'WITHDRAWAL' ? changeRequestPlanApproveWithdrawal_ : changeRequestPlanApproveStaffChange_;
   var ran;
   try {
     ran = runRecordedOperation_({
       ss: ss, operationId: operationId, actionName: 'approveAdminChangeRequest', boundary: APP_SECURITY_BOUNDARY, actorId: actorId,
     }, function(tx) {
-      return changeRequestPlanApproveWithdrawal_(tx, ss, found, input, new Date().toISOString(), info);
+      return planFn(tx, ss, found, input, new Date().toISOString(), info);
     });
   } catch (e) {
     if (e && e.operationRefusal) return e.operationRefusal;
     throw e;
   }
   // 同じ操作ID の 2 回目は、キャッシュ・監査ログ・メール・Chat をもう一度出さない
-  if (!ran.alreadyApplied) after.withdrawal = info;
+  if (!ran.alreadyApplied) after.finish = info;
   var answer = {};
   Object.keys(ran.result || {}).forEach(function(k) { answer[k] = ran.result[k]; });
   answer.operationId = operationId;
   answer.alreadyApplied = !!ran.alreadyApplied;
   return answer;
+}
+
+// 申請の行を処理済みにする差分セル（状態・処理日時・処理者・備考・更新日時）を予約する。承認と却下で共有
+function changeRequestPlanDecisionRow_(tx, found, input, nowIso, status) {
+  var cols = found.columns;
+  var next = found.row.slice();
+  next[cols['申請状態コード']] = status;
+  next[cols['処理日時']] = nowIso;
+  next[cols['処理者メールアドレス']] = input.processorLoginId; // v367: email→loginId
+  next[cols['処理備考']] = input.note;
+  next[cols['更新日時']] = nowIso;
+  txUpdateRow_(tx, 'T_変更申請', found.rowNumber, found.row, next);
+}
+
+// 職員数の上限・番号の重なり・代表者の除籍を、何かを書き込む前に申請全体で確かめる。断る理由（文字列）か '' を返す。
+// 職員の除籍・追加の計画（changeRequestPlanApproveStaffChange_）と、情報変更の承認（approveAdminChangeRequest_）が使う
+function changeRequestStaffPrecheckError_(ss, memberId, requestType, changeData) {
+  // 職員数の上限は、何かを書き込む前に申請全体で確かめる。超える申請は承認せず差し戻してもらう
+  // （2026-10-13 operator 判断）。以前は 1 人ずつ追加して超えた分だけ黙って飛ばし、申請は承認済に
+  // なっていた。公開ポータルは在籍人数を見せないので、ここが上限の唯一の関門になる。
+  // 追加は除籍より先に適用されるため、同じ申請の除籍分は差し引かない。
+  var staffAddCount = (requestType === 'MEMBER_UPDATE' || requestType === 'STAFF_ADD')
+    ? (changeData.staffAdd || []).length : 0;
+  if (staffAddCount > 0) {
+    // 2026-10-13 operator 判断: 追加する職員の介護支援専門員番号が既存の会員・職員と重なるときは承認で止める。
+    var addCmConflicts = findCareManagerRegistrationConflicts_(buildMemberApplicationRegistrationIndex_(ss),
+      (changeData.staffAdd || []).map(function(sa) { return sa && sa.careManagerNumber; }));
+    if (addCmConflicts.length > 0) {
+      return addCmConflicts.join('\n') + '\n' + CARE_MANAGER_CONFLICT_GUIDANCE_;
+    }
+    var staffLimitInfo = getBusinessStaffLimitInfo_(ss, memberId);
+    if (staffLimitInfo.limit > 0 && staffLimitInfo.enrolled + staffAddCount > staffLimitInfo.limit) {
+      return '職員数の上限を超えるため承認できません（在籍 ' + staffLimitInfo.enrolled
+        + ' 名＋追加 ' + staffAddCount + ' 名、上限 ' + staffLimitInfo.limit + ' 名）。申請を差し戻してください。';
+    }
+  }
+
+  // 2026-10-13: 代表者の除籍は、何かを書き込む前に止める。以前は適用の途中で removeStaffFromOffice_ が
+  // 例外を投げ、会員情報と職員追加だけが書き込まれたまま申請が PENDING に残った（再承認で重複エラー）。
+  var removeTargets = (requestType === 'MEMBER_UPDATE' || requestType === 'STAFF_REMOVE') ? (changeData.staffRemove || []) : [];
+  if (removeTargets.length > 0) {
+    var staffRowsForRemoveCheck = getRowsAsObjects_(ss, 'T_事業所職員');
+    for (var rti = 0; rti < removeTargets.length; rti++) {
+      var rtMatches = findPublicEnrolledStaffByIdentity_(staffRowsForRemoveCheck, memberId, removeTargets[rti]);
+      if (rtMatches.length === 1 && String(rtMatches[0]['職員権限コード'] || '') === 'REPRESENTATIVE') {
+        return '除籍の対象に代表者（' + joinHumanNameParts_(rtMatches[0]['姓'], rtMatches[0]['名']).trim()
+          + '）が含まれています。代表者の変更は事務局で行ってから、申請を差し戻してください。';
+      }
+    }
+  }
+  return '';
+}
+
+// 申請の職員を除籍する（氏名と番号で在籍職員を 1 人に特定できた分だけ）。除籍した人数を返す。
+// planTx を渡すと書き込み計画に積む（職員の除籍の承認）。渡さなければその場で書く（情報変更の承認・作り直すまで）。
+// 職員の行は先に 1 回だけ読む（v376.9 perf）。同じ職員が 2 回書かれていたら、2 回目は特定できなかったとして知らせる
+// （以前の職員の除籍だけの申請は 1 人ずつ書いて読み直していたので、2 回目は在籍の職員として見つからなかった）
+function changeRequestRemoveStaff_(ss, memberId, staffRemove, chatAnomalies, planTx) {
+  var targets = staffRemove || [];
+  if (targets.length === 0) return 0;
+  var allStaffRows = getRowsAsObjects_(ss, 'T_事業所職員');
+  var done = {};
+  var removedCount = 0;
+  for (var k = 0; k < targets.length; k++) {
+    var matches = findPublicEnrolledStaffByIdentity_(allStaffRows, memberId, targets[k]);
+    var staffId = matches.length === 1 ? String(matches[0]['職員ID'] || '') : '';
+    if (matches.length === 1 && !done[staffId]) {
+      if (staffId) {
+        removeStaffFromOffice_({ memberId: memberId, staffId: staffId }, planTx);
+        done[staffId] = true;
+        removedCount++;
+      }
+    } else {
+      // 受付時には照合できていた職員が、承認までに変わった（改姓・除籍済み等）。黙って飛ばさない。
+      chatAnomalies.push('除籍する職員を特定できなかったため、除籍しませんでした。管理画面で確認してください。');
+    }
+  }
+  return removedCount;
+}
+
+// 職員の除籍・追加の承認の書き込み計画（2026-12-20・段 4 の 3 回目）: 申請を確かめ、職員と認証アカウントの変更と
+// 申請の行の差分セルを予約する（DB には書かない・W1）。職員の値は管理画面の除籍・承認の職員追加と同じ関数で作る。
+// 情報変更の作り直し（段 4 の次）でも、changeRequestStaffPrecheckError_・applyApprovedStaffAdds_・changeRequestRemoveStaff_ に
+// 同じ計画を渡せば職員の部分はそのまま使える
+function changeRequestPlanApproveStaffChange_(tx, ss, found, input, nowIso, info) {
+  var cols = found.columns;
+  requireColumns_(cols, CHANGE_REQUEST_DECISION_COLUMNS_);
+  var row = found.row;
+  var statusVal = String(row[cols['申請状態コード']] || '');
+  if (statusVal !== 'PENDING') {
+    throw operationRefusal_({ success: false, error: 'この申請はすでに処理済みです（' + statusVal + '）' });
+  }
+  var cell = function(name) { return cols[name] == null ? '' : String(row[cols[name]] || ''); };
+  var memberId = cell('会員ID');
+  var requestType = cell('申請種別コード');
+  var applicantName = cell('申請者表示名');
+  var changeData = {};
+  try { changeData = JSON.parse(cell('申請内容JSON') || '{}'); } catch (e) {}
+  var precheckError = changeRequestStaffPrecheckError_(ss, memberId, requestType, changeData);
+  if (precheckError) throw operationRefusal_({ success: false, error: precheckError });
+
+  var chatAnomalies = [];
+  var summary = {};
+  if (requestType === 'STAFF_ADD') {
+    var staffAdd = changeData.staffAdd || [];
+    var approvalResult = {};
+    info.addedStaff = applyApprovedStaffAdds_(ss, memberId, applicantName, staffAdd, approvalResult, chatAnomalies, tx);
+    var addedCount = (approvalResult.staffAddResults || []).filter(function(r) { return r && r.success !== false; }).length;
+    summary = { staffAdded: addedCount, staffAddSkipped: staffAdd.length - addedCount };
+  } else {
+    var staffRemove = changeData.staffRemove || [];
+    var removedCount = changeRequestRemoveStaff_(ss, memberId, staffRemove, chatAnomalies, tx);
+    summary = { staffRemoved: removedCount, staffRemoveSkipped: staffRemove.length - removedCount };
+  }
+  changeRequestPlanDecisionRow_(tx, found, input, nowIso, 'APPROVED');
+
+  info.requestId = input.requestId;
+  info.memberId = memberId;
+  info.memberType = cell('会員種別コード');
+  info.contactEmail = cell('連絡先メールアドレス');
+  info.applicantName = applicantName;
+  info.changeData = changeData;
+  info.now = nowIso;
+  info.chatAnomalies = chatAnomalies;
+  // 操作記録に残す結果（個人情報を入れない・データ・IF §15.4）。反映できなかった内容の詳しい説明（職員の氏名を含む）は
+  // 新しく書いたときの応答にだけ返す（changeRequestFinishStaffChangeApproval_）
+  return {
+    success: true,
+    requestId: input.requestId,
+    result: summary,
+    warnings: chatAnomalies.length > 0
+      ? ['反映できなかった内容が ' + chatAnomalies.length + ' 件あります。Chat の要確認と申請内容を確認してください。']
+      : [],
+    memberMailHeld: chatAnomalies.length > 0,
+  };
+}
+
+// 職員の除籍・追加の承認が書けた後の作用（鍵の外・新しく書いたときだけ）。どれが失敗しても承認は取り消さない（W5）。
+// 職員の除籍・追加は今も監査ログを書かない（管理画面の除籍・承認の職員追加と同じ）
+function changeRequestFinishStaffChangeApproval_(info, answer) {
+  var ss = info.ss;
+  // removeStaffFromOffice_・addApprovedStaffMember_ が書くたびに消していたものと、承認が消すもの
+  clearAllDataCache_();
+  clearAdminDashboardCache_();
+  clearTrainingManagementCache_();
+  var anomalies = info.chatAnomalies;
+  // 追加できた職員と代表者への案内メール（送れなかった分は anomalies に積む・今どおり）
+  if (info.addedStaff && info.addedStaff.length > 0) {
+    try {
+      changeRequestSendStaffAddMails_(ss, info.memberId, info.applicantName, info.addedStaff, anomalies);
+    } catch (eStaffMail) {
+      Logger.log('[approveStaffChange] staff add mails failed: ' + eStaffMail.message);
+      anomalies.push('職員追加の案内メールを送れませんでした。');
+    }
+  }
+  // 反映できなかった内容（案内メールを含む）は管理者の画面へ返し、申請者への承認メールを止める（2026-10-13・今どおり）
+  var memberMailHeld = anomalies.length > 0;
+  answer.warnings = anomalies;
+  answer.memberMailHeld = memberMailHeld;
+  if (!memberMailHeld) {
+    try {
+      sendApprovalNotificationMail_(ss, {
+        contactEmail: info.contactEmail,
+        applicantName: info.applicantName,
+        requestId: info.requestId,
+        requestType: info.requestType,
+        memberTypeLabel: memberTypeLabel_(info.memberType),
+        processorName: info.processorName,
+        changeSummary: buildChangeSummaryText_(info.changeData, info.requestType),
+      });
+    } catch (eApproval) {
+      Logger.log('[approveStaffChange] approval mail failed: ' + eApproval.message);
+      answer.mailFailed = true;
+    }
+  }
+  var chatDetails = function(anomaly) {
+    return {
+      memberName: info.applicantName,
+      memberType: info.memberType,
+      '手続種別': chatMembershipRequestTypeLabel_(info.requestType, info.changeData.withdrawalMethod),
+      '申請ID': info.requestId,
+      '日時': info.now,
+      '変更内容': anomaly ? '' : buildChangeSummaryText_(info.changeData, info.requestType),
+      '異常内容': anomaly,
+    };
+  };
+  try {
+    notifyMembershipChatForMember_(ss, 'FINAL', info.memberId, chatDetails(''));
+    if (anomalies.length > 0) notifyMembershipChatForMember_(ss, 'ANOMALY', info.memberId, chatDetails(anomalies.join('\n')));
+  } catch (eChat) {
+    Logger.log('[approveStaffChange] chat failed: ' + eChat.message);
+  }
 }
 
 // 退会の承認の書き込み計画: 申請を確かめ、会員の行（退会予定・即時退会）と認証アカウントの停止（即時退会）と
@@ -12763,13 +12921,7 @@ function changeRequestPlanApproveWithdrawal_(tx, ss, found, input, nowIso, info)
     withdrawnDate = ((month >= 4) ? year + 1 : year) + '-03-31';
     memberPlan = updateMember_({ id: memberId, status: 'WITHDRAWAL_SCHEDULED', withdrawnDate: withdrawnDate }, memberOptions);
   }
-  var next = row.slice();
-  next[cols['申請状態コード']] = 'APPROVED';
-  next[cols['処理日時']] = nowIso;
-  next[cols['処理者メールアドレス']] = input.processorLoginId; // v367: email→loginId
-  next[cols['処理備考']] = input.note;
-  next[cols['更新日時']] = nowIso;
-  txUpdateRow_(tx, 'T_変更申請', found.rowNumber, row, next);
+  changeRequestPlanDecisionRow_(tx, found, input, nowIso, 'APPROVED');
 
   info.requestId = input.requestId;
   info.memberId = memberId;
@@ -12944,13 +13096,7 @@ function changeRequestPlanReject_(tx, ss, input, nowIso, mailInfo) {
   if (String(row[cols['申請状態コード']] || '') !== 'PENDING') {
     throw operationRefusal_({ success: false, error: 'この申請はすでに処理済みです' });
   }
-  var next = row.slice();
-  next[cols['申請状態コード']] = 'REJECTED';
-  next[cols['処理日時']] = nowIso;
-  next[cols['処理者メールアドレス']] = input.processorLoginId; // v367: email→loginId
-  next[cols['処理備考']] = input.note;
-  next[cols['更新日時']] = nowIso;
-  txUpdateRow_(tx, 'T_変更申請', found.rowNumber, row, next);
+  changeRequestPlanDecisionRow_(tx, found, input, nowIso, 'REJECTED');
   mailInfo.contactEmail = cols['連絡先メールアドレス'] == null ? '' : String(row[cols['連絡先メールアドレス']] || '');
   mailInfo.applicantName = cols['申請者表示名'] == null ? '' : String(row[cols['申請者表示名']] || '');
   mailInfo.requestType = cols['申請種別コード'] == null ? '' : String(row[cols['申請種別コード']] || '');
@@ -12964,10 +13110,13 @@ function changeRequestPlanReject_(tx, ss, input, nowIso, mailInfo) {
 // 後者は案内メールを送っていなかった。失敗した職員にも「追加しました」と送っていた。
 // - 追加に失敗した職員・ログイン用アカウントを作れなかった職員は chatAnomalies に積み、メールを送らない
 // - 案内のログインIDは、実際に作られたもの（衝突回避で先頭に数字が付くことがある）を使う
-function applyApprovedStaffAdds_(ss, memberId, applicantName, staffToAdd, approvalResult, chatAnomalies) {
+// 2026-12-20（docs/340 §9.5・段 4 の 3 回目）: planTx（書き込み計画）を渡すと、職員と認証アカウントを計画に積むだけにし、
+// 案内メールは送らない（呼ぶ側が書けた後・鍵の外で changeRequestSendStaffAddMails_ に戻り値を渡す）。
+// 戻り値: 案内を送る職員の一覧 [{ staff, loginId }]
+function applyApprovedStaffAdds_(ss, memberId, applicantName, staffToAdd, approvalResult, chatAnomalies, planTx) {
   var added = []; // { staff, loginId }
   for (var j = 0; j < staffToAdd.length; j++) {
-    var addResult = addApprovedStaffMember_(memberId, staffToAdd[j]);
+    var addResult = addApprovedStaffMember_(memberId, staffToAdd[j], planTx);
     if (!approvalResult.staffAddResults) approvalResult.staffAddResults = [];
     approvalResult.staffAddResults.push(addResult);
     var addName = (String(staffToAdd[j].lastName || '') + ' ' + String(staffToAdd[j].firstName || '')).trim();
@@ -12981,7 +13130,13 @@ function applyApprovedStaffAdds_(ss, memberId, applicantName, staffToAdd, approv
     }
     added.push({ staff: staffToAdd[j], loginId: String(addResult.loginId || '') });
   }
-  if (added.length === 0) return;
+  if (!planTx) changeRequestSendStaffAddMails_(ss, memberId, applicantName, added, chatAnomalies);
+  return added;
+}
+
+// 追加できた職員と代表者へ、職員追加の案内メールを送る（設定が決める）。送れなかった分は chatAnomalies に積む
+function changeRequestSendStaffAddMails_(ss, memberId, applicantName, added, chatAnomalies) {
+  if (!added || added.length === 0) return;
 
   // v265: 職員追加承認時メール（全体フラグ最優先）
   var staffAddCredEnabledRaw = getSystemSettingValue_(ss, 'CREDENTIAL_EMAIL_ENABLED');
@@ -13061,7 +13216,10 @@ function getBusinessStaffLimitInfo_(ss, memberId) {
   return { limit: staffLimit, enrolled: enrolled };
 }
 
-function addApprovedStaffMember_(memberId, s) {
+// 2026-12-20（docs/340 §9.5・段 4 の 3 回目）: planTx（書き込み計画）を渡すと、同じ確認と同じ値で職員の行と認証アカウントの行を
+// 計画に積み、その場では書かずキャッシュも消さない。同じ計画で先に積んだ職員も、上限の人数・番号の重なり・職員ID に数える
+// （以前は 1 人ずつ書いてから次を確かめていたので、先の職員が見えていた）。渡さなければ今までどおりその場で書く。
+function addApprovedStaffMember_(memberId, s, planTx) {
     var ss = getOrCreateDatabase_();
     memberId = String(memberId || '');
     s = s || {};
@@ -13081,7 +13239,9 @@ function addApprovedStaffMember_(memberId, s) {
       return { success: false, error: '職員の介護支援専門員番号は必須です（ログインIDになります）' };
     }
     var limitInfo = getBusinessStaffLimitInfo_(ss, memberId);
-    if (limitInfo.limit > 0 && limitInfo.enrolled >= limitInfo.limit) {
+    var plannedAdds = planTx ? (planTx.plannedStaffAdds || (planTx.plannedStaffAdds = { byMember: {}, cm: {}, ids: {} })) : null;
+    var plannedCount = plannedAdds ? (plannedAdds.byMember[memberId] || 0) : 0;
+    if (limitInfo.limit > 0 && limitInfo.enrolled + plannedCount >= limitInfo.limit) {
       return { success: false, error: '職員数上限に達しています' };
     }
     var careNum = normalizeCmNumberForKey_(s.careManagerNumber);
@@ -13096,9 +13256,19 @@ function addApprovedStaffMember_(memberId, s) {
       if (addConflicts.length > 0) {
         return { success: false, error: addConflicts.join(' ') + ' ' + CARE_MANAGER_CONFLICT_GUIDANCE_ };
       }
+      if (plannedAdds && plannedAdds.cm[careNum]) {
+        return { success: false, error: '介護支援専門員番号 ' + careNum + ' は、同じ申請で先に追加する職員「' + plannedAdds.cm[careNum]
+          + '」と重なっています。 ' + CARE_MANAGER_CONFLICT_GUIDANCE_ };
+      }
     }
     var newStaffId = 'S' + Date.now();
-    appendRowsByHeaders_(ss, 'T_事業所職員', [{
+    if (plannedAdds) {
+      // 計画では続けて積むので時刻が同じになりうる。同じ計画の中で重ねない
+      var idSeq = Date.now();
+      while (plannedAdds.ids['S' + idSeq]) idSeq += 1;
+      newStaffId = 'S' + idSeq;
+    }
+    var staffObj = {
       職員ID: newStaffId,
       会員ID: memberId,
       姓: lastName,
@@ -13117,21 +13287,29 @@ function addApprovedStaffMember_(memberId, s) {
       作成日時: now,
       更新日時: now,
       削除フラグ: false,
-    }]);
+    };
+    if (plannedAdds) {
+      txAppend_(planTx, 'T_事業所職員', staffObj);
+      plannedAdds.byMember[memberId] = plannedCount + 1;
+      plannedAdds.ids[newStaffId] = true;
+      if (careNum) plannedAdds.cm[careNum] = staffObj['氏名'];
+    } else {
+      appendRowsByHeaders_(ss, 'T_事業所職員', [staffObj]);
+    }
     // 2026-10-08: 認証アカウントを同時に作る（RD §224「職員追加 → 職員レコードと認証アカウントを作成する」）。
     // 以前は職員行を足すだけで、アカウントは管理者が adminIssueMemberCredential_ を
     // 手で実行するまで存在しなかった。通知を送るかどうかは従来どおり
     // STAFF_ADD_STAFF_EMAIL_ENABLED 設定が決める（ここでは送信しない）。
     var createdLoginId = '';
     try {
-      createdLoginId = ensureStaffAuthAccount_(ss, memberId, newStaffId, careNum);
+      createdLoginId = ensureStaffAuthAccount_(ss, memberId, newStaffId, careNum, planTx);
     } catch (authErr) {
-      // 職員行は既に作成済み。アカウント作成だけ失敗したことを呼び出し元へ伝える。
+      // 職員行は既に作成済み（計画では予約済み）。アカウント作成だけ失敗したことを呼び出し元へ伝える。
       Logger.log('staff auth account creation failed for ' + newStaffId + ': ' + authErr.message);
-      clearAllDataCache_();
+      if (!planTx) clearAllDataCache_();
       return { success: true, staffId: newStaffId, authAccountCreated: false, authError: authErr.message };
     }
-    clearAllDataCache_();
+    if (!planTx) clearAllDataCache_();
     return { success: true, staffId: newStaffId, authAccountCreated: true, loginId: createdLoginId };
 }
 
@@ -13140,7 +13318,9 @@ function addApprovedStaffMember_(memberId, s) {
  * 既に同じ職員IDのアカウントがあれば何もしない（再承認や再実行で重複させない）。
  * 初期パスワードは乱数。**通知はここでは送らない**——送るかどうかは設定が決める。
  */
-function ensureStaffAuthAccount_(ss, memberId, staffId, careManagerNumber) {
+// 2026-12-20（docs/340 §9.5・段 4 の 3 回目）: planTx（書き込み計画）を渡すと、行をその場で足さずに計画に積む。
+// 同じ計画で先に採番したログインIDとも重ねない（計画の中の行はまだシートに無く、collectExistingLoginIds_ に見えないため）。
+function ensureStaffAuthAccount_(ss, memberId, staffId, careManagerNumber, planTx) {
   var authSheet = ss.getSheetByName('T_認証アカウント');
   if (!authSheet) throw new Error('T_認証アカウント シートが見つかりません。');
 
@@ -13150,6 +13330,8 @@ function ensureStaffAuthAccount_(ss, memberId, staffId, careManagerNumber) {
   if (existing) return String(existing['ログインID'] || '');
 
   var existingLoginIds = collectExistingLoginIds_(ss);
+  var plannedLoginIds = planTx ? (planTx.plannedLoginIds || (planTx.plannedLoginIds = [])) : [];
+  if (plannedLoginIds.length > 0) existingLoginIds = existingLoginIds.concat(plannedLoginIds);
   var loginId = generateCmBasedLoginId_(String(careManagerNumber || ''), existingLoginIds);
   var password = generateRandomPassword_();
   var salt = generateSalt_();
@@ -13176,6 +13358,13 @@ function ensureStaffAuthAccount_(ss, memberId, staffId, careManagerNumber) {
       default: return '';
     }
   });
+  if (planTx) {
+    var authObj = {};
+    テーブル定義.T_認証アカウント.forEach(function(col, i) { authObj[col] = authRow[i]; });
+    txAppend_(planTx, 'T_認証アカウント', authObj);
+    plannedLoginIds.push(loginId);
+    return loginId;
+  }
   authSheet.appendRow(authRow);
   return loginId;
 }

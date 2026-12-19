@@ -1283,7 +1283,10 @@ function withdrawMember_(payload) {
 
 // ── 事業所職員の除籍処理 ──────────────────────────────────────
 // T_事業所職員の状態を LEFT に変更し、T_認証アカウントの有効フラグを false にする
-function removeStaffFromOffice_(payload) {
+// 2026-12-20（docs/340 §9.5・段 4 の 3 回目）: planTx（書き込み計画）を渡すと、同じ確認と同じ値で差分セルを計画に積み、
+// その場では書かずキャッシュも消さない（変更申請の承認が、申請・操作記録と 1 回の一括書き込みで書くため。消すのは呼ぶ側が書けた後）。
+// 渡さなければ今までどおりその場で書く（管理画面の除籍）。
+function removeStaffFromOffice_(payload, planTx) {
   if (!payload || !payload.memberId || !payload.staffId) {
     throw new Error('会員IDまたは職員IDが未指定です。');
   }
@@ -1302,8 +1305,9 @@ function removeStaffFromOffice_(payload) {
     throw new Error('職員IDと会員IDが一致しません。');
   }
 
-  // 既に除籍済みチェック
-  if (String(sRow[sCols['職員状態コード']] || '') === 'LEFT') {
+  // 既に除籍済みチェック（計画では、同じ計画で先に除籍を積んだ職員も除籍済みとして扱う）
+  var plannedRemovals = planTx ? (planTx.plannedStaffRemovals || (planTx.plannedStaffRemovals = {})) : null;
+  if (String(sRow[sCols['職員状態コード']] || '') === 'LEFT' || (plannedRemovals && plannedRemovals[String(payload.staffId)])) {
     throw new Error('この職員は既に除籍済みです。');
   }
 
@@ -1319,6 +1323,18 @@ function removeStaffFromOffice_(payload) {
   sRow[sCols['退会日']] = today;
   sRow[sCols['職員権限コード']] = 'STAFF';
   sRow[sCols['更新日時']] = nowIso;
+  var removed = {
+    removed: true,
+    memberId: String(payload.memberId),
+    staffId: String(payload.staffId),
+    withdrawnDate: today,
+  };
+  if (planTx) {
+    txUpdateRow_(planTx, 'T_事業所職員', staffFound.rowNumber, staffFound.row, sRow);
+    plannedRemovals[String(payload.staffId)] = true;
+    disableAuthAccountsByStaffId_(ss, String(payload.staffId), planTx);
+    return removed;
+  }
   staffSheet.getRange(staffFound.rowNumber, 1, 1, sRow.length).setValues([sRow]);
 
   // T_認証アカウントの有効フラグを false にする
@@ -1327,12 +1343,7 @@ function removeStaffFromOffice_(payload) {
   clearAllDataCache_();
   clearAdminDashboardCache_();
   clearTrainingManagementCache_();
-  return {
-    removed: true,
-    memberId: String(payload.memberId),
-    staffId: String(payload.staffId),
-    withdrawnDate: today,
-  };
+  return removed;
 }
 
 // ── 会員IDに紐づく全認証アカウントの有効フラグを false にする ──
@@ -1444,7 +1455,9 @@ function syncStaffLoginIdToCmNumber_(ss, staffId, newCmNumber) {
   return { changed: updated.changed, before: updated.before, after: updated.after, staffEmail: '' };
 }
 
-function disableAuthAccountsByStaffId_(ss, staffId) {
+// 2026-12-20（docs/340 §9.5・段 4 の 3 回目）: planTx（書き込み計画）を渡すと、その場で書かずに差分セルを計画に積む
+// （職員の除籍の承認が 1 回の一括書き込みで書くため）。渡さなければ今までどおりその場で書く。
+function disableAuthAccountsByStaffId_(ss, staffId, planTx) {
   var authSheet = ss.getSheetByName('T_認証アカウント');
   if (!authSheet || authSheet.getLastRow() < 2) return;
   var headers = authSheet.getRange(1, 1, 1, authSheet.getLastColumn()).getValues()[0];
@@ -1455,9 +1468,11 @@ function disableAuthAccountsByStaffId_(ss, staffId) {
   var data = authSheet.getRange(2, 1, authSheet.getLastRow() - 1, authSheet.getLastColumn()).getValues();
   for (var r = 0; r < data.length; r++) {
     if (String(data[r][cols['職員ID']] || '') === staffId) {
-      data[r][cols['アカウント有効フラグ']] = false;
-      data[r][cols['更新日時']] = new Date().toISOString();
-      authSheet.getRange(r + 2, 1, 1, data[r].length).setValues([data[r]]);
+      var nextAuthRow = data[r].slice();
+      nextAuthRow[cols['アカウント有効フラグ']] = false;
+      nextAuthRow[cols['更新日時']] = new Date().toISOString();
+      if (planTx) txUpdateRow_(planTx, 'T_認証アカウント', r + 2, data[r], nextAuthRow);
+      else authSheet.getRange(r + 2, 1, 1, nextAuthRow.length).setValues([nextAuthRow]);
     }
   }
 }
