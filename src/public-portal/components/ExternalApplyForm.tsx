@@ -2,10 +2,13 @@ import React, { useRef, useState } from 'react';
 import { useRevealOnChange } from '../../shared/useRevealOnChange';
 import { PublicTraining, ExternalApplyPayload } from '../../shared/types';
 import { callApi } from '../../shared/api-base';
+import { submitWithOutcomeCheck, type OperationLookup } from '../../shared/operationOutcome';
+import { useSubmitGuard } from '../../shared/useSubmitGuard';
 
 interface Props {
   training: PublicTraining;
-  onSuccess: (applyId: string, confirmationMailSent: boolean) => void;
+  /** confirmationMailSent: 送った / 送れなかった。null は送り直しで結果だけ受け取った（メールは最初の送信で扱った） */
+  onSuccess: (applyId: string, confirmationMailSent: boolean | null) => void;
   onCancel: () => void;
   /** プライバシーポリシーの掲載先。空ならリンクを出さない（設定: T_システム設定）。 */
   privacyPolicyUrl?: string;
@@ -24,7 +27,8 @@ const ExternalApplyForm: React.FC<Props> = ({ training, onSuccess, onCancel, pri
   const [consent, setConsent] = useState(false);
   const [honeypot, setHoneypot] = useState('');
   const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  // 送信中は送信・「戻る」・入力欄を止める（同期の印で二重押しを弾く・UI/UX §7・TRD §3.3 W4）
+  const { busy, run } = useSubmitGuard();
   // ラベルと入力欄を結び付ける id（見えているだけでは支援技術に名前が伝わらない）
   const uid = React.useId();
   // エラーはフォームの上に出るが「申込する」は下にあるため、出たら見える位置へ移す
@@ -39,9 +43,9 @@ const ExternalApplyForm: React.FC<Props> = ({ training, onSuccess, onCancel, pri
       showError(CONSENT_ERROR);
       return;
     }
-    setBusy(true);
     setError(null);
-    try {
+    await run(async () => {
+     try {
       const payload: ExternalApplyPayload = {
         trainingId: training.id,
         name,
@@ -54,14 +58,19 @@ const ExternalApplyForm: React.FC<Props> = ({ training, onSuccess, onCancel, pri
         consent,
         honeypot,
       };
-      const result = await callApi<{ applyId: string; confirmationMailSent?: boolean }>('applyTrainingExternal', payload);
-      onSuccess(result.applyId, result.confirmationMailSent === true);
-    } catch (err: unknown) {
+      type ApplyResult = { applyId: string; confirmationMailSent?: boolean; alreadyApplied?: boolean };
+      // 操作ID をつけて送る。通信が途切れたら送り直さずに結果を照会する（データ・IF §15.3・BR-23 v2.8）
+      const result = await submitWithOutcomeCheck<ExternalApplyPayload, ApplyResult>(payload, {
+        send: (p) => callApi<ApplyResult>('applyTrainingExternal', p),
+        lookup: (operationId) => callApi<OperationLookup<ApplyResult>>('getOperationResult', { operationId }),
+      });
+      const mailKnown = !result.recovered && !result.alreadyApplied;
+      onSuccess(result.applyId, mailKnown ? result.confirmationMailSent === true : null);
+     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       showError(msg || '申込に失敗しました。');
-    } finally {
-      setBusy(false);
-    }
+     }
+    });
   };
 
   return (
@@ -89,7 +98,8 @@ const ExternalApplyForm: React.FC<Props> = ({ training, onSuccess, onCancel, pri
         </div>
       )}
 
-      <form onSubmit={handleSubmit} className="space-y-4">
+      <form onSubmit={handleSubmit}>
+       <fieldset disabled={busy} className="space-y-4">
         {/* Honeypot フィールド（ボット対策・非表示） */}
         <div style={{ display: 'none' }} aria-hidden="true">
           <input
@@ -225,7 +235,7 @@ const ExternalApplyForm: React.FC<Props> = ({ training, onSuccess, onCancel, pri
           <button
             type="button"
             onClick={onCancel}
-            className="flex-1 px-4 py-2 border border-gray-300 text-sm text-gray-700 rounded hover:bg-gray-50 transition-colors"
+            className="flex-1 px-4 py-2 border border-gray-300 text-sm text-gray-700 rounded hover:bg-gray-50 disabled:text-gray-400 disabled:cursor-not-allowed transition-colors"
           >
             戻る
           </button>
@@ -237,6 +247,7 @@ const ExternalApplyForm: React.FC<Props> = ({ training, onSuccess, onCancel, pri
             {busy ? '送信中...' : '申込する'}
           </button>
         </div>
+       </fieldset>
       </form>
     </div>
   );

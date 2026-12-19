@@ -39,7 +39,7 @@ function extractFunction(name: string): string {
 /** 申込を作る 4 経路。ここを増やしたらこの配列にも足すこと。 */
 const APPLY_ENTRY_POINTS = [
   'applyTraining_',          // 会員マイページからの申込
-  'applyTrainingExternal_',  // 公開ポータルからの外部申込
+  'planExternalTrainingApplication_',  // 公開ポータルからの外部申込（2026-12-19: applyTrainingExternal_ から予約部分を分けた）
   'addRosterEntry_',         // 管理: 名簿へ会員/職員を手動追加
   'addGuestRosterEntry_',    // 管理: 名簿へゲストを手動追加
 ];
@@ -90,9 +90,10 @@ test('生成される申込IDは AP- + 英数 10 桁', () => {
 });
 
 test('取消は申込IDの完全一致で引く（形式を変えても既存IDが引ける）', () => {
-  const body = extractFunction('cancelTrainingExternal_');
+  // 2026-12-19: 照合は予約部分（planExternalTrainingCancel_）へ移した
+  const body = extractFunction('planExternalTrainingCancel_');
   assert.ok(
-    /String\(r\['申込ID'\] \|\| ''\) === applyId/.test(body),
+    /String\(r\['申込ID'\] \|\| ''\) === input\.applyId/.test(body),
     '取消の照合が完全一致でない。形式変更で既存の申込が引けなくなる恐れがある'
   );
 });

@@ -1,6 +1,8 @@
 import React, { useRef, useState } from 'react';
 import { useRevealOnChange } from '../../shared/useRevealOnChange';
 import { callApi } from '../../shared/api-base';
+import { submitWithOutcomeCheck, type OperationLookup } from '../../shared/operationOutcome';
+import { useSubmitGuard } from '../../shared/useSubmitGuard';
 
 interface Props {
   onCancel: () => void;
@@ -11,7 +13,8 @@ const CancelForm: React.FC<Props> = ({ onCancel }) => {
   const [email, setEmail] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState(false);
-  const [busy, setBusy] = useState(false);
+  // 送信中は送信・「戻る」・入力欄を止める（UI/UX §7・TRD §3.3 W4）
+  const { busy, run } = useSubmitGuard();
   // ラベル・エラー文と入力欄を結び付ける id
   const uid = React.useId();
   const errorId = `${uid}-error`;
@@ -21,17 +24,21 @@ const CancelForm: React.FC<Props> = ({ onCancel }) => {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    setBusy(true);
     setError(null);
-    try {
-      await callApi('cancelTrainingExternal', { applyId, email });
-      setSuccess(true);
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setError(msg || '取消に失敗しました。');
-    } finally {
-      setBusy(false);
-    }
+    await run(async () => {
+      try {
+        type CancelResult = { canceled: boolean };
+        // 操作ID をつけて送る。通信が途切れたら送り直さずに結果を照会する（データ・IF §15.3）
+        await submitWithOutcomeCheck<{ applyId: string; email: string; operationId?: string }, CancelResult>({ applyId, email }, {
+          send: (p) => callApi<CancelResult>('cancelTrainingExternal', p),
+          lookup: (operationId) => callApi<OperationLookup<CancelResult>>('getOperationResult', { operationId }),
+        });
+        setSuccess(true);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setError(msg || '取消に失敗しました。');
+      }
+    });
   };
 
   if (success) {
@@ -68,7 +75,8 @@ const CancelForm: React.FC<Props> = ({ onCancel }) => {
         </div>
       )}
 
-      <form onSubmit={handleSubmit} className="space-y-4">
+      <form onSubmit={handleSubmit}>
+       <fieldset disabled={busy} className="space-y-4">
         <div>
           <label htmlFor={`${uid}-applyId`} className="block text-sm font-medium text-gray-700 mb-1">
             申込ID <span className="text-red-500">*</span>
@@ -107,7 +115,7 @@ const CancelForm: React.FC<Props> = ({ onCancel }) => {
           <button
             type="button"
             onClick={onCancel}
-            className="flex-1 px-4 py-2 border border-gray-300 text-sm text-gray-700 rounded hover:bg-gray-50 transition-colors"
+            className="flex-1 px-4 py-2 border border-gray-300 text-sm text-gray-700 rounded hover:bg-gray-50 disabled:text-gray-400 disabled:cursor-not-allowed transition-colors"
           >
             戻る
           </button>
@@ -119,6 +127,7 @@ const CancelForm: React.FC<Props> = ({ onCancel }) => {
             {busy ? '処理中...' : '取消する'}
           </button>
         </div>
+       </fieldset>
       </form>
     </div>
   );

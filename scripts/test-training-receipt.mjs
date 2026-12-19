@@ -34,8 +34,10 @@ test('申込保存後に確認メールを試し、受付結果へ送信状態�
   const applyEnd = source.indexOf('function cancelTrainingExternal_(', applyStart);
   assert.ok(applyStart >= 0 && applyEnd > applyStart);
   const apply = source.slice(applyStart, applyEnd);
-  const saved = apply.indexOf("appendRowsByHeaders_(db, 'T_研修申込'");
-  const receipt = apply.indexOf('sendTrainingApplicationReceipt_(db, email, name, training, applyId)');
-  assert.ok(saved >= 0 && receipt > saved);
+  // 2026-12-19 docs/340 段 2: 申込は一括書き込み（runRecordedOperation_）で確定させ、鍵を外してからメールを送る（TRD §3.3 W5）
+  const saved = apply.indexOf('runRecordedOperation_(');
+  const released = apply.indexOf('lock.releaseLock()');
+  const receipt = apply.indexOf('sendTrainingApplicationReceipt_(getOrCreateDatabase_(), email, name, planned.training, applyId)');
+  assert.ok(saved >= 0 && released > saved && receipt > released);
   assert.match(apply, /success:\s*true,\s*data:\s*\{\s*applyId:\s*applyId,\s*confirmationMailSent:\s*confirmationMailSent\s*\}/);
 });

@@ -560,15 +560,17 @@ for (const r of ASK_ROWS) {
 }
 
 test('BR-21 公開の申込は照合結果を応答に出さない・尋ねない研修では照合しない', () => {
+  // 2026-12-19 docs/340 段 2: 確かめて書き込み計画に予約するのは planExternalTrainingApplication_、応答を返すのは applyTrainingExternal_
   const fn = stripLineComments(extractLargeFunction('applyTrainingExternal_'));
-  assert.ok(/resolveTrainingAsksMemberNumber_\(training\)/.test(fn), '研修ごとの「尋ねるか」を見ていない');
-  assert.ok(/matchTrainingApplicantMembership_\(/.test(fn), '照合していない');
+  const plan = stripLineComments(extractLargeFunction('planExternalTrainingApplication_'));
+  assert.ok(/resolveTrainingAsksMemberNumber_\(training\)/.test(plan), '研修ごとの「尋ねるか」を見ていない');
+  assert.ok(/matchTrainingApplicantMembership_\(/.test(plan), '照合していない');
   // 応答は applyId だけ。membership を返すと会員かどうかを外から探れる
   const responses = fn.match(/success: true, data: \{[^}]*\}/g) || [];
   assert.ok(responses.length > 0, '成功応答が見つからない');
   for (const r of responses) assert.ok(!/membership|会員照合/.test(r), `応答に照合結果が入っている: ${r}`);
   // スキーマ移行前のシートに黙って書かない
-  assert.ok(/indexOf\('会員照合結果コード'\) < 0/.test(fn), '照合列が無いシートへの書き込みを止めていない');
+  assert.ok(/indexOf\('会員照合結果コード'\) < 0/.test(plan), '照合列が無いシートへの書き込みを止めていない');
 });
 
 // ── BR-16 / BR-18 事業所の職員数上限（docs/307 S32 前半・2026-11-29）──────────────

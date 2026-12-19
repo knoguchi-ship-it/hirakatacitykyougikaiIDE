@@ -1,4 +1,4 @@
-// BUILD_INPUT_SHA256: fb2e54a2a164337aac6d0e5024bcd17cf43130841ae8b7648ea7b44300e183c5
+// BUILD_INPUT_SHA256: 8f35412dd8628789a1a19d706094b76a45df4b623bef798cf3bb2dfe40d98053
 // gas-src/00_core_env.gs — 環境（本番かどうか）・DB の ID・設定のキー。
 // build はこのフォルダの .gs を名前順につなげてから 3 つの split を作る（scripts/lib/gas-source.mjs）。
 
@@ -8063,6 +8063,17 @@ function resolveTrainingAsksMemberNumber_(trainingRow) {
 
 
 
+var EXTERNAL_TRAINING_APPLY_TABLES_ = ['T_研修', 'T_会員', 'T_事業所職員', 'T_外部申込者', 'T_研修申込'];
+
+// 申込者に見せる断りの理由（そのまま画面に出す）。それ以外の例外は想定外として上へ投げる
+
+// 読んだ行（snap: 表名 → 行の配列。行の位置 i はシートの i + 2 行目）から、公開の研修申込を書き込み計画に予約する。
+// 確かめるのはすべて予約の前（W1）。DB には書かない（書くのは runRecordedOperation_ の一括書き込み）。
+// input: { trainingId, name, kana, email, phone, officeName, declaredCm }
+// 戻り値: { applyId, externalId, training, applicants }
+
+
+// 公開の申込の取消を書き込み計画に予約する（確かめるのはすべて予約の前・W1）。snap は planExternalTrainingApplication_ と同じ
 
 // ── v260/v261: 公開ポータル 会員情報変更・退会申請 ────────────────────────────
 
@@ -8375,10 +8386,10 @@ var TRAINING_APPLY_RECEIPT_DEFAULT_BODY = [
   '研修名: {{研修名}}',
   '開催日: {{開催日}}',
   '',
-  '申込IDは以下の通りです。取消の際に必要ですので保管してください。',
+  '申込IDは以下の通りです。このポータルから取り消すときに必要ですので保管してください。',
   '申込ID: {{申込ID}}',
   '',
-  '何かご不明な点は主催者までお問い合わせください。',
+  '何かご不明な点は、お名前で主催者までお問い合わせください。',
 ].join('\n');
 
 var TRAINING_REMINDER_DEFAULT_SUBJECT = '【研修リマインド】{{研修名}}';

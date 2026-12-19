@@ -99,8 +99,13 @@ function entryPoint(name: string): string {
   return extractFunction(name);
 }
 
-test('3 経路すべてが重複判定を通る', () => {
-  for (const fn of ['applyTraining_', 'applyTrainingExternal_', 'addRosterEntry_', 'addGuestRosterEntry_']) {
+// 2026-12-19 BR-23 v2.8（docs/340 D3）: 公開の申込は、同じ研修・同じ外部申込者の 2 件目を断らない
+// （別のブラウザ・別のセッションからの申込は止められない）。同じ画面の二重送信は操作ID で 1 件にまとめる
+// （動かして確かめるのは test:training-apply-external）。会員・管理画面の経路は今まで通り重複を断る。
+test('会員・管理画面の経路は重複判定を通る。公開の申込は通らない（BR-23 v2.8）', () => {
+  assert.ok(!entryPoint('planExternalTrainingApplication_').includes('findExistingTrainingApplication_('),
+    '公開の申込が同じ人の 2 件目を断っている（BR-23 v2.8）');
+  for (const fn of ['applyTraining_', 'addRosterEntry_', 'addGuestRosterEntry_']) {
     assert.ok(
       entryPoint(fn).includes('findExistingTrainingApplication_('),
       `${fn} が重複判定を通っていない（どこから登録しても 1 人の申込は 1 人）`,
@@ -109,7 +114,9 @@ test('3 経路すべてが重複判定を通る', () => {
 });
 
 test('外部申込者は毎回作り直さず、同一人物を再利用する', () => {
-  for (const fn of ['applyTrainingExternal_', 'addGuestRosterEntry_']) {
+  // 公開の申込は読んだ行の中からメールアドレスで探す（同じ正規化）。増やさないことは test:training-apply-external が動かして確かめる
+  assert.ok(entryPoint('planExternalTrainingApplication_').includes('normalizeApplicantEmailKey_('));
+  for (const fn of ['addGuestRosterEntry_']) {
     const body = entryPoint(fn);
     assert.ok(body.includes('resolveOrCreateExternalApplicant_('), `${fn} が同一人物の解決を通っていない`);
     assert.ok(
@@ -121,7 +128,8 @@ test('外部申込者は毎回作り直さず、同一人物を再利用する',
 
 test('定員判定も 3 経路で共通ルールを使う', () => {
   assert.ok(entryPoint('applyTraining_').includes('evaluateTrainingCapacity_('));
-  assert.ok(entryPoint('applyTrainingExternal_').includes('evaluateTrainingCapacity_('));
+  // 公開の申込は読んだ行で数える（countAppliedApplicants_ と同じ getTrainingApplicationRows_ の appliedOnly）
+  assert.match(entryPoint('planExternalTrainingApplication_'), /getTrainingApplicationRows_\(tx\.ss, \{\s*appliedOnly: true/);
   for (const fn of ['addRosterEntry_', 'addGuestRosterEntry_']) {
     assert.ok(entryPoint(fn).includes('evaluateTrainingCapacityForTraining_('), `${fn} が定員を見ていない`);
   }
@@ -140,5 +148,5 @@ test('管理画面からは定員を超えられるが、超えたことを返�
 
 test('会員・公開経路は定員で弾く', () => {
   assert.ok(entryPoint('applyTraining_').includes('定員に達したため'));
-  assert.ok(entryPoint('applyTrainingExternal_').includes('定員に達しています'));
+  assert.ok(entryPoint('planExternalTrainingApplication_').includes('定員に達しています'));
 });

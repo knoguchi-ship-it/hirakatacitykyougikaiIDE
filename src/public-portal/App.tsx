@@ -65,7 +65,7 @@ const PublicApp: React.FC<PublicAppProps> = ({ boot = null }) => {
   const [trainings, setTrainings] = useState<PublicTraining[]>(() => (boot ? boot.trainings : []));
   const [selectedTraining, setSelectedTraining] = useState<PublicTraining | null>(null);
   const [completedApplyId, setCompletedApplyId] = useState<string>('');
-  const [trainingConfirmationMailSent, setTrainingConfirmationMailSent] = useState(false);
+  const [trainingConfirmationMailSent, setTrainingConfirmationMailSent] = useState<boolean | null>(false);
   // 埋め込みがあれば読み込み済みから始める（骨組みを 1 フレームも出さない・docs/332 §14.5）
   const [isLoading, setIsLoading] = useState(!boot);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -219,7 +219,7 @@ const PublicApp: React.FC<PublicAppProps> = ({ boot = null }) => {
     setView('training-apply');
   };
 
-  const handleApplySuccess = (applyId: string, confirmationMailSent: boolean) => {
+  const handleApplySuccess = (applyId: string, confirmationMailSent: boolean | null) => {
     setCompletedApplyId(applyId);
     setTrainingConfirmationMailSent(confirmationMailSent);
     setView('training-complete');
@@ -521,13 +521,16 @@ const PublicApp: React.FC<PublicAppProps> = ({ boot = null }) => {
             </div>
             <h2 className="text-2xl font-bold text-slate-900">研修申込が完了しました</h2>
             <p className="mt-3 text-sm leading-7 text-slate-600">
-              {trainingConfirmationMailSent
+              {trainingConfirmationMailSent === true
                 ? 'ご登録のメールアドレスに確認メールをお送りしました。'
-                : '申込は受け付けましたが、確認メールをお送りできませんでした。再申込せず、申込IDを控えて事務局へお問い合わせください。'}
+                : trainingConfirmationMailSent === null
+                  // 通信が途切れた後に結果だけ確かめた（申込は 1 件だけ受け付けている）
+                  ? '申込は受け付けています。確認メールが届かない場合は、再申込はせず、お名前で事務局へお問い合わせください。'
+                  : '申込は受け付けましたが、確認メールをお送りできませんでした。再申込はしないでください。ご不明な点は、お名前で事務局へお問い合わせください。このポータルから取り消すときは、下の申込IDが必要です。'}
             </p>
             {completedApplyId && (
               <div className="mt-5 rounded-2xl bg-slate-50 p-4 text-sm">
-                <div className="mb-1 text-slate-500">申込ID（取消時に必要です）</div>
+                <div className="mb-1 text-slate-500">申込ID（このポータルから取り消すときに必要です）</div>
                 <div className="break-all font-mono font-medium text-slate-900">{completedApplyId}</div>
               </div>
             )}

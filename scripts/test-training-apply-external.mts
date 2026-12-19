@@ -1,0 +1,285 @@
+/**
+ * 2026-12-19 公開ポータルの研修申込を書き込みの原則に合わせる（docs/340 段 2・TRD §3.3 W1〜W8・データ・IF §15・BR-23 v2.8）。
+ *
+ * gas-src の実関数（planExternalTrainingApplication_ と操作記録・一括書き込みの共通部品）を取り出し、
+ * 偽のスプレッドシートと偽の Sheets API（全部反映か、何も反映しないか）で動かす（ミラー実装にしない・AGENTS L3.1）。
+ * 研修の受付期間・申込方法・有効な申込の数え方は別の検査が持つので、ここでは差し替える。
+ * 配線（鍵の外でメール・補正を呼ばない・画面の送信）だけ文字列で確かめる。
+ *
+ * GAS_SOURCE_ROOT を渡すと、そのディレクトリの gas-src で動かす（実装前に落ちることの確認用）。
+ */
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { readGasSource } from './lib/gas-source.mjs';
+import { fakeDb, applyBatch, rowsOf } from './lib/fake-sheet-tx.mts';
+
+const source = process.env.GAS_SOURCE_ROOT ? readGasSource(process.env.GAS_SOURCE_ROOT) : readGasSource();
+
+function block(src: string, head: string): string {
+  const start = src.indexOf(head);
+  assert.notEqual(start, -1, `${head} が見つからない`);
+  const open = src.slice(start + head.length).search(/[{[]/) + start + head.length;
+  const close = src[open] === '{' ? '}' : ']';
+  let depth = 0;
+  for (let i = open; i < src.length; i += 1) {
+    if (src[i] === src[open]) depth += 1;
+    if (src[i] === close) { depth -= 1; if (depth === 0) return src.slice(start, i + 1); }
+  }
+  throw new Error(`${head} の終わりが見つからない`);
+}
+const fn = (name: string) => block(source, `function ${name}(`);
+
+const T_H = ['研修ID', '研修名', '定員', '申込者数', '更新日時', '削除フラグ', '__mode', '__asks'];
+const EX_H = ['外部申込者ID', '氏名', 'フリガナ', 'メールアドレス', '電話番号', '事業所名', '同意日時', '作成日時', '更新日時', '削除フラグ'];
+const AP_H = ['申込ID', '研修ID', '会員ID', '申込者区分コード', '申込者ID', '職員ID', '申込状態コード', '申込日時', '取消日時', '備考',
+  '作成日時', '更新日時', '削除フラグ', '会員照合結果コード', '照合会員ID', '照合職員ID', '申告介護支援専門員番号'];
+const OP_H = ['操作ID', 'action', '境界', '実行者', '結果JSON', '実行日時'];
+
+const NAMES = ['publicApplyRefusal_', 'planExternalTrainingApplication_', 'planExternalTrainingCancel_', 'normalizeApplicantEmailKey_',
+  'normalizeOperationId_', 'findOperationRecord_', 'operationRecordResult_', 'txRecordOperation_',
+  'confirmRecordAppliedViaApi_', 'runRecordedOperation_',
+  'rehearsalCellKey_', 'createSheetWriteTx_', 'txHeaders_', 'txUpdateRow_', 'txAppend_', 'isPlainDateString_', 'isPlainNumberString_',
+  'dateStringToSheetSerial_', 'sheetsApiUserEnteredCell_', 'txBuildRequests_', 'txCommit_'];
+
+function load(db: ReturnType<typeof fakeDb>) {
+  const env = `
+    var deps = arguments[0];
+    ${block(source, 'var TEXT_FORMAT_COLUMNS_ = ')};
+    ${(source.match(/^var OPERATION_RECORD_TABLE_ = .*;$/m) || [''])[0]}
+    var SpreadsheetApp = { flush: function() {} };
+    var ScriptApp = { getOAuthToken: function() { return 'token'; } };
+    var Utilities = { getUuid: function() { deps.uuid += 1; return 'abcdef' + deps.uuid + '0-0000-0000'; } };
+    var UrlFetchApp = { fetch: function() { return { getResponseCode: function() { return 500; }, getContentText: function() { return ''; } }; } };
+    function getRowsAsObjects_(ss, name) { return deps.rowsOf(ss, name); }
+    function sheetsApiBatchUpdate_(id, requests) { return deps.batch(requests); }
+    function toBoolean_(v) { return v === true || String(v).toUpperCase() === 'TRUE'; }
+    // 研修の受付期間・申込方法・会員照合は別の検査（test:training-apply-rules ほか）が持つ。ここは差し替える
+    function computeTrainingAvailability_(t) { return { isApplicationOpen: t['__mode'] !== 'closed', applicationStatusReason: '申込受付期間外です' }; }
+    function resolveTrainingApplyMode_(t) { return t['__mode'] === 'none' || t['__mode'] === 'external' ? t['__mode'] : 'internal'; }
+    function resolveTrainingAsksMemberNumber_(t) { return t['__asks'] === true; }
+    function matchTrainingApplicantMembership_(members, staff, name, cm) { return { code: cm ? 'MATCHED' : 'NO_NUMBER', memberId: cm ? 'M1' : '', staffId: '' }; }
+    function buildTrainingApplicationRelationContextFromRows_(snap) { return {}; }
+    function getTrainingApplicationRows_(ss, opts) {
+      return (opts.rows || []).filter(function(r) {
+        return !toBoolean_(r['削除フラグ']) && (!opts.appliedOnly || r['申込状態コード'] === 'APPLIED') && r['研修ID'] === opts.trainingId;
+      });
+    }
+    function isTrainingCancelable_(row, cols) { return row[cols['__mode']] !== 'nocancel'; }
+    function generateTrainingApplyId_() { deps.applySeq += 1; return 'AP-TEST' + deps.applySeq; }
+  `;
+  const body = env + NAMES.map(fn).join('\n') + `\nreturn { ${NAMES.map((n) => `${n}: ${n}`).join(', ')} };`;
+  const deps = { rowsOf, uuid: 0, applySeq: 0, batch: (requests: any[]) => applyBatch(db, requests) };
+  return new Function(body)(deps) as Record<string, (...a: any[]) => any>;
+}
+
+function newDb(opts: { capacity?: number; applied?: unknown[][]; externals?: unknown[][]; mode?: string; asks?: boolean } = {}) {
+  return fakeDb({
+    T_研修: [T_H, ['T1', '★研修', opts.capacity ?? 0, 0, '', false, opts.mode || '', opts.asks === true]],
+    T_外部申込者: [EX_H, ...(opts.externals || [])],
+    T_研修申込: [AP_H, ...(opts.applied || [])],
+    T_会員: [['会員ID']],
+    T_事業所職員: [['職員ID']],
+    T_操作記録: [OP_H],
+  });
+}
+const TABLES = ['T_研修', 'T_会員', 'T_事業所職員', 'T_外部申込者', 'T_研修申込'];
+const snapOf = (db: any) => Object.fromEntries(TABLES.map((t) => [t, rowsOf(db, t)]));
+const INPUT = { trainingId: 'T1', name: '★申込 太郎', kana: 'モウシコミ', email: 'Apply@Example.test', phone: '0000000000', officeName: '★事業所', declaredCm: '' };
+const NOW = '2026-12-19T00:00:00.000Z';
+
+let opSeq = 0;
+function apply(gas: any, db: any, input: any = INPUT, operationId = `op-test-${String(++opSeq).padStart(4, '0')}`) {
+  let planned: any = null;
+  const out = gas.runRecordedOperation_({ ss: db, operationId, actionName: 'applyTrainingExternal', boundary: 'public', actorId: '' }, (tx: any) => {
+    planned = gas.planExternalTrainingApplication_(tx, snapOf(db), input, NOW);
+    return { applyId: planned.applyId };
+  });
+  return { out, planned };
+}
+const applyRows = (db: any) => rowsOf(db, 'T_研修申込');
+
+test('新しい申込者: 外部申込者・申込・申込者数・操作記録を 1 回の一括書き込みで書く（その場の書き込みは無い）', () => {
+  const db = newDb();
+  const gas = load(db);
+  const { out, planned } = apply(gas, db);
+  assert.equal(db.batchCalls, 1);
+  assert.equal(db.directWrites.count, 0);
+  assert.equal(out.alreadyApplied, false);
+  assert.equal(out.result.applyId, planned.applyId);
+  const ex = rowsOf(db, 'T_外部申込者');
+  assert.equal(ex.length, 1);
+  const ap = applyRows(db);
+  assert.equal(ap.length, 1);
+  assert.equal(ap[0]['申込ID'], planned.applyId);
+  assert.equal(ap[0]['申込者区分コード'], 'EXTERNAL');
+  assert.equal(ap[0]['申込者ID'], ex[0]['外部申込者ID']);
+  assert.equal(ap[0]['申込状態コード'], 'APPLIED');
+  assert.equal(rowsOf(db, 'T_研修')[0]['申込者数'], 1);
+  const rec = rowsOf(db, 'T_操作記録');
+  assert.equal(rec.length, 1);
+  assert.deepEqual(JSON.parse(String(rec[0]['結果JSON'])), { applyId: planned.applyId }, '記録に個人情報を入れない');
+});
+
+test('同じ操作ID の 2 回目は書かずに最初の申込ID を返す（二重送信・応答が届かなかったときの再送）', () => {
+  const db = newDb();
+  const gas = load(db);
+  const first = apply(gas, db, INPUT, 'op-same-00001');
+  const second = apply(gas, db, INPUT, 'op-same-00001');
+  assert.equal(second.out.alreadyApplied, true);
+  assert.equal(second.out.result.applyId, first.out.result.applyId);
+  assert.equal(applyRows(db).length, 1);
+  assert.equal(db.batchCalls, 1);
+});
+
+test('BR-23 v2.8: 同じ研修・同じ人の 2 件目（別の操作ID）も受け付ける。外部申込者は増やさない', () => {
+  const db = newDb();
+  const gas = load(db);
+  apply(gas, db);
+  apply(gas, db, { ...INPUT, email: '  apply@example.TEST ' });
+  assert.equal(applyRows(db).length, 2);
+  assert.equal(rowsOf(db, 'T_外部申込者').length, 1, 'メールアドレスは大文字小文字・前後の空白をそろえて同じ人');
+  assert.equal(rowsOf(db, 'T_研修')[0]['申込者数'], 2);
+});
+
+test('登録済みの外部申込者: 空欄だけ埋め、登録済みの氏名・電話は上書きしない', () => {
+  const db = newDb({ externals: [['EXT-OLD', '★登録 済子', '', 'apply@example.test', '1111111111', '', '', '', '', false]] });
+  const gas = load(db);
+  const { planned } = apply(gas, db);
+  assert.equal(planned.externalId, 'EXT-OLD');
+  const ex = rowsOf(db, 'T_外部申込者');
+  assert.equal(ex.length, 1);
+  assert.equal(ex[0]['氏名'], '★登録 済子');
+  assert.equal(ex[0]['電話番号'], '1111111111');
+  assert.equal(ex[0]['フリガナ'], 'モウシコミ');
+  assert.equal(ex[0]['事業所名'], '★事業所');
+});
+
+test('満員・受付外・申込方法が違うときは何も書かずに理由を返す', () => {
+  const full = newDb({ capacity: 1, applied: [['AP-X', 'T1', '', 'EXTERNAL', 'EXT-Z', '', 'APPLIED', '', '', '', '', '', false, 'NOT_ASKED', '', '', '']] });
+  assert.throws(() => apply(load(full), full), (e: any) => e.publicApplyMessage === '定員に達しています');
+  assert.equal(full.batchCalls, 0);
+  for (const [mode, msg] of [['closed', '申込受付期間外です'], ['none', 'この研修は申込を受け付けていません。'],
+    ['external', 'この研修は案内にある申込フォームからお申し込みください。']]) {
+    const db = newDb({ mode });
+    assert.throws(() => apply(load(db), db), (e: any) => e.publicApplyMessage === msg);
+    assert.equal(db.batchCalls, 0);
+    assert.equal(rowsOf(db, 'T_操作記録').length, 0);
+  }
+  const db = newDb();
+  assert.throws(() => apply(load(db), db, { ...INPUT, trainingId: 'NOPE' }), (e: any) => e.publicApplyMessage === '研修が見つかりません');
+});
+
+test('取り消された申込は定員に数えない', () => {
+  const db = newDb({ capacity: 1, applied: [['AP-X', 'T1', '', 'EXTERNAL', 'EXT-Z', '', 'CANCELED', '', '', '', '', '', false, 'NOT_ASKED', '', '', '']] });
+  apply(load(db), db);
+  assert.equal(applyRows(db).filter((r) => r['申込状態コード'] === 'APPLIED').length, 1);
+});
+
+test('会員番号を尋ねる研修だけ照合結果と番号を保存する（BR-21）', () => {
+  const asked = newDb({ asks: true });
+  apply(load(asked), asked, { ...INPUT, declaredCm: '12345678' });
+  assert.equal(applyRows(asked)[0]['会員照合結果コード'], 'MATCHED');
+  assert.equal(String(applyRows(asked)[0]['申告介護支援専門員番号']), '12345678');
+  const notAsked = newDb();
+  apply(load(notAsked), notAsked, { ...INPUT, declaredCm: '12345678' });
+  assert.equal(applyRows(notAsked)[0]['会員照合結果コード'], 'NOT_ASKED');
+  assert.equal(applyRows(notAsked)[0]['申告介護支援専門員番号'], '');
+});
+
+test('一括書き込みが拒否されたら何も変わらず「データは変わっていません」', () => {
+  const db = newDb();
+  db.batchMode = 'reject';
+  assert.throws(() => apply(load(db), db), /データは変わっていません/);
+  assert.equal(applyRows(db).length, 0);
+  assert.equal(rowsOf(db, 'T_外部申込者').length, 0);
+  assert.equal(rowsOf(db, 'T_操作記録').length, 0);
+});
+
+test('★配線: 操作ID を確かめ、読むのは 1 回、メールとキャッシュの消去は鍵を外した後、補正は呼ばない', () => {
+  const body = fn('applyTrainingExternal_');
+  assert.match(body, /normalizeOperationId_\(payload\.operationId\)/);
+  assert.equal((body.match(/getRowsAsObjectsBatch_\(/g) || []).length, 1);
+  assert.doesNotMatch(body, /backfillApplicationApplicantIdentity_|appendRowsByHeaders_|updateTrainingApplicantCount_|resolveOrCreateExternalApplicant_/);
+  const release = body.indexOf('lock.releaseLock()');
+  assert.ok(release > 0 && body.indexOf('sendTrainingApplicationReceipt_(') > release, 'メールは鍵の外');
+  assert.ok(body.indexOf('clearAllDataCache_()') > release, 'キャッシュの消去は鍵の外');
+  assert.match(body, /if \(outcome\.alreadyApplied\)/, '送り直しではメールを 2 通送らない');
+});
+
+test('★画面: 送信中は入力欄・「戻る」・送信を止め、操作ID をつけて送り、通信の失敗では照会する', () => {
+  const src = fs.readFileSync('src/public-portal/components/ExternalApplyForm.tsx', 'utf8');
+  assert.match(src, /useSubmitGuard\(\)/);
+  assert.match(src, /<fieldset disabled=\{busy\}/);
+  assert.match(src, /submitWithOutcomeCheck/);
+  assert.match(src, /callApi<.*>\('getOperationResult'/);
+  assert.doesNotMatch(src, /setBusy\(/, '送信中の印は useSubmitGuard だけが持つ');
+});
+
+test('★完了画面: 申込ID は「このポータルから取り消すとき」に要る。メールが届かないときは氏名で問い合わせる', () => {
+  const app = fs.readFileSync('src/public-portal/App.tsx', 'utf8');
+  assert.match(app, /申込ID（このポータルから取り消すときに必要です）/);
+  assert.match(app, /お名前で事務局へお問い合わせください/);
+  assert.doesNotMatch(app, /申込IDを控えて事務局へお問い合わせください/);
+});
+
+// ── 公開の取消（申込ID とメールアドレス。BR-24 を出すときに廃止）──────────────────────────
+function cancel(gas: any, db: any, input: any, operationId = `op-cancel-${String(++opSeq).padStart(4, '0')}`) {
+  return gas.runRecordedOperation_({ ss: db, operationId, actionName: 'cancelTrainingExternal', boundary: 'public', actorId: '' }, (tx: any) => {
+    gas.planExternalTrainingCancel_(tx, snapOf(db), input, NOW);
+    return { canceled: true };
+  });
+}
+
+test('取消: 申込の取消・取消日時・申込者数・操作記録を 1 回の一括書き込みで書く。メールは大文字小文字を問わない', () => {
+  const db = newDb();
+  const gas = load(db);
+  const { planned } = apply(gas, db);
+  apply(gas, db, { ...INPUT, name: '★別 花子' }); // 同じメールの 2 件目
+  const calls = db.batchCalls;
+  cancel(gas, db, { applyId: planned.applyId, email: ' APPLY@example.test ' });
+  assert.equal(db.batchCalls, calls + 1);
+  assert.equal(db.directWrites.count, 0);
+  const row = applyRows(db).find((r) => r['申込ID'] === planned.applyId)!;
+  assert.equal(row['申込状態コード'], 'CANCELED');
+  assert.equal(row['取消日時'], NOW);
+  assert.equal(rowsOf(db, 'T_研修')[0]['申込者数'], 1);
+});
+
+test('取消: 同じ操作ID の 2 回目は何もしない。別の操作ID なら「既に取り消されています」', () => {
+  const db = newDb();
+  const gas = load(db);
+  const { planned } = apply(gas, db);
+  const first = cancel(gas, db, { applyId: planned.applyId, email: INPUT.email }, 'op-cancel-same1');
+  const again = cancel(gas, db, { applyId: planned.applyId, email: INPUT.email }, 'op-cancel-same1');
+  assert.equal(first.alreadyApplied, false);
+  assert.equal(again.alreadyApplied, true);
+  assert.throws(() => cancel(gas, db, { applyId: planned.applyId, email: INPUT.email }), (e: any) => e.publicApplyMessage === 'この申込は既に取り消されています');
+});
+
+test('取消: 見つからない・メールが違う・取消できない研修は何も書かずに断る', () => {
+  const db = newDb();
+  const gas = load(db);
+  const { planned } = apply(gas, db);
+  const calls = db.batchCalls;
+  assert.throws(() => cancel(gas, db, { applyId: 'AP-NONE', email: INPUT.email }), (e: any) => e.publicApplyMessage === '申込が見つかりません');
+  assert.throws(() => cancel(gas, db, { applyId: planned.applyId, email: 'other@example.test' }), (e: any) => e.publicApplyMessage === 'メールアドレスが一致しません');
+  db.sheets['T_研修'].values[1][T_H.indexOf('__mode')] = 'nocancel';
+  assert.throws(() => cancel(gas, db, { applyId: planned.applyId, email: INPUT.email }), (e: any) => /キャンセルできません/.test(e.publicApplyMessage));
+  assert.equal(db.batchCalls, calls);
+  assert.equal(applyRows(db)[0]['申込状態コード'], 'APPLIED');
+});
+
+test('★取消の配線: 操作ID を確かめ、鍵の中で読んで一括書き込み、キャッシュの消去は鍵の外', () => {
+  const body = fn('cancelTrainingExternal_');
+  assert.match(body, /normalizeOperationId_\(payload\.operationId\)/);
+  assert.match(body, /LockService\.getScriptLock\(\)/);
+  assert.match(body, /runRecordedOperation_\(/);
+  assert.doesNotMatch(body, /updateRowByKey_|updateTrainingApplicantCount_/);
+  assert.ok(body.indexOf('clearAllDataCache_()') > body.indexOf('lock.releaseLock()'));
+  const form = fs.readFileSync('src/public-portal/components/CancelForm.tsx', 'utf8');
+  assert.match(form, /useSubmitGuard\(\)/);
+  assert.match(form, /<fieldset disabled=\{busy\}/);
+  assert.match(form, /submitWithOutcomeCheck/);
+  assert.doesNotMatch(form, /setBusy\(/);
+});

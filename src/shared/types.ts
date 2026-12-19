@@ -34,6 +34,8 @@ export interface ExternalApplicant {
 }
 
 export interface ExternalApplyPayload {
+  /** 画面が作る操作ID（同じ申込の送り直しを 1 件にまとめる・データ・IF §15） */
+  operationId?: string;
   trainingId: string;
   name: string;
   furigana?: string;
