@@ -3,6 +3,7 @@ import { Staff, Training } from '../types';
 import { BookOpenIcon, CheckCircleIcon, SparklesIcon } from './Icons';
 import { api } from '../services/api';
 import { formatTrainingDateJa } from '../shared/trainingDate.mjs';
+import { useSubmitGuard } from '../shared/useSubmitGuard';
 
 interface StaffTrainingViewProps {
   staff: Staff;
@@ -25,6 +26,9 @@ const StaffTrainingView: React.FC<StaffTrainingViewProps> = ({
 }) => {
   const [submittingId, setSubmittingId] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
+  // 送信中の二重押しと「閉じる」を止める（TRD §3.3 W4・docs/340）
+  const { busy, run } = useSubmitGuard();
+  const closeView = () => { if (busy) return; onClose(); };
 
   const participatedIds = staff.participatedTrainingIds || [];
 
@@ -43,7 +47,7 @@ const StaffTrainingView: React.FC<StaffTrainingViewProps> = ({
     })
     .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
 
-  const handleApply = async (trainingId: string) => {
+  const handleApply = (trainingId: string) => run(async () => {
     if (submittingId) return;
     const training = trainings.find((t) => t.id === trainingId);
     if (!training) return;
@@ -60,9 +64,9 @@ const StaffTrainingView: React.FC<StaffTrainingViewProps> = ({
     } finally {
       setSubmittingId(null);
     }
-  };
+  });
 
-  const handleCancel = async (trainingId: string) => {
+  const handleCancel = (trainingId: string) => run(async () => {
     if (submittingId) return;
     const training = trainings.find((t) => t.id === trainingId);
     if (!training) return;
@@ -79,10 +83,10 @@ const StaffTrainingView: React.FC<StaffTrainingViewProps> = ({
     } finally {
       setSubmittingId(null);
     }
-  };
+  });
 
   return (
-    <div className="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4" onClick={onClose}>
+    <div className="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4" onClick={closeView}>
       <div
         className="bg-white rounded-xl shadow-2xl w-full max-w-2xl max-h-[85vh] overflow-y-auto"
         onClick={(e) => e.stopPropagation()}
@@ -94,8 +98,9 @@ const StaffTrainingView: React.FC<StaffTrainingViewProps> = ({
           </h2>
           <button
             type="button"
-            onClick={onClose}
-            className="text-slate-400 hover:text-slate-600 text-2xl leading-none"
+            onClick={closeView}
+            disabled={busy}
+            className="text-slate-400 hover:text-slate-600 text-2xl leading-none disabled:opacity-50"
           >
             &times;
           </button>
@@ -127,7 +132,7 @@ const StaffTrainingView: React.FC<StaffTrainingViewProps> = ({
                   {canOperate && (
                     <button
                       type="button"
-                      disabled={!!submittingId}
+                      disabled={busy || !!submittingId}
                       onClick={() => handleApply(t.id)}
                       className="bg-primary-600 hover:bg-primary-700 text-white text-sm font-bold px-4 py-2 rounded-lg disabled:opacity-50 whitespace-nowrap"
                     >
@@ -166,7 +171,7 @@ const StaffTrainingView: React.FC<StaffTrainingViewProps> = ({
                     {canCancel && (
                       <button
                         type="button"
-                        disabled={!!submittingId}
+                        disabled={busy || !!submittingId}
                         onClick={() => handleCancel(t.id)}
                         className="text-red-600 hover:text-red-700 text-sm font-bold px-3 py-1 border border-red-200 rounded-lg disabled:opacity-50 whitespace-nowrap"
                       >

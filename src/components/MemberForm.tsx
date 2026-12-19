@@ -13,6 +13,7 @@ import PostalCodeInput from './PostalCodeInput';
 import OfficerStatusCard from './OfficerStatusCard';
 import { normalizeKana, isValidFullwidthKatakana } from '../utils/kanaNormalize';
 import { formatTrainingDateJa } from '../shared/trainingDate.mjs';
+import { useSubmitGuard } from '../shared/useSubmitGuard';
 
 type DraftStaff = Staff & { isNew?: boolean };
 
@@ -90,6 +91,8 @@ const MemberForm: React.FC<MemberFormProps> = ({ initialMember, activeStaffId, a
   
   // UX: Loading state for application button
   const [submittingTrainingId, setSubmittingTrainingId] = useState<string | null>(null);
+  // 研修申込の送信中は二重押しを同期的に止める（TRD §3.3 W4・docs/340）
+  const { busy: trainingApplyBusy, run: runTrainingApply } = useSubmitGuard();
   const [expandedTrainingId, setExpandedTrainingId] = useState<string | null>(null);
   const [selectedHistoryTrainingId, setSelectedHistoryTrainingId] = useState<string | null>(null);
   const [passwordForm, setPasswordForm] = useState({ currentPassword: '', nextPassword: '', confirmPassword: '' });
@@ -327,7 +330,7 @@ const MemberForm: React.FC<MemberFormProps> = ({ initialMember, activeStaffId, a
 
   // --- Action Handlers ---
 
-  const handleTrainingApply = async (trainingId: string) => {
+  const handleTrainingApply = (trainingId: string) => runTrainingApply(async () => {
       if (submittingTrainingId) return; // Prevent double click
 
       const training = trainings.find(t => t.id === trainingId);
@@ -373,7 +376,7 @@ const MemberForm: React.FC<MemberFormProps> = ({ initialMember, activeStaffId, a
       } finally {
         setSubmittingTrainingId(null);
       }
-  };
+  });
 
   const handleMailingChange = (preference: MailingPreference) => {
     if (isReadOnly) return;
@@ -1180,7 +1183,7 @@ const MemberForm: React.FC<MemberFormProps> = ({ initialMember, activeStaffId, a
                             </div>
                             <button 
                                 onClick={() => handleTrainingApply(training.id)}
-                                disabled={submittingTrainingId !== null}
+                                disabled={trainingApplyBusy || submittingTrainingId !== null}
                                 className={`whitespace-nowrap inline-flex min-h-[44px] items-center font-bold py-2 px-6 rounded-lg shadow-sm transition-all ${
                                   submittingTrainingId === training.id
                                     ? 'bg-slate-300 text-slate-500 cursor-wait'

@@ -365,6 +365,20 @@ test('★会員の配線: 操作ID と本人（セッション）を確かめ、
   assert.match(ui, /useSubmitGuard\(\)/);
 });
 
+test('★会員の配線: 職員の研修画面とマイページの申込も、送信中の二重押しを同期的に止める（W4）', () => {
+  const staffView = fs.readFileSync('src/components/StaffTrainingView.tsx', 'utf8');
+  assert.match(staffView, /useSubmitGuard\(\)/);
+  assert.match(staffView, /const handleApply = \(trainingId: string\) => run\(async \(\) => \{/);
+  assert.match(staffView, /const handleCancel = \(trainingId: string\) => run\(async \(\) => \{/);
+  assert.match(staffView, /const closeView = \(\) => \{ if \(busy\) return; onClose\(\); \};/, '送信中はモーダルを閉じない');
+  assert.doesNotMatch(staffView, /onClick=\{onClose\}/, '閉じる操作はすべて closeView を通す');
+  assert.doesNotMatch(staffView, /setBusy\(/);
+  const memberForm = fs.readFileSync('src/components/MemberForm.tsx', 'utf8');
+  assert.match(memberForm, /run: runTrainingApply \} = useSubmitGuard\(\)/);
+  assert.match(memberForm, /const handleTrainingApply = \(trainingId: string\) => runTrainingApply\(async \(\) => \{/);
+  assert.match(memberForm, /disabled=\{trainingApplyBusy \|\| submittingTrainingId !== null\}/);
+});
+
 // ── 管理画面の名簿（追加・ゲスト追加・取消・出欠の一括）────────────────────────────────
 function rosterWrite(gas: any, db: any, plan: string, input: any, operationId = `op-roster-${String(++opSeq).padStart(4, '0')}`) {
   return gas.runRecordedOperation_({ ss: db, operationId, actionName: plan, boundary: 'admin', actorId: 'A:op' }, (tx: any) =>
