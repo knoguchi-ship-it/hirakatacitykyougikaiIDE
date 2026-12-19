@@ -75,7 +75,21 @@ function withChangeRequestDecisionLock_(fn) {
   }
 }
 
-function approveAdminChangeRequest_(payload) {
+// 承認の入口（2026-12-20・docs/340 §9.5・段 4 の 2 回目）。鍵はここで取り、却下と同じく入口では取らない。
+// 退会の申請は鍵の中で 1 回の一括書き込みまで済ませ、キャッシュの消去・監査ログ・メール・Chat は鍵を手放してから行う（W5）。
+// ほかの申請種別は、申請種別ごとに作り直すまで今どおり鍵の中ですべて行う（docs/340 §9.2 の順）。
+function approveChangeRequestWithLock_(payload) {
+  var after = {};
+  var answer = withChangeRequestDecisionLock_(function() { return approveAdminChangeRequest_(payload, after); });
+  if (after.withdrawal && answer && answer.success === true) {
+    changeRequestFinishWithdrawalApproval_(after.withdrawal, answer);
+  }
+  return answer;
+}
+
+// 承認の本体。鍵（withChangeRequestDecisionLock_）の中で approveChangeRequestWithLock_ からだけ呼ぶ。
+// after: 鍵を手放した後に行う作用を受け取る箱（退会の申請）
+function approveAdminChangeRequest_(payload, after) {
   var requestId = String(payload.requestId || '').trim();
   if (!requestId) return { success: false, error: '申請IDが必要です' };
   var adminSession = payload.__adminSession;
@@ -91,6 +105,12 @@ function approveAdminChangeRequest_(payload) {
 
   var cols = found.columns;
   var row = found.row;
+  // 2026-12-20: 退会の申請は計画と 1 回の一括書き込みで承認する（操作ID 必須）。状態の確認は操作記録を見た後で行う
+  // （同じ操作ID の 2 回目は、申請がもう APPROVED でも前の結果を返すため）
+  if (String(row[cols['申請種別コード']] || '') === 'WITHDRAWAL') {
+    if (!after) throw new Error('退会の承認は approveChangeRequestWithLock_ から呼んでください。');
+    return changeRequestApproveWithdrawal_(ss, found, payload, adminSession, after);
+  }
   var statusVal = String(row[cols['申請状態コード']] || '');
   if (statusVal !== 'PENDING') return { success: false, error: 'この申請はすでに処理済みです（' + statusVal + '）' };
 
@@ -322,29 +342,6 @@ function approveAdminChangeRequest_(payload) {
       });
     }
 
-  } else if (requestType === 'WITHDRAWAL') {
-    var withdrawalMethod = String(changeData.withdrawalMethod || 'FISCAL_YEAR_END');
-    if (withdrawalMethod === 'IMMEDIATE') {
-      var immediateWithdrawalDate = Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyyy-MM-dd');
-      updateMember_({
-        id: memberId,
-        status: 'WITHDRAWN',
-        withdrawnDate: immediateWithdrawalDate,
-        withdrawalProcessDate: immediateWithdrawalDate,
-        midYearWithdrawal: true,
-      }, { skipAdminCheck: true, ss: ss, auditActor: adminSession.loginId });
-      disableAuthAccountsByMemberId_(ss, memberId);
-      approvalResult = { withdrawalMethod: withdrawalMethod, withdrawnDate: immediateWithdrawalDate };
-    } else {
-      var today = new Date();
-      var month = today.getMonth() + 1;
-      var year = today.getFullYear();
-      var withdrawnYear = (month >= 4) ? year + 1 : year;
-      var withdrawnDate = withdrawnYear + '-03-31';
-      updateMember_({ id: memberId, status: 'WITHDRAWAL_SCHEDULED', withdrawnDate: withdrawnDate }, { skipAdminCheck: true, ss: ss, auditActor: adminSession.loginId });
-      approvalResult = { withdrawalMethod: 'FISCAL_YEAR_END', withdrawnDate: withdrawnDate };
-    }
-
   } else if (requestType === 'STAFF_ADD') {
     applyApprovedStaffAdds_(ss, memberId, applicantName, changeData.staffAdd || [], approvalResult, chatAnomalies);
 
@@ -376,22 +373,7 @@ function approveAdminChangeRequest_(payload) {
   // 申請を APPROVED に書いた後で、積んでおいた職員のメールを送る（宛先・本文は以前と同じ）
   changeRequestSendStaffMails_(ss, deferredStaffMails);
 
-  // v376.99: 退会の確認メール。設定キーはあるのに送信箇所が無く、管理画面で文面を
-  // 編集しても届かない状態だった（空回りのカード）。退会予定日は承認時にしか
-  // 確定しないため、受付時ではなくここで送る。
-  if (requestType === 'WITHDRAWAL' && contactEmail) {
-    try {
-      var wdMail = renderConfiguredMail_(ss, 'WITHDRAWAL_CONFIRM_SUBJECT', 'WITHDRAWAL_CONFIRM_BODY',
-        WITHDRAWAL_CONFIRM_DEFAULT_SUBJECT, WITHDRAWAL_CONFIRM_DEFAULT_BODY, {
-          '会員名': applicantName,
-          '退会予定日': String((approvalResult && approvalResult.withdrawnDate) || ''),
-          '退会方式': (approvalResult && approvalResult.withdrawalMethod) === 'IMMEDIATE' ? '即時退会' : '年度末退会',
-        });
-      deliverMail_('WITHDRAWAL_CONFIRM', contactEmail, wdMail.subject, wdMail.body);
-    } catch (eWd) {
-      Logger.log('withdrawalConfirm mail failed: ' + eWd.message);
-    }
-  }
+  // 退会の確認メールは、退会の承認を作り直したので changeRequestFinishWithdrawalApproval_ が送る（2026-12-20）
 
   // v376.99: 会員情報変更の確認メール。設定キーはあるのに送信箇所が無く、
   // 管理画面で文面を編集しても届かない状態だった（空回りのカード）。承認時に送る。
@@ -461,6 +443,168 @@ function approveAdminChangeRequest_(payload) {
   // 2026-10-13: 反映できなかった内容を承認した管理者の画面へ返す。以前は Chat にしか出ず、
   // 画面は常に「承認処理が完了しました」と表示していた。
   return { success: true, requestId: requestId, result: approvalResult, warnings: chatAnomalies, memberMailHeld: memberMailHeld };
+}
+
+// ── 退会の承認（2026-12-20・docs/340 §9.5・段 4 の 2 回目・E1・E2・TRD §3.3 W1〜W3・W5・データ・IF §15.6）──────
+// 会員の行（updateMember_ → saveMemberCore_ が保存するのと同じ値）・認証アカウントの停止（即時退会）・申請の APPROVED・
+// 操作記録を 1 回の一括書き込みで書く。以前は会員・認証・申請を別々に書き、途中で止まると「会員は退会したのに
+// 申請は審査待ち」が残った。鍵の中で呼ぶ。断るとき（処理済みなど）は以前と同じ { success:false, error } を返す
+function changeRequestApproveWithdrawal_(ss, found, payload, adminSession, after) {
+  var operationId = normalizeOperationId_(payload.operationId);
+  var actorId = operationActorOf_(payload);
+  var input = { requestId: String(payload.requestId || '').trim(), processorLoginId: adminSession.loginId, note: String(payload.note || '') };
+  var info = { ss: ss, processorName: adminSession.displayName || adminSession.loginId || '事務局' };
+  var ran;
+  try {
+    ran = runRecordedOperation_({
+      ss: ss, operationId: operationId, actionName: 'approveAdminChangeRequest', boundary: APP_SECURITY_BOUNDARY, actorId: actorId,
+    }, function(tx) {
+      return changeRequestPlanApproveWithdrawal_(tx, ss, found, input, new Date().toISOString(), info);
+    });
+  } catch (e) {
+    if (e && e.operationRefusal) return e.operationRefusal;
+    throw e;
+  }
+  // 同じ操作ID の 2 回目は、キャッシュ・監査ログ・メール・Chat をもう一度出さない
+  if (!ran.alreadyApplied) after.withdrawal = info;
+  var answer = {};
+  Object.keys(ran.result || {}).forEach(function(k) { answer[k] = ran.result[k]; });
+  answer.operationId = operationId;
+  answer.alreadyApplied = !!ran.alreadyApplied;
+  return answer;
+}
+
+// 退会の承認の書き込み計画: 申請を確かめ、会員の行（退会予定・即時退会）と認証アカウントの停止（即時退会）と
+// 申請の行の差分セルを予約する（DB には書かない・W1）。会員の検証は saveMemberCore_ のものをそのまま通す
+function changeRequestPlanApproveWithdrawal_(tx, ss, found, input, nowIso, info) {
+  var cols = found.columns;
+  requireColumns_(cols, CHANGE_REQUEST_DECISION_COLUMNS_);
+  var row = found.row;
+  var statusVal = String(row[cols['申請状態コード']] || '');
+  if (statusVal !== 'PENDING') {
+    throw operationRefusal_({ success: false, error: 'この申請はすでに処理済みです（' + statusVal + '）' });
+  }
+  var cell = function(name) { return cols[name] == null ? '' : String(row[cols[name]] || ''); };
+  var memberId = cell('会員ID');
+  var changeData = {};
+  try { changeData = JSON.parse(cell('申請内容JSON') || '{}'); } catch (e) {}
+  var withdrawalMethod = String(changeData.withdrawalMethod || 'FISCAL_YEAR_END');
+  var memberOptions = { skipAdminCheck: true, ss: ss, auditActor: input.processorLoginId, planTx: tx };
+  var memberPlan;
+  var withdrawnDate;
+  if (withdrawalMethod === 'IMMEDIATE') {
+    withdrawnDate = Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyyy-MM-dd');
+    memberPlan = updateMember_({
+      id: memberId,
+      status: 'WITHDRAWN',
+      withdrawnDate: withdrawnDate,
+      withdrawalProcessDate: withdrawnDate,
+      midYearWithdrawal: true,
+    }, memberOptions);
+    disableAuthAccountsByMemberId_(ss, memberId, tx);
+  } else {
+    withdrawalMethod = 'FISCAL_YEAR_END';
+    var today = new Date();
+    var month = today.getMonth() + 1;
+    var year = today.getFullYear();
+    withdrawnDate = ((month >= 4) ? year + 1 : year) + '-03-31';
+    memberPlan = updateMember_({ id: memberId, status: 'WITHDRAWAL_SCHEDULED', withdrawnDate: withdrawnDate }, memberOptions);
+  }
+  var next = row.slice();
+  next[cols['申請状態コード']] = 'APPROVED';
+  next[cols['処理日時']] = nowIso;
+  next[cols['処理者メールアドレス']] = input.processorLoginId; // v367: email→loginId
+  next[cols['処理備考']] = input.note;
+  next[cols['更新日時']] = nowIso;
+  txUpdateRow_(tx, 'T_変更申請', found.rowNumber, row, next);
+
+  info.requestId = input.requestId;
+  info.memberId = memberId;
+  info.memberType = cell('会員種別コード');
+  info.contactEmail = cell('連絡先メールアドレス');
+  info.applicantName = cell('申請者表示名');
+  info.changeData = changeData;
+  info.now = nowIso;
+  info.withdrawalMethod = withdrawalMethod;
+  info.withdrawnDate = withdrawnDate;
+  info.auditOperator = memberPlan && memberPlan.auditOperator || '';
+  info.auditChanges = memberPlan && memberPlan.auditChanges || [];
+  // 操作記録に残す結果（個人情報を入れない・データ・IF §15.4）。応答の形は以前の承認と同じ
+  return {
+    success: true,
+    requestId: input.requestId,
+    result: { withdrawalMethod: withdrawalMethod, withdrawnDate: withdrawnDate },
+    warnings: [],
+    memberMailHeld: false,
+  };
+}
+
+// 退会の承認が書けた後の作用（鍵の外・新しく書いたときだけ）。どれが失敗しても承認は取り消さない（W5・E2）
+function changeRequestFinishWithdrawalApproval_(info, answer) {
+  var ss = info.ss;
+  // saveMemberCore_ が保存のたびに消すものと、承認が消すもの
+  clearAllDataCache_();
+  clearAdminDashboardCache_();
+  clearTrainingManagementCache_();
+  var chatDetails = function(anomaly) {
+    return {
+      memberName: info.applicantName,
+      memberType: info.memberType,
+      '手続種別': chatMembershipRequestTypeLabel_('WITHDRAWAL', info.changeData.withdrawalMethod),
+      '申請ID': info.requestId,
+      '日時': info.now,
+      '変更内容': anomaly ? '' : buildChangeSummaryText_(info.changeData, 'WITHDRAWAL'),
+      '異常内容': anomaly,
+    };
+  };
+  // 監査ログは別のスプレッドシートにあり一括書き込みに入らない。書けた後に書き、書けなければ Chat の要確認で知らせる（E2・TRD §3.3）
+  try {
+    appendAdminAuditLog_(ss, info.auditOperator, info.memberId, info.auditChanges);
+  } catch (eAudit) {
+    Logger.log('[approveWithdrawal] audit log failed: ' + eAudit.message);
+    answer.auditLogFailed = true;
+    try {
+      notifyMembershipChatForMember_(ss, 'ANOMALY', info.memberId, chatDetails(
+        '退会の承認は済みましたが、監査ログ（会員状態・退会日の変更）を書けませんでした。ログ用のスプレッドシートを確認してください。'));
+    } catch (eChatAudit) {
+      Logger.log('[approveWithdrawal] anomaly chat failed: ' + eChatAudit.message);
+    }
+  }
+  // v376.99: 退会の確認メール。退会予定日は承認時にしか確定しないため、受付時ではなくここで送る
+  if (info.contactEmail) {
+    try {
+      var wdMail = renderConfiguredMail_(ss, 'WITHDRAWAL_CONFIRM_SUBJECT', 'WITHDRAWAL_CONFIRM_BODY',
+        WITHDRAWAL_CONFIRM_DEFAULT_SUBJECT, WITHDRAWAL_CONFIRM_DEFAULT_BODY, {
+          '会員名': info.applicantName,
+          '退会予定日': String(info.withdrawnDate || ''),
+          '退会方式': info.withdrawalMethod === 'IMMEDIATE' ? '即時退会' : '年度末退会',
+        });
+      deliverMail_('WITHDRAWAL_CONFIRM', info.contactEmail, wdMail.subject, wdMail.body);
+    } catch (eWd) {
+      Logger.log('withdrawalConfirm mail failed: ' + eWd.message);
+      answer.mailFailed = true;
+    }
+  }
+  // v368: 申請者への承認通知メール
+  try {
+    sendApprovalNotificationMail_(ss, {
+      contactEmail: info.contactEmail,
+      applicantName: info.applicantName,
+      requestId: info.requestId,
+      requestType: 'WITHDRAWAL',
+      memberTypeLabel: memberTypeLabel_(info.memberType),
+      processorName: info.processorName,
+      changeSummary: buildChangeSummaryText_(info.changeData, 'WITHDRAWAL'),
+    });
+  } catch (eApproval) {
+    Logger.log('[approveWithdrawal] approval mail failed: ' + eApproval.message);
+    answer.mailFailed = true;
+  }
+  try {
+    notifyMembershipChatForMember_(ss, 'FINAL', info.memberId, chatDetails(''));
+  } catch (eChat) {
+    Logger.log('[approveWithdrawal] final chat failed: ' + eChat.message);
+  }
 }
 
 // 職員のログインID 変更・連絡先変更のメールを送る（承認から・申請を APPROVED に書いた後）。

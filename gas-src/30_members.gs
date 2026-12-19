@@ -1338,7 +1338,9 @@ function removeStaffFromOffice_(payload) {
 // ── 会員IDに紐づく全認証アカウントの有効フラグを false にする ──
 // docs/307 S42（2026-10-24）: シートや列が無ければ止め、無効にした件数を返す。
 // 以前は黙って戻り、退会・削除なのにログインが有効なまま「完了」になりえた。
-function disableAuthAccountsByMemberId_(ss, memberId) {
+// 2026-12-20（docs/340 §9.5・段 4 の 2 回目）: planTx（書き込み計画）を渡すと、その場で書かずに差分セルを計画に積む
+// （退会の承認が、会員・申請・操作記録と 1 回の一括書き込みで書くため）。渡さなければ今までどおりその場で書く。
+function disableAuthAccountsByMemberId_(ss, memberId, planTx) {
   var authSheet = ss.getSheetByName('T_認証アカウント');
   if (!authSheet) throw new Error('T_認証アカウント シートが無いため、ログインを止められませんでした。');
   if (authSheet.getLastRow() < 2) return 0;
@@ -1353,9 +1355,11 @@ function disableAuthAccountsByMemberId_(ss, memberId) {
   var disabled = 0;
   for (var r = 0; r < data.length; r++) {
     if (String(data[r][cols['会員ID']] || '') === memberId) {
-      data[r][cols['アカウント有効フラグ']] = false;
-      if (cols['更新日時'] != null) data[r][cols['更新日時']] = new Date().toISOString();
-      authSheet.getRange(r + 2, 1, 1, data[r].length).setValues([data[r]]);
+      var nextAuthRow = data[r].slice();
+      nextAuthRow[cols['アカウント有効フラグ']] = false;
+      if (cols['更新日時'] != null) nextAuthRow[cols['更新日時']] = new Date().toISOString();
+      if (planTx) txUpdateRow_(planTx, 'T_認証アカウント', r + 2, data[r], nextAuthRow);
+      else authSheet.getRange(r + 2, 1, 1, nextAuthRow.length).setValues([nextAuthRow]);
       disabled++;
     }
   }
@@ -3442,6 +3446,8 @@ function updateMember_(payload, options) {
     // 管理者セッションを渡さない経路（変更申請の承認・年会費画面からの退会）でも、
     // 監査ログの実行者だけは渡せるようにする。セッションを渡すと CM 番号の緩和判定まで変わるため分ける。
     auditActor: options && typeof options === 'object' ? String(options.auditActor || '') : '',
+    // 2026-12-20: 書き込み計画に積むだけにする（退会の承認・saveMemberCore_ の planTx を参照）
+    planTx: options && typeof options === 'object' ? (options.planTx || null) : null,
   });
 }
 
@@ -3478,6 +3484,11 @@ function saveMemberCore_(payload, options) {
   var enableAdminRoleValidation = false;
   var enableAdminAudit = false;
   var auditActor = '';
+  // 2026-12-20（docs/340 §9.5・段 4 の 2 回目・TRD §3.3 W1・W2）: planTx（createSheetWriteTx_ の書き込み計画）を渡すと、
+  // 確かめて同じ値を作るところまでは今までどおりで、会員の行をその場で書かずに差分セルを計画に積む。
+  // 監査ログとキャッシュの消去もしない（呼ぶ側が一括書き込みの後で、返した auditChanges を使って行う）。
+  // 職員の同期（payload.staff）は計画に積めないので、planTx と一緒には受け付けない。
+  var planTx = null;
   if (typeof options === 'boolean') {
     skipAdminCheck = options;
   } else if (options && typeof options === 'object') {
@@ -3488,6 +3499,10 @@ function saveMemberCore_(payload, options) {
     enableAdminRoleValidation = options.enableAdminRoleValidation === true;
     enableAdminAudit = options.enableAdminAudit === true;
     auditActor = String(options.auditActor || '');
+    planTx = options.planTx || null;
+  }
+  if (planTx && Object.prototype.hasOwnProperty.call(payload, 'staff')) {
+    throw new Error('職員の同期は書き込み計画に積めません。');
   }
   if (!ss) {
     ss = getOrCreateDatabase_();
@@ -3690,7 +3705,8 @@ function saveMemberCore_(payload, options) {
     setCol('郵送先区分コード', '');
   }
   setCol('更新日時', new Date().toISOString());
-  sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
+  if (planTx) txUpdateRow_(planTx, 'T_会員', found.rowNumber, found.row, row);
+  else sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
   if (hasOwn.call(payload, 'staff')) {
     syncBusinessStaffRows_(ss, String(payload.id), memberTypeCode, payload.staff || []);
   }
@@ -3700,8 +3716,8 @@ function saveMemberCore_(payload, options) {
   // 条件が常に偽で、会員状態・入会日・退会日の変更が監査ログに一度も残っていなかった（docs/304 H2）。
   var effectiveAdminSession = adminSession || (payload.__adminSession || null);
   var auditOperator = auditActor || String((effectiveAdminSession && effectiveAdminSession.loginId) || '');
+  var auditChanges = [];
   if (enableAdminAudit && auditOperator) {
-    var auditChanges = [];
     var newJoinedDate = String(normalizeDateInput_(mergedPayload.joinedDate) || '');
     var newWithdrawnDate = String(normalizeDateInput_(mergedPayload.withdrawnDate) || '');
     var newWithdrawalProcessDate = String(normalizeDateInput_(mergedPayload.withdrawalProcessDate) || '');
@@ -3721,7 +3737,10 @@ function saveMemberCore_(payload, options) {
     if (newStatusNote !== prevStatusNote) {
       auditChanges.push({ field: 'ステータスメモ', oldValue: prevStatusNote, newValue: newStatusNote });
     }
-    appendAdminAuditLog_(ss, auditOperator, payload.id, auditChanges);
+    if (!planTx) appendAdminAuditLog_(ss, auditOperator, payload.id, auditChanges);
+  }
+  if (planTx) {
+    return { planned: true, memberId: String(payload.id), auditOperator: auditOperator, auditChanges: auditChanges };
   }
 
   if (!skipCacheClear) {

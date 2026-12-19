@@ -1071,7 +1071,8 @@ function processApiRequest(action, payload) {
     if (action === 'approveAdminChangeRequest') {
       // v367: inner が {success:false, error:...} を返した場合は outer に伝播し
       // client 側で正しく失敗として扱えるようにする（旧: 常に success:true で包んでいた）
-      var approveResult = withChangeRequestDecisionLock_(function() { return approveAdminChangeRequest_(parsedPayload); });
+      // 2026-12-20: 鍵は承認の関数の中で取る（退会の承認のメール・Chat を鍵の外で出すため・docs/340 §9.5）。ここで重ねて取らない
+      var approveResult = approveChangeRequestWithLock_(parsedPayload);
       if (approveResult && approveResult.success === false) {
         return JSON.stringify({ success: false, error: approveResult.error || 'approve failed' });
       }

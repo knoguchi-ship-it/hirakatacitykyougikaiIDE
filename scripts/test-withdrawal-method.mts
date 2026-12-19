@@ -66,13 +66,15 @@ test('サーバ側設定は項目の不足・重複を拒否する', () => {
 
 test('公開申請は退会方式を記録し、承認時に即時退会をログイン無効化とともに適用する', () => {
   const submit = extractFunction(gas, 'submitPublicChangeRequest_');
-  const approve = extractFunction(gas, 'approveAdminChangeRequest_');
+  // 2026-12-20: 退会の承認は書き込み計画で行う（docs/340 §9.5）。動きは test:change-request-write が実行して確かめる
+  const approve = extractFunction(gas, 'changeRequestPlanApproveWithdrawal_');
+  assert.match(extractFunction(gas, 'approveAdminChangeRequest_'), /changeRequestApproveWithdrawal_\(/);
   assert.match(submit, /payload\.withdrawalMethod/);
   assert.match(submit, /withdrawalMethod !== 'FISCAL_YEAR_END'/);
   assert.match(submit, /withdrawalMethod !== 'IMMEDIATE'/);
   assert.match(approve, /status: 'WITHDRAWN'/);
   assert.match(approve, /midYearWithdrawal: true/);
-  assert.match(approve, /disableAuthAccountsByMemberId_\(ss, memberId\)/);
+  assert.match(approve, /disableAuthAccountsByMemberId_\(ss, memberId, tx\)/);
   assert.match(approve, /status: 'WITHDRAWAL_SCHEDULED'/);
 });
 
@@ -82,5 +84,5 @@ test('generated public and admin artifacts retain the withdrawal contracts', () 
   assert.match(publicArtifact, /withdrawalConfirmationItems: ppWithdrawalConfirmationItems/);
   assert.match(adminArtifact, /request\.withdrawalConfirmationItems/);
   assert.match(adminArtifact, /status: 'WITHDRAWN'/);
-  assert.match(adminArtifact, /disableAuthAccountsByMemberId_\(ss, memberId\)/);
+  assert.match(adminArtifact, /disableAuthAccountsByMemberId_\(ss, memberId, tx\)/);
 });
