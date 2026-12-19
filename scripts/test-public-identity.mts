@@ -358,10 +358,16 @@ test('★職員の変更申請は画面から職員IDを受け取らず、サー
 });
 
 test('★職員数の上限は承認時に、何かを書き込む前に申請全体で確かめる', () => {
+  // 2026-12-20: 確認は changeRequestStaffPrecheckError_ にまとめ、情報変更の承認と職員の除籍・追加の計画の両方が適用の前に呼ぶ
+  assert.ok(extractFunction(gas, 'changeRequestStaffPrecheckError_').includes('getBusinessStaffLimitInfo_(ss, memberId)'), '申請全体の上限を確かめていない');
   const approve = extractFunction(gas, 'approveAdminChangeRequest_');
-  const check = approve.indexOf('getBusinessStaffLimitInfo_(ss, memberId)');
+  const check = approve.indexOf('changeRequestStaffPrecheckError_(ss, memberId, requestType, changeData)');
   const firstWrite = approve.indexOf('// ── 変更内容の適用');
   assert.ok(check !== -1 && firstWrite !== -1 && check < firstWrite, '上限の確認が適用より後にある');
+  const plan = extractFunction(gas, 'changeRequestPlanApproveStaffChange_');
+  const planCheck = plan.indexOf('changeRequestStaffPrecheckError_(ss, memberId, requestType, changeData)');
+  assert.ok(planCheck !== -1 && planCheck < plan.indexOf('applyApprovedStaffAdds_(') && planCheck < plan.indexOf('changeRequestRemoveStaff_('),
+    '職員の除籍・追加の承認で、上限の確認が計画より後にある');
 
   const admin = fs.readFileSync(path.join(ROOT, 'gas', 'admin', 'Code.gs'), 'utf8');
   const info = new Function('deps', `
@@ -426,11 +432,15 @@ test('★職員の追加も事業所会員だけが申請できる', () => {
 
 test('★承認時に職員の追加・除籍ができなかったら黙って飛ばさない', () => {
   const approve = extractFunction(gas, 'approveAdminChangeRequest_');
-  // 追加は混在申請（登録情報変更）・STAFF_ADD の両方とも共通関数を通る
-  assert.equal((approve.match(/applyApprovedStaffAdds_\(ss, memberId, applicantName, changeData\.staffAdd \|\| \[\], approvalResult, chatAnomalies\)/g) || []).length, 2,
-    '職員追加の経路が共通関数を通っていない');
-  // 除籍の対象が特定できない（混在申請・STAFF_REMOVE の両方）
-  assert.equal((approve.match(/除籍する職員を特定できなかったため/g) || []).length, 2,
+  const plan = extractFunction(gas, 'changeRequestPlanApproveStaffChange_');
+  // 追加は混在申請（登録情報変更）・STAFF_ADD（2026-12-20 から計画）の両方とも共通関数を通る
+  assert.equal((approve.match(/applyApprovedStaffAdds_\(ss, memberId, applicantName, changeData\.staffAdd \|\| \[\], approvalResult, chatAnomalies\)/g) || []).length, 1,
+    '登録情報変更の職員追加が共通関数を通っていない');
+  assert.match(plan, /applyApprovedStaffAdds_\(ss, memberId, applicantName, staffAdd, approvalResult, chatAnomalies, tx\)/, '職員追加の申請が共通関数を通っていない');
+  // 除籍は混在申請・STAFF_REMOVE の両方とも共通関数を通り、対象が特定できないときは知らせる
+  assert.match(approve, /changeRequestRemoveStaff_\(ss, memberId, changeData\.staffRemove \|\| \[\], chatAnomalies\)/);
+  assert.match(plan, /changeRequestRemoveStaff_\(ss, memberId, staffRemove, chatAnomalies, tx\)/);
+  assert.equal((extractFunction(gas, 'changeRequestRemoveStaff_').match(/除籍する職員を特定できなかったため/g) || []).length, 1,
     '除籍の対象が見つからないときに知らせていない');
   // 反映できなかった内容は画面へ返し、申請者への承認メールを止める
   assert.match(approve, /warnings: chatAnomalies, memberMailHeld: memberMailHeld/);
@@ -456,6 +466,7 @@ function runStaffAdds(addResults: Array<Record<string, unknown>>) {
     const Logger = { log() {} };
     const MEMBER_PORTAL_URL = 'https://example.invalid';
     ${extractFunction(admin, 'applyApprovedStaffAdds_')}
+    ${extractFunction(admin, 'changeRequestSendStaffAddMails_')}
     return applyApprovedStaffAdds_;
   `)({
     addApprovedStaffMember_: () => addResults[call++],
