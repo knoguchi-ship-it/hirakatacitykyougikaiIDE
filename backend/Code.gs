@@ -1,4 +1,4 @@
-// BUILD_INPUT_SHA256: d1c9965c196cc0e54f22ef9d7bdcb71f62ba86009d5bdfbb7835f62222b45d29
+// BUILD_INPUT_SHA256: c9dbc27b13bad8ca309f7a6fbc41f99d1cdf011de92356effc60035f4f981611
 // gas-src/00_core_env.gs — 環境（本番かどうか）・DB の ID・設定のキー。
 // build はこのフォルダの .gs を名前順につなげてから 3 つの split を作る（scripts/lib/gas-source.mjs）。
 
@@ -62,7 +62,9 @@ var ANNUAL_FEE_CACHE_TTL_SECONDS = 600;
 // 2026-10-25: T_支払い.職員ID（末尾）。リハーサル OK（既存データの変化 0・2 回目の変化 0・書いて読む 34 列・docs/311）
 // 2026-10-25: 数字の文字列の列を書式なしテキストに（TEXT_FORMAT_COLUMNS_）。リハーサル OK（変化 0・書いて読む 83 列・同じ数字の文字列へ 797 セル・docs/311 §5.5）
 // 2026-10-25: T_画面文テンプレート（案内文の定型文・docs/313）。リハーサル OK（既存データの変化 0・2 回目の変化 0・シート 1 追加・設定 4 行追加）
-var DB_SCHEMA_VERSION = '2026-10-25-screen-text-templates-v376.135';
+// 2026-12-19: T_操作記録（操作ID と操作記録・データ・IF §15・docs/340 段 1）。シート 1 追加だけ。
+//   ステージングで先に確かめる。本番に上げる前に本番 DB のコピーでリハーサルする（未実施）
+var DB_SCHEMA_VERSION = '2026-12-19-operation-record';
 
 // v251: 会員専用 split プロジェクト URL を正本とする（scriptId ベースルーティング移行）
 // AGENTS §3: Script Properties の MEMBER_PORTAL_URL_OVERRIDE で上書き可能（deployment 変更時にコード改変不要）
