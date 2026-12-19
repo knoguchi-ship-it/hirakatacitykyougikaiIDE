@@ -1,4 +1,4 @@
-// BUILD_INPUT_SHA256: 9eb2845cc9a1e69ee4f66ce739d90d517d6f42919fab1efd7f7d9a9a695715fd
+// BUILD_INPUT_SHA256: c26779aae94cf85304a6fce2472103872eb6886b0533684e7f945abc001568b7
 // gas-src/00_core_env.gs — 環境（本番かどうか）・DB の ID・設定のキー。
 // build はこのフォルダの .gs を名前順につなげてから 3 つの split を作る（scripts/lib/gas-source.mjs）。
 
@@ -5974,16 +5974,17 @@ function applyTrainingExternal_(payload) {
   // 設定（受付中か・メールの文面と送信の方針）は 1 回だけ読む。この要求は設定を書かない
   beginSystemSettingsMemo_();
   try {
-    return applyTrainingExternalMemoized_(payload);
+    var timing = { entered: Date.now(), evalToEntry: Date.now() - API_PROFILE_EVAL_STARTED_AT_MS_ };
+    assertPublicPortalIntakeOpen_(getOrCreateDatabase_(), 'TRAINING');
+    timing.intakeChecked = Date.now();
+    return applyTrainingExternalMemoized_(payload, timing);
   } finally {
     endSystemSettingsMemo_();
   }
 }
 
-function applyTrainingExternalMemoized_(payload) {
-  var timing = { entered: Date.now(), evalToEntry: Date.now() - API_PROFILE_EVAL_STARTED_AT_MS_ };
-  assertPublicPortalIntakeOpen_(getOrCreateDatabase_(), 'TRAINING');
-  timing.intakeChecked = Date.now();
+// 受付中を確かめた後の本体（timing は所要時間の記録）
+function applyTrainingExternalMemoized_(payload, timing) {
   if (!payload) return JSON.stringify({ success: false, error: 'invalid_request' });
   // Honeypot チェック
   if (payload.honeypot) {

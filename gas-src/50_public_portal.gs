@@ -866,16 +866,17 @@ function applyTrainingExternal_(payload) {
   // 設定（受付中か・メールの文面と送信の方針）は 1 回だけ読む。この要求は設定を書かない
   beginSystemSettingsMemo_();
   try {
-    return applyTrainingExternalMemoized_(payload);
+    var timing = { entered: Date.now(), evalToEntry: Date.now() - API_PROFILE_EVAL_STARTED_AT_MS_ };
+    assertPublicPortalIntakeOpen_(getOrCreateDatabase_(), 'TRAINING');
+    timing.intakeChecked = Date.now();
+    return applyTrainingExternalMemoized_(payload, timing);
   } finally {
     endSystemSettingsMemo_();
   }
 }
 
-function applyTrainingExternalMemoized_(payload) {
-  var timing = { entered: Date.now(), evalToEntry: Date.now() - API_PROFILE_EVAL_STARTED_AT_MS_ };
-  assertPublicPortalIntakeOpen_(getOrCreateDatabase_(), 'TRAINING');
-  timing.intakeChecked = Date.now();
+// 受付中を確かめた後の本体（timing は所要時間の記録）
+function applyTrainingExternalMemoized_(payload, timing) {
   if (!payload) return JSON.stringify({ success: false, error: 'invalid_request' });
   // Honeypot チェック
   if (payload.honeypot) {

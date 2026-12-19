@@ -1,4 +1,4 @@
-// BUILD_INPUT_SHA256: af22dbda1563d47ef2b857badaea919e6558f4687962eb75aecef6fa12e11e66
+// BUILD_INPUT_SHA256: a589695ae8de8ac096cccfbfd82c14f4279405e4c7fa16da03b463626aa0b87a
 // gas-src/00_core_env.gs — 環境（本番かどうか）・DB の ID・設定のキー。
 // build はこのフォルダの .gs を名前順につなげてから 3 つの split を作る（scripts/lib/gas-source.mjs）。
 
@@ -15934,6 +15934,7 @@ function resolveTrainingAsksMemberNumber_(trainingRow) {
 
 
 
+// 受付中を確かめた後の本体（timing は所要時間の記録）
 
 
 // 申込者に見せる断りの理由（そのまま画面に出す）。それ以外の例外は想定外として上へ投げる

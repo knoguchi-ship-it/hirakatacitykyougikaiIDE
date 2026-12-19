@@ -210,7 +210,7 @@ test('一括書き込みが拒否されたら何も変わらず「データは�
 test('★配線: 操作ID を確かめ、読むのは 1 回、メールとキャッシュの消去は鍵を外した後、補正は呼ばない', () => {
   // 入口は設定の写しを始めて終えるだけ（例外でも終える）。中身は applyTrainingExternalMemoized_
   const entry = fn('applyTrainingExternal_');
-  assert.match(entry, /beginSystemSettingsMemo_\(\);\s*try \{\s*return applyTrainingExternalMemoized_\(payload\);\s*\} finally \{\s*endSystemSettingsMemo_\(\);/);
+  assert.match(entry, /beginSystemSettingsMemo_\(\);\s*try \{[\s\S]*assertPublicPortalIntakeOpen_\(getOrCreateDatabase_\(\), 'TRAINING'\);[\s\S]*return applyTrainingExternalMemoized_\(payload, timing\);\s*\} finally \{\s*endSystemSettingsMemo_\(\);/);
   const body = fn('applyTrainingExternalMemoized_');
   assert.match(body, /normalizeOperationId_\(payload\.operationId\)/);
   assert.equal((body.match(/getRowsAsObjectsBatch_\(/g) || []).length, 1);
