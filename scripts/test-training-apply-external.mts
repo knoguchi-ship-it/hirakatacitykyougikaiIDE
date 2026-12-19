@@ -30,13 +30,16 @@ function block(src: string, head: string): string {
 }
 const fn = (name: string) => block(source, `function ${name}(`);
 
-const T_H = ['研修ID', '研修名', '定員', '申込者数', '更新日時', '削除フラグ', '__mode', '__asks'];
+const T_H = ['研修ID', '研修名', '定員', '申込者数', '更新日時', '削除フラグ', '__mode', '__asks', '申込開始日', '申込締切日'];
 const EX_H = ['外部申込者ID', '氏名', 'フリガナ', 'メールアドレス', '電話番号', '事業所名', '同意日時', '作成日時', '更新日時', '削除フラグ'];
 const AP_H = ['申込ID', '研修ID', '会員ID', '申込者区分コード', '申込者ID', '職員ID', '申込状態コード', '申込日時', '取消日時', '備考',
   '作成日時', '更新日時', '削除フラグ', '会員照合結果コード', '照合会員ID', '照合職員ID', '申告介護支援専門員番号'];
 const OP_H = ['操作ID', 'action', '境界', '実行者', '結果JSON', '実行日時'];
 
-const NAMES = ['publicApplyRefusal_', 'planExternalTrainingApplication_', 'planExternalTrainingCancel_', 'normalizeApplicantEmailKey_',
+const NAMES = ['publicApplyRefusal_', 'planExternalTrainingApplication_', 'planExternalTrainingCancel_',
+  'findTrainingInSnap_', 'assertMemberApplicantInSnap_', 'txTrainingApplicantCount_', 'appliedRowsInSnap_',
+  'planMemberTrainingApplication_', 'planMemberTrainingCancel_', 'isMemberApplicationRecord_',
+  'getApplicationApplicantType_', 'getApplicationApplicantId_', 'normalizeApplicantEmailKey_',
   'normalizeOperationId_', 'findOperationRecord_', 'operationRecordResult_', 'txRecordOperation_',
   'confirmRecordAppliedViaApi_', 'runRecordedOperation_',
   'rehearsalCellKey_', 'createSheetWriteTx_', 'txHeaders_', 'txUpdateRow_', 'txAppend_', 'isPlainDateString_', 'isPlainNumberString_',
@@ -75,11 +78,11 @@ function load(db: ReturnType<typeof fakeDb>) {
 
 function newDb(opts: { capacity?: number; applied?: unknown[][]; externals?: unknown[][]; mode?: string; asks?: boolean } = {}) {
   return fakeDb({
-    T_研修: [T_H, ['T1', '★研修', opts.capacity ?? 0, 0, '', false, opts.mode || '', opts.asks === true]],
+    T_研修: [T_H, ['T1', '★研修', opts.capacity ?? 0, 0, '', false, opts.mode || '', opts.asks === true, '', '']],
     T_外部申込者: [EX_H, ...(opts.externals || [])],
     T_研修申込: [AP_H, ...(opts.applied || [])],
-    T_会員: [['会員ID']],
-    T_事業所職員: [['職員ID']],
+    T_会員: [['会員ID', '削除フラグ'], ['M1', false], ['M2', false]],
+    T_事業所職員: [['職員ID', '会員ID', '削除フラグ'], ['S1', 'M2', false]],
     T_操作記録: [OP_H],
   });
 }
@@ -282,4 +285,74 @@ test('★取消の配線: 操作ID を確かめ、鍵の中で読んで一括書
   assert.match(form, /<fieldset disabled=\{busy\}/);
   assert.match(form, /submitWithOutcomeCheck/);
   assert.doesNotMatch(form, /setBusy\(/);
+});
+
+// ── 会員マイページの申込・取消（同じ人の重複は今まで通り作らない）────────────────────────
+function memberWrite(gas: any, db: any, plan: string, input: any, operationId = `op-member-${String(++opSeq).padStart(4, '0')}`) {
+  return gas.runRecordedOperation_({ ss: db, operationId, actionName: plan, boundary: 'member', actorId: 'M:' + input.memberId }, (tx: any) =>
+    gas[plan](tx, snapOf(db), input, NOW));
+}
+const M_IN = { trainingId: 'T1', memberId: 'M1', staffId: '' };
+
+test('会員の申込: 申込・申込者数・操作記録を 1 回の一括書き込み。同じ人の 2 件目は作らず既存の申込を返す', () => {
+  const db = newDb();
+  const gas = load(db);
+  const first = memberWrite(gas, db, 'planMemberTrainingApplication_', M_IN);
+  assert.equal(first.result.duplicate, false);
+  assert.equal(db.batchCalls, 1);
+  assert.equal(db.directWrites.count, 0);
+  assert.equal(applyRows(db)[0]['申込者区分コード'], 'MEMBER');
+  assert.equal(rowsOf(db, 'T_研修')[0]['申込者数'], 1);
+  const again = memberWrite(gas, db, 'planMemberTrainingApplication_', M_IN);
+  assert.equal(again.result.duplicate, true);
+  assert.equal(again.result.applicationId, first.result.applicationId);
+  assert.equal(applyRows(db).length, 1);
+  const same = memberWrite(gas, db, 'planMemberTrainingApplication_', M_IN, 'op-member-same');
+  const replay = memberWrite(gas, db, 'planMemberTrainingApplication_', M_IN, 'op-member-same');
+  assert.equal(replay.alreadyApplied, true);
+  assert.deepEqual(replay.result, same.result);
+});
+
+test('会員の申込: 職員は自分の事業所の会員ID でだけ申し込める。満員は断る（何も書かない）', () => {
+  const db = newDb({ capacity: 1 });
+  const gas = load(db);
+  assert.throws(() => memberWrite(gas, db, 'planMemberTrainingApplication_', { ...M_IN, memberId: 'NONE' }), /対象会員が見つかりません/);
+  assert.throws(() => memberWrite(gas, db, 'planMemberTrainingApplication_', { ...M_IN, staffId: 'S1' }), /紐付けが一致しません/);
+  memberWrite(gas, db, 'planMemberTrainingApplication_', { trainingId: 'T1', memberId: 'M2', staffId: 'S1' });
+  const calls = db.batchCalls;
+  assert.throws(() => memberWrite(gas, db, 'planMemberTrainingApplication_', M_IN), /定員に達したため/);
+  assert.equal(db.batchCalls, calls);
+});
+
+test('会員の取消: 取消・取消日時・申込者数を 1 回の一括書き込み。申込が無ければ断る', () => {
+  const db = newDb();
+  const gas = load(db);
+  memberWrite(gas, db, 'planMemberTrainingApplication_', M_IN);
+  memberWrite(gas, db, 'planMemberTrainingApplication_', { trainingId: 'T1', memberId: 'M2', staffId: 'S1' });
+  const out = memberWrite(gas, db, 'planMemberTrainingCancel_', M_IN);
+  assert.deepEqual(out.result, { canceled: true, applicants: 1 });
+  const row = applyRows(db).find((r) => r['会員ID'] === 'M1')!;
+  assert.equal(row['申込状態コード'], 'CANCELED');
+  assert.equal(row['取消日時'], NOW);
+  assert.equal(rowsOf(db, 'T_研修')[0]['申込者数'], 1);
+  assert.throws(() => memberWrite(gas, db, 'planMemberTrainingCancel_', M_IN), /キャンセル対象の申込が見つかりません/);
+  db.sheets['T_研修'].values[1][T_H.indexOf('__mode')] = 'nocancel';
+  assert.throws(() => memberWrite(gas, db, 'planMemberTrainingCancel_', { trainingId: 'T1', memberId: 'M2', staffId: 'S1' }), /キャンセルできません/);
+});
+
+test('★会員の配線: 操作ID と本人（セッション）を確かめ、読むのは 1 回、キャッシュの消去は鍵の外', () => {
+  const body = fn('runMemberTrainingWrite_');
+  assert.match(body, /normalizeOperationId_\(payload\.operationId\)/);
+  assert.match(body, /operationActorOf_\(payload\)/);
+  assert.equal((body.match(/getRowsAsObjectsBatch_\(/g) || []).length, 1);
+  assert.ok(body.indexOf('clearAllDataCache_()') > body.indexOf('lock.releaseLock()'));
+  for (const name of ['applyTraining_', 'cancelTraining_']) {
+    assert.doesNotMatch(fn(name), /backfillApplicationApplicantIdentity_|setValue\(|appendRowsByHeaders_/);
+  }
+  const api = fs.readFileSync('src/services/api.ts', 'utf8');
+  const applyApi = api.slice(api.indexOf('async applyTraining('), api.indexOf('async applyTraining(') + 900);
+  assert.match(applyApi, /submitWithOutcomeCheck/);
+  assert.match(applyApi, /'getOperationResult'/);
+  const ui = fs.readFileSync('src/components/TrainingApply.tsx', 'utf8');
+  assert.match(ui, /useSubmitGuard\(\)/);
 });

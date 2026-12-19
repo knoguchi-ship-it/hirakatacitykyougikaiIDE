@@ -1,4 +1,4 @@
-// BUILD_INPUT_SHA256: 9b89326825ee467b0ff081b7a301049de651042a0ca8e258cf6e114a76385759
+// BUILD_INPUT_SHA256: 5952a1ce4c45afcd3ad11351e5c227b7613675cfb8695fabb952048b92612f2b
 // gas-src/00_core_env.gs — 環境（本番かどうか）・DB の ID・設定のキー。
 // build はこのフォルダの .gs を名前順につなげてから 3 つの split を作る（scripts/lib/gas-source.mjs）。
 
@@ -13652,13 +13652,27 @@ function saveTrainingLocked_(payload) {
  * - T_研修申込 へ追記
  * - T_研修 の申込者数を同期
  */
+// 2026-12-19 docs/340 段 2（TRD §3.3 W1〜W8・データ・IF §15）: 会員マイページからの申込・取消。
+// 読むのは 1 回（研修・会員・職員・外部申込者・申込）、申込（または取消）・申込者数・操作記録を 1 回の一括書き込みで書く。
+// 同じ操作ID の 2 回目は書かずに前の結果を返す。キャッシュの消去は鍵の外。
+// 以前は申込のたびに申込表の全行の区分の補正と関係表の読み直し（数え直しのたび）をしていた。
+// 会員の経路は、同じ研修・同じ人の有効な申込があれば今まで通り新しく作らない（BR-23 v2.8 の受け付けは公開の申込だけ）。
+var TRAINING_APPLY_READ_TABLES_ = ['T_研修', 'T_会員', 'T_事業所職員', 'T_外部申込者', 'T_研修申込'];
+
 
 /**
- * 申込済み研修をキャンセルする。
- * - 研修側のキャンセル可否設定を検証
- * - 対象のAPPLIEDレコードをCANCELEDへ更新
- * - T_研修 の申込者数を再集計
+ * 申込済み研修をキャンセルする（研修のキャンセル可否を確かめ、APPLIED の申込を CANCELED にし、申込者数を数え直す）。
  */
+
+
+// 読んだ行の中の研修（削除されていないもの）。位置 index はシートの index + 2 行目
+
+// 会員（と職員）が実在し、職員がその会員に属するか（assertTrainingMemberApplicationWritable_ と同じ規則を読んだ行で）
+
+// 研修の申込者数（表示用の写し）と更新日時を書き込み計画に予約する
+
+
+
 
 
 function countAppliedApplicants_(ss, trainingId) {
@@ -15841,7 +15855,6 @@ function resolveTrainingAsksMemberNumber_(trainingRow) {
 
 
 
-var EXTERNAL_TRAINING_APPLY_TABLES_ = ['T_研修', 'T_会員', 'T_事業所職員', 'T_外部申込者', 'T_研修申込'];
 
 // 申込者に見せる断りの理由（そのまま画面に出す）。それ以外の例外は想定外として上へ投げる
 

@@ -105,7 +105,9 @@ function entryPoint(name: string): string {
 test('会員・管理画面の経路は重複判定を通る。公開の申込は通らない（BR-23 v2.8）', () => {
   assert.ok(!entryPoint('planExternalTrainingApplication_').includes('findExistingTrainingApplication_('),
     '公開の申込が同じ人の 2 件目を断っている（BR-23 v2.8）');
-  for (const fn of ['applyTraining_', 'addRosterEntry_', 'addGuestRosterEntry_']) {
+  // 会員の経路は読んだ行で同じ規則（isMemberApplicationRecord_）を使う（2026-12-19 docs/340 段 2）
+  assert.ok(entryPoint('planMemberTrainingApplication_').includes('isMemberApplicationRecord_('), '会員の申込が重複を見ていない');
+  for (const fn of ['addRosterEntry_', 'addGuestRosterEntry_']) {
     assert.ok(
       entryPoint(fn).includes('findExistingTrainingApplication_('),
       `${fn} が重複判定を通っていない（どこから登録しても 1 人の申込は 1 人）`,
@@ -127,7 +129,8 @@ test('外部申込者は毎回作り直さず、同一人物を再利用する',
 });
 
 test('定員判定も 3 経路で共通ルールを使う', () => {
-  assert.ok(entryPoint('applyTraining_').includes('evaluateTrainingCapacity_('));
+  assert.match(entryPoint('appliedRowsInSnap_'), /getTrainingApplicationRows_\(tx\.ss, \{\s*appliedOnly: true/);
+  assert.ok(entryPoint('planMemberTrainingApplication_').includes('appliedRowsInSnap_('));
   // 公開の申込は読んだ行で数える（countAppliedApplicants_ と同じ getTrainingApplicationRows_ の appliedOnly）
   assert.match(entryPoint('planExternalTrainingApplication_'), /getTrainingApplicationRows_\(tx\.ss, \{\s*appliedOnly: true/);
   for (const fn of ['addRosterEntry_', 'addGuestRosterEntry_']) {
@@ -147,6 +150,6 @@ test('管理画面からは定員を超えられるが、超えたことを返�
 });
 
 test('会員・公開経路は定員で弾く', () => {
-  assert.ok(entryPoint('applyTraining_').includes('定員に達したため'));
+  assert.ok(entryPoint('planMemberTrainingApplication_').includes('定員に達したため'));
   assert.ok(entryPoint('planExternalTrainingApplication_').includes('定員に達しています'));
 });

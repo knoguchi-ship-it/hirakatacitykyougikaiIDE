@@ -1,4 +1,4 @@
-// BUILD_INPUT_SHA256: 8f35412dd8628789a1a19d706094b76a45df4b623bef798cf3bb2dfe40d98053
+// BUILD_INPUT_SHA256: ca0c4e3bd57681c37de4c1c4de2a11c7ca36be613837e0239e5bdbb2742cc5e9
 // gas-src/00_core_env.gs — 環境（本番かどうか）・DB の ID・設定のキー。
 // build はこのフォルダの .gs を名前順につなげてから 3 つの split を作る（scripts/lib/gas-source.mjs）。
 
@@ -1929,24 +1929,148 @@ function fetchSheetsValuesBatch_(ss, ranges, majorDimension) {
 // - 値の型は既存の書き方（SpreadsheetApp の setValues）と揃える（P5）。書式なしテキスト列以外では
 //   yyyy-MM-dd の文字列は日付、数字だけの文字列は数値になる（setValues と同じ）
 // - API で書いた後は、同じ実行で SpreadsheetApp で読まない・書かない（P0: 古い内容が見える）
+function createSheetWriteTx_(ss) {
+  return { ss: ss, updates: [], appends: [], cells: {}, headers: {} };
+}
 
+function txHeaders_(tx, tableName) {
+  if (!tx.headers[tableName]) {
+    var sheet = tx.ss.getSheetByName(tableName);
+    if (!sheet) throw new Error('表「' + tableName + '」がありません。');
+    tx.headers[tableName] = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0].map(String);
+  }
+  return tx.headers[tableName];
+}
 
 // 行の更新を予約する。originalRow（読んだまま）と newRow（書きたい行）の差分セルだけ
+function txUpdateRow_(tx, tableName, rowNumber, originalRow, newRow) {
+  var headers = txHeaders_(tx, tableName);
+  for (var c = 0; c < newRow.length && c < headers.length; c += 1) {
+    if (rehearsalCellKey_(originalRow[c]) === rehearsalCellKey_(newRow[c])) continue;
+    var key = tableName + '|' + rowNumber + '|' + c;
+    if (Object.prototype.hasOwnProperty.call(tx.cells, key)) {
+      if (rehearsalCellKey_(tx.cells[key]) !== rehearsalCellKey_(newRow[c])) {
+        throw new Error('同じセルに異なる値を書こうとしました（' + tableName + ' ' + rowNumber + '行目「' + headers[c] + '」）。移行を中止します。');
+      }
+      continue;
+    }
+    tx.cells[key] = newRow[c];
+    tx.updates.push({ table: tableName, row: rowNumber, col: c + 1, header: headers[c], value: newRow[c] });
+  }
+}
 
 // 行の追加を予約する（シートの見出し順で並べるのは commit のとき）
+function txAppend_(tx, tableName, obj) {
+  txHeaders_(tx, tableName);
+  tx.appends.push({ table: tableName, obj: obj });
+}
 
+function isPlainDateString_(s) {
+  if (s.length !== 10 || s.charAt(4) !== '-' || s.charAt(7) !== '-') return false;
+  for (var i = 0; i < 10; i += 1) {
+    if (i === 4 || i === 7) continue;
+    var ch = s.charCodeAt(i);
+    if (ch < 48 || ch > 57) return false;
+  }
+  var m = Number(s.slice(5, 7));
+  var d = Number(s.slice(8, 10));
+  return m >= 1 && m <= 12 && d >= 1 && d <= 31;
+}
 
 // 数字だけ（先頭の - と小数点 1 つまで）。15 桁を超えるものは精度が落ちるので文字列のまま
+function isPlainNumberString_(s) {
+  if (!s || s.length > 15) return false;
+  var start = s.charAt(0) === '-' ? 1 : 0;
+  if (start >= s.length) return false;
+  var dots = 0;
+  for (var i = start; i < s.length; i += 1) {
+    var ch = s.charCodeAt(i);
+    if (ch === 46) { dots += 1; if (dots > 1 || i === start || i === s.length - 1) return false; continue; }
+    if (ch < 48 || ch > 57) return false;
+  }
+  return true;
+}
 
 // yyyy-MM-dd → スプレッドシートのシリアル値（1899-12-30 起点の日数。日付だけなので時差は関係しない）
+function dateStringToSheetSerial_(s) {
+  return Date.UTC(Number(s.slice(0, 4)), Number(s.slice(5, 7)) - 1, Number(s.slice(8, 10))) / 86400000 + 25569;
+}
 
 // 1 セルを setValues と同じ型で書くための CellData と fields
+function sheetsApiUserEnteredCell_(tableName, header, value) {
+  if (value === true || value === false) return { cell: { userEnteredValue: { boolValue: value } }, fields: 'userEnteredValue' };
+  if (typeof value === 'number') return { cell: { userEnteredValue: { numberValue: value } }, fields: 'userEnteredValue' };
+  if (Object.prototype.toString.call(value) === '[object Date]') {
+    throw new Error('日付オブジェクトの書込みには対応していません（' + tableName + '「' + header + '」）。移行を中止します。');
+  }
+  var s = String(value == null ? '' : value);
+  var isText = (TEXT_FORMAT_COLUMNS_[tableName] || []).indexOf(header) >= 0;
+  if (isText) {
+    return { cell: { userEnteredValue: { stringValue: s }, userEnteredFormat: { numberFormat: { type: 'TEXT' } } }, fields: 'userEnteredValue,userEnteredFormat.numberFormat' };
+  }
+  if (isPlainDateString_(s)) {
+    return { cell: { userEnteredValue: { numberValue: dateStringToSheetSerial_(s) }, userEnteredFormat: { numberFormat: { type: 'DATE', pattern: 'yyyy-mm-dd' } } },
+      fields: 'userEnteredValue,userEnteredFormat.numberFormat' };
+  }
+  if (isPlainNumberString_(s)) return { cell: { userEnteredValue: { numberValue: Number(s) } }, fields: 'userEnteredValue' };
+  return { cell: { userEnteredValue: { stringValue: s } }, fields: 'userEnteredValue' };
+}
 
+function txBuildRequests_(tx) {
+  var requests = [];
+  tx.updates.forEach(function(u) {
+    var sheet = tx.ss.getSheetByName(u.table);
+    var conv = sheetsApiUserEnteredCell_(u.table, u.header, u.value);
+    requests.push({ updateCells: {
+      start: { sheetId: sheet.getSheetId(), rowIndex: u.row - 1, columnIndex: u.col - 1 },
+      rows: [{ values: [conv.cell] }],
+      fields: conv.fields,
+    } });
+  });
+  tx.appends.forEach(function(a) {
+    var sheet = tx.ss.getSheetByName(a.table);
+    var values = txHeaders_(tx, a.table).map(function(h) {
+      return sheetsApiUserEnteredCell_(a.table, h, a.obj[h] !== undefined ? a.obj[h] : '').cell;
+    });
+    requests.push({ appendCells: { sheetId: sheet.getSheetId(), rows: [{ values: values }], fields: 'userEnteredValue,userEnteredFormat.numberFormat' } });
+  });
+  return requests;
+}
 
 // Sheets API spreadsheets.batchUpdate を 1 回呼ぶ。例外にせず、状態コードと所要時間を返す。
 // 2026-12-19: 保守ツールのファイルから共通の層へ移した（公開・会員の書き込みも一括書き込みを使う・TRD §3.3 W2・docs/340 段 1）
+function sheetsApiBatchUpdate_(spreadsheetId, requests) {
+  var started = Date.now();
+  var body = JSON.stringify({ requests: requests });
+  var res = UrlFetchApp.fetch('https://sheets.googleapis.com/v4/spreadsheets/' + encodeURIComponent(spreadsheetId) + ':batchUpdate', {
+    method: 'post',
+    contentType: 'application/json',
+    headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() },
+    payload: body,
+    muteHttpExceptions: true,
+  });
+  var code = res.getResponseCode();
+  var parsed = null;
+  try { parsed = JSON.parse(res.getContentText() || 'null'); } catch (e) { parsed = null; }
+  var errorStatus = parsed && parsed.error ? String(parsed.error.status || '') : '';
+  return { ok: code >= 200 && code < 300, code: code, errorStatus: errorStatus, replies: parsed && parsed.replies ? parsed.replies.length : 0, bytes: body.length, ms: Date.now() - started };
+}
 
 // 予約した書込みを 1 回で書く。status: APPLIED（反映）/ NOT_APPLIED（拒否・何も変わっていない）/ UNKNOWN（結果不明）
+function txCommit_(tx) {
+  var requests = txBuildRequests_(tx); // 変換できない値はここで止まる（まだ何も書いていない）
+  if (!requests.length) return { status: 'APPLIED', requests: 0 };
+  SpreadsheetApp.flush(); // それまでの SpreadsheetApp の書込み（シートの作成など）を先に確定させる
+  var res;
+  try {
+    res = sheetsApiBatchUpdate_(tx.ss.getId(), requests);
+  } catch (e) {
+    return { status: 'UNKNOWN', requests: requests.length, reason: 'NO_RESPONSE' };
+  }
+  if (res.ok) return { status: 'APPLIED', requests: requests.length, ms: res.ms };
+  // 5xx は処理されたかが分からない。4xx（429 を含む）は受け付けられていない
+  return { status: res.code >= 500 ? 'UNKNOWN' : 'NOT_APPLIED', requests: requests.length, code: res.code, errorStatus: res.errorStatus };
+}
 
 
 function findRowByColumnValue_(sheet, columnName, targetValue) {
@@ -2583,10 +2707,36 @@ function operationRecordResult_(record) {
 }
 
 // 完了の記録を書き込み計画に予約する（本体と同じ 1 回の一括書き込みに入る）
+function txRecordOperation_(tx, ctx, result) {
+  txAppend_(tx, OPERATION_RECORD_TABLE_, {
+    '操作ID': ctx.operationId,
+    'action': ctx.actionName,
+    '境界': ctx.boundary,
+    '実行者': ctx.actorId || '',
+    '結果JSON': JSON.stringify(result || {}),
+    '実行日時': new Date().toISOString(),
+  });
+}
 
 // 一括書き込みの結果が不明（5xx・応答なし）のとき、記録の表の A 列を Sheets API で読んで確かめる。
 // 同じ実行の SpreadsheetApp は一括書き込みの後の内容を返さない（docs/317 P0）ので API で読む。
 // 見えないだけでは未実行と断定しない（UNKNOWN を返す・docs/316 §6）
+function confirmRecordAppliedViaApi_(ss, tableName, id) {
+  try {
+    var range = encodeURIComponent("'" + tableName + "'!A:A");
+    var res = UrlFetchApp.fetch('https://sheets.googleapis.com/v4/spreadsheets/' + encodeURIComponent(ss.getId()) + '/values/' + range, {
+      method: 'get',
+      headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() },
+      muteHttpExceptions: true,
+    });
+    if (res.getResponseCode() !== 200) return 'UNKNOWN';
+    var values = (JSON.parse(res.getContentText() || '{}').values) || [];
+    for (var i = 0; i < values.length; i += 1) if (String(values[i][0] || '') === id) return 'APPLIED';
+    return 'UNKNOWN';
+  } catch (e) {
+    return 'UNKNOWN';
+  }
+}
 
 /**
  * 記録つきで 1 つの操作を実行する。
@@ -2594,6 +2744,32 @@ function operationRecordResult_(record) {
  * planFn(tx): 確かめてから書き込み計画に予約し、画面を進める結果（個人情報を入れない）を返す。DB に直接書かない。
  * 戻り値: { result, alreadyApplied, operationId }
  */
+function runRecordedOperation_(ctx, planFn) {
+  var previous = findOperationRecord_(ctx.ss, ctx.operationId);
+  if (previous) {
+    // 同じ操作ID が別の操作・別の人・別の境界で届いた（画面の不具合か、使い回し）。記録を他人に見せない
+    if (String(previous['action'] || '') !== ctx.actionName
+        || String(previous['境界'] || '') !== ctx.boundary
+        || String(previous['実行者'] || '') !== String(ctx.actorId || '')) {
+      throw new Error('この操作IDは別の操作で使われています。画面を開き直してから、もう一度お試しください。');
+    }
+    return { result: operationRecordResult_(previous), alreadyApplied: true, operationId: ctx.operationId };
+  }
+  var tx = createSheetWriteTx_(ctx.ss);
+  var result = planFn(tx) || {};
+  txRecordOperation_(tx, ctx, result);
+  var commit = txCommit_(tx);
+  if (commit.status === 'UNKNOWN' && confirmRecordAppliedViaApi_(ctx.ss, OPERATION_RECORD_TABLE_, ctx.operationId) === 'APPLIED') {
+    commit.status = 'APPLIED';
+  }
+  if (commit.status === 'NOT_APPLIED') {
+    throw new Error('反映できませんでした。データは変わっていません。時間をおいて、もう一度お試しください。');
+  }
+  if (commit.status !== 'APPLIED') {
+    throw new Error('結果を確認できませんでした（操作ID: ' + ctx.operationId + '）。画面を開き直して状態を確かめてから、必要な場合だけもう一度お試しください。');
+  }
+  return { result: result, alreadyApplied: false, operationId: ctx.operationId };
+}
 
 // 実行者: サーバーが確かめた本人だけを使う（payload の申告は信じない）。
 // 管理はログインID、会員は職員ID（事業所の職員）か会員ID、公開は空
@@ -6902,167 +7078,171 @@ var TRAINING_SCOPED_OPERATION_ACTIONS_ = {
  * - T_研修申込 へ追記
  * - T_研修 の申込者数を同期
  */
+// 2026-12-19 docs/340 段 2（TRD §3.3 W1〜W8・データ・IF §15）: 会員マイページからの申込・取消。
+// 読むのは 1 回（研修・会員・職員・外部申込者・申込）、申込（または取消）・申込者数・操作記録を 1 回の一括書き込みで書く。
+// 同じ操作ID の 2 回目は書かずに前の結果を返す。キャッシュの消去は鍵の外。
+// 以前は申込のたびに申込表の全行の区分の補正と関係表の読み直し（数え直しのたび）をしていた。
+// 会員の経路は、同じ研修・同じ人の有効な申込があれば今まで通り新しく作らない（BR-23 v2.8 の受け付けは公開の申込だけ）。
+var TRAINING_APPLY_READ_TABLES_ = ['T_研修', 'T_会員', 'T_事業所職員', 'T_外部申込者', 'T_研修申込'];
+
 function applyTraining_(payload) {
-  if (!payload) throw new Error('payload が空です。');
-  var trainingId = String(payload.trainingId || '').trim();
-  var memberId = String(payload.memberId || '').trim();
-  var staffId = String(payload.staffId || '').trim();
-  if (!trainingId) throw new Error('trainingId が未指定です。');
-  if (!memberId) throw new Error('memberId が未指定です。');
-
-  var lock = LockService.getScriptLock();
-  lock.waitLock(LOCK_WAIT_TIMEOUT_MS);
-  try {
-    var ss = getOrCreateDatabase_();
-    backfillApplicationApplicantIdentity_(ss);
-    assertTrainingMemberApplicationWritable_(ss, memberId, staffId);
-    var trainingSheet = ss.getSheetByName('T_研修');
-    if (!trainingSheet) throw new Error('T_研修 シートが見つかりません。');
-
-    var found = findRowByColumnValue_(trainingSheet, '研修ID', trainingId);
-    if (!found) throw new Error('対象研修が見つかりません。');
-    var tCols = found.columns;
-    requireColumns_(tCols, ['申込開始日', '申込締切日', '定員', '申込者数']);
-    var tRow = found.row;
-
-    var trainingObj = rowToObjectByColumns_(tRow, tCols);
-    var availability = computeTrainingAvailability_(trainingObj);
-    var now = new Date();
-    if (!availability.isApplicationOpen) {
-      throw new Error(availability.applicationStatusReason || 'この研修は受付期間外です。');
-    }
-
-    // 重複・定員の判定は 3 経路で同じルールを使う（共通ルールは countAppliedApplicants_ の下）
-    var applicant = { kind: 'MEMBER', memberId: memberId, staffId: staffId };
-    var duplicate = findExistingTrainingApplication_(ss, trainingId, applicant);
-    if (duplicate) {
-      return {
-        applicationId: String(duplicate['申込ID'] || ''),
-        applicants: countAppliedApplicants_(ss, trainingId),
-        duplicate: true,
-      };
-    }
-    if (evaluateTrainingCapacity_(ss, trainingId, tRow[tCols['定員']]).isFull) {
-      throw new Error('定員に達したため、申し込みできません。');
-    }
-
-    var nowIso = now.toISOString();
-    var applicationId = generateTrainingApplyId_();
-    appendRowsByHeaders_(ss, 'T_研修申込', [{
-      '申込ID': applicationId,
-      '研修ID': trainingId,
-      '会員ID': memberId,
-      '申込者区分コード': 'MEMBER',
-      '申込者ID': memberId,
-      '職員ID': staffId,
-      '申込状態コード': 'APPLIED',
-      '申込日時': nowIso,
-      '取消日時': '',
-      '備考': '',
-      '作成日時': nowIso,
-      '更新日時': nowIso,
-      '削除フラグ': false,
-    }]);
-
-    // 2026-10-13: 以前は未定義の currentApplicants + 1 を書いており、申込行を書いた直後に
-    // 必ず ReferenceError で落ちていた（2026-09-27 の定員判定の共通化で宣言だけが消えた）。
-    // 件数は申込行から数え直す（他経路と同じ数え方）。
-    var nextApplicants = countAppliedApplicants_(ss, trainingId);
-    trainingSheet.getRange(found.rowNumber, tCols['申込者数'] + 1).setValue(nextApplicants);
-    if (tCols['更新日時'] != null) {
-      trainingSheet.getRange(found.rowNumber, tCols['更新日時'] + 1).setValue(nowIso);
-    }
-    SpreadsheetApp.flush();
-    clearAllDataCache_();
-    clearAdminDashboardCache_();
-    clearTrainingManagementCache_();
-
-    return {
-      applicationId: applicationId,
-      applicants: nextApplicants,
-      duplicate: false,
-    };
-  } finally {
-    lock.releaseLock();
-  }
+  return runMemberTrainingWrite_(payload, 'applyTraining', planMemberTrainingApplication_);
 }
 
 /**
- * 申込済み研修をキャンセルする。
- * - 研修側のキャンセル可否設定を検証
- * - 対象のAPPLIEDレコードをCANCELEDへ更新
- * - T_研修 の申込者数を再集計
+ * 申込済み研修をキャンセルする（研修のキャンセル可否を確かめ、APPLIED の申込を CANCELED にし、申込者数を数え直す）。
  */
 function cancelTraining_(payload) {
-  if (!payload) throw new Error('payload が空です。');
-  var trainingId = String(payload.trainingId || '').trim();
-  var memberId = String(payload.memberId || '').trim();
-  var staffId = String(payload.staffId || '').trim();
-  if (!trainingId) throw new Error('trainingId が未指定です。');
-  if (!memberId) throw new Error('memberId が未指定です。');
+  return runMemberTrainingWrite_(payload, 'cancelTraining', planMemberTrainingCancel_);
+}
 
+function runMemberTrainingWrite_(payload, actionName, planFn) {
+  if (!payload) throw new Error('payload が空です。');
+  var input = {
+    trainingId: String(payload.trainingId || '').trim(),
+    memberId: String(payload.memberId || '').trim(),
+    staffId: String(payload.staffId || '').trim(),
+  };
+  if (!input.trainingId) throw new Error('trainingId が未指定です。');
+  if (!input.memberId) throw new Error('memberId が未指定です。');
+  var operationId = normalizeOperationId_(payload.operationId);
+  var actorId = operationActorOf_(payload);
+
+  var outcome;
   var lock = LockService.getScriptLock();
   lock.waitLock(LOCK_WAIT_TIMEOUT_MS);
   try {
     var ss = getOrCreateDatabase_();
-    backfillApplicationApplicantIdentity_(ss);
-    var trainingSheet = ss.getSheetByName('T_研修');
-    if (!trainingSheet) throw new Error('T_研修 シートが見つかりません。');
-
-    var trainingFound = findRowByColumnValue_(trainingSheet, '研修ID', trainingId);
-    if (!trainingFound) throw new Error('対象研修が見つかりません。');
-    if (!isTrainingCancelable_(trainingFound.row, trainingFound.columns)) {
-      throw new Error('この研修はキャンセルできません。');
-    }
-
-    var appSheet = ss.getSheetByName('T_研修申込');
-    if (!appSheet) throw new Error('T_研修申込 シートが見つかりません。');
-    if (appSheet.getLastRow() < 2) throw new Error('キャンセル対象の申込が見つかりません。');
-
-    var headers = appSheet.getRange(1, 1, 1, appSheet.getLastColumn()).getValues()[0];
-    var cols = {};
-    for (var i = 0; i < headers.length; i += 1) cols[headers[i]] = i;
-    requireColumns_(cols, ['研修ID', '職員ID', '申込状態コード', '取消日時', '更新日時', '削除フラグ']);
-
-    var data = appSheet.getRange(2, 1, appSheet.getLastRow() - 1, appSheet.getLastColumn()).getValues();
-    var targetRowNumber = null;
-    for (var r = 0; r < data.length; r += 1) {
-      var row = data[r];
-      var deleted = toBoolean_(row[cols['削除フラグ']]);
-      if (deleted) continue;
-      var rowObj = {};
-      for (var c = 0; c < headers.length; c += 1) {
-        rowObj[String(headers[c] || '')] = row[c];
-      }
-      if (!isMemberApplicationRecord_(rowObj, trainingId, memberId, staffId)) continue;
-      if (String(row[cols['申込状態コード']] || '') !== 'APPLIED') continue;
-      targetRowNumber = r + 2;
-      break;
-    }
-    if (!targetRowNumber) throw new Error('キャンセル対象の申込が見つかりません。');
-
-    var nowIso = new Date().toISOString();
-    appSheet.getRange(targetRowNumber, cols['申込状態コード'] + 1).setValue('CANCELED');
-    appSheet.getRange(targetRowNumber, cols['取消日時'] + 1).setValue(nowIso);
-    appSheet.getRange(targetRowNumber, cols['更新日時'] + 1).setValue(nowIso);
-
-    var nextApplicants = countAppliedApplicants_(ss, trainingId);
-    var tCols = trainingFound.columns;
-    if (tCols['申込者数'] != null) {
-      trainingSheet.getRange(trainingFound.rowNumber, tCols['申込者数'] + 1).setValue(nextApplicants);
-    }
-    if (tCols['更新日時'] != null) {
-      trainingSheet.getRange(trainingFound.rowNumber, tCols['更新日時'] + 1).setValue(nowIso);
-    }
-    SpreadsheetApp.flush();
-    clearAllDataCache_();
-    clearAdminDashboardCache_();
-    clearTrainingManagementCache_();
-
-    return { canceled: true, applicants: nextApplicants };
+    var snap = getRowsAsObjectsBatch_(ss, TRAINING_APPLY_READ_TABLES_);
+    outcome = runRecordedOperation_({
+      ss: ss, operationId: operationId, actionName: actionName, boundary: APP_SECURITY_BOUNDARY, actorId: actorId,
+    }, function(tx) {
+      return planFn(tx, snap, input, new Date().toISOString());
+    });
   } finally {
     lock.releaseLock();
   }
+  if (!outcome.alreadyApplied) {
+    clearAllDataCache_();
+    clearAdminDashboardCache_();
+    clearTrainingManagementCache_();
+  }
+  return outcome.result;
+}
+
+// 読んだ行の中の研修（削除されていないもの）。位置 index はシートの index + 2 行目
+function findTrainingInSnap_(snap, trainingId) {
+  var trainings = snap['T_研修'] || [];
+  for (var i = 0; i < trainings.length; i += 1) {
+    if (String(trainings[i]['研修ID'] || '') === trainingId && !toBoolean_(trainings[i]['削除フラグ'])) {
+      return { index: i, row: trainings[i] };
+    }
+  }
+  return null;
+}
+
+// 会員（と職員）が実在し、職員がその会員に属するか（assertTrainingMemberApplicationWritable_ と同じ規則を読んだ行で）
+function assertMemberApplicantInSnap_(snap, memberId, staffId) {
+  var member = (snap['T_会員'] || []).filter(function(row) {
+    return !toBoolean_(row['削除フラグ']) && String(row['会員ID'] || '') === memberId;
+  });
+  if (!member.length) throw new Error('対象会員が見つかりません。');
+  if (!staffId) return;
+  var staff = (snap['T_事業所職員'] || []).filter(function(row) {
+    return !toBoolean_(row['削除フラグ']) && String(row['職員ID'] || '') === staffId;
+  });
+  if (!staff.length) throw new Error('対象職員が見つかりません。');
+  if (String(staff[0]['会員ID'] || '') !== memberId) throw new Error('職員IDと会員IDの紐付けが一致しません。');
+}
+
+// 研修の申込者数（表示用の写し）と更新日時を書き込み計画に予約する
+function txTrainingApplicantCount_(tx, found, applicants, nowIso) {
+  var headers = txHeaders_(tx, 'T_研修');
+  var orig = headers.map(function(h) { return found.row[h] === undefined ? '' : found.row[h]; });
+  var next = orig.slice();
+  if (headers.indexOf('申込者数') >= 0) next[headers.indexOf('申込者数')] = applicants;
+  if (headers.indexOf('更新日時') >= 0) next[headers.indexOf('更新日時')] = nowIso;
+  txUpdateRow_(tx, 'T_研修', found.index + 2, orig, next);
+}
+
+function appliedRowsInSnap_(tx, snap, trainingId) {
+  return getTrainingApplicationRows_(tx.ss, {
+    appliedOnly: true, trainingId: trainingId,
+    context: buildTrainingApplicationRelationContextFromRows_(snap), rows: snap['T_研修申込'] || [],
+  });
+}
+
+function planMemberTrainingApplication_(tx, snap, input, nowIso) {
+  assertMemberApplicantInSnap_(snap, input.memberId, input.staffId);
+  var found = findTrainingInSnap_(snap, input.trainingId);
+  if (!found) throw new Error('対象研修が見つかりません。');
+  var headers = txHeaders_(tx, 'T_研修');
+  ['申込開始日', '申込締切日', '定員', '申込者数'].forEach(function(h) {
+    if (headers.indexOf(h) < 0) throw new Error('T_研修 に必要な列がありません: ' + h);
+  });
+  var availability = computeTrainingAvailability_(found.row);
+  if (!availability.isApplicationOpen) throw new Error(availability.applicationStatusReason || 'この研修は受付期間外です。');
+
+  // 重複・定員の判定は 3 経路で同じルール（数え方は countAppliedApplicants_ と同じ）
+  var applied = appliedRowsInSnap_(tx, snap, input.trainingId);
+  for (var i = 0; i < applied.length; i += 1) {
+    if (isMemberApplicationRecord_(applied[i], input.trainingId, input.memberId, input.staffId)) {
+      return { applicationId: String(applied[i]['申込ID'] || ''), applicants: applied.length, duplicate: true };
+    }
+  }
+  var capacity = Number(found.row['定員'] || 0);
+  if (capacity > 0 && applied.length >= capacity) throw new Error('定員に達したため、申し込みできません。');
+
+  var applicationId = generateTrainingApplyId_();
+  txAppend_(tx, 'T_研修申込', {
+    '申込ID': applicationId, '研修ID': input.trainingId, '会員ID': input.memberId,
+    '申込者区分コード': 'MEMBER', '申込者ID': input.memberId, '職員ID': input.staffId,
+    '申込状態コード': 'APPLIED', '申込日時': nowIso, '取消日時': '', '備考': '',
+    '作成日時': nowIso, '更新日時': nowIso, '削除フラグ': false,
+  });
+  var applicants = applied.length + 1;
+  txTrainingApplicantCount_(tx, found, applicants, nowIso);
+  return { applicationId: applicationId, applicants: applicants, duplicate: false };
+}
+
+function planMemberTrainingCancel_(tx, snap, input, nowIso) {
+  var found = findTrainingInSnap_(snap, input.trainingId);
+  if (!found) throw new Error('対象研修が見つかりません。');
+  var tHeaders = txHeaders_(tx, 'T_研修');
+  var tCols = {};
+  tHeaders.forEach(function(h, idx) { tCols[h] = idx; });
+  var tRow = tHeaders.map(function(h) { return found.row[h] === undefined ? '' : found.row[h]; });
+  if (!isTrainingCancelable_(tRow, tCols)) throw new Error('この研修はキャンセルできません。');
+
+  var applies = snap['T_研修申込'] || [];
+  var aIndex = -1;
+  for (var r = 0; r < applies.length; r += 1) {
+    var row = applies[r];
+    if (toBoolean_(row['削除フラグ'])) continue;
+    if (!isMemberApplicationRecord_(row, input.trainingId, input.memberId, input.staffId)) continue;
+    if (String(row['申込状態コード'] || '') !== 'APPLIED') continue;
+    aIndex = r;
+    break;
+  }
+  if (aIndex < 0) throw new Error('キャンセル対象の申込が見つかりません。');
+  var aHeaders = txHeaders_(tx, 'T_研修申込');
+  ['研修ID', '職員ID', '申込状態コード', '取消日時', '更新日時', '削除フラグ'].forEach(function(h) {
+    if (aHeaders.indexOf(h) < 0) throw new Error('T_研修申込 に必要な列がありません: ' + h);
+  });
+  var target = applies[aIndex];
+  var aOrig = aHeaders.map(function(h) { return target[h] === undefined ? '' : target[h]; });
+  var aNext = aOrig.slice();
+  aNext[aHeaders.indexOf('申込状態コード')] = 'CANCELED';
+  aNext[aHeaders.indexOf('取消日時')] = nowIso;
+  aNext[aHeaders.indexOf('更新日時')] = nowIso;
+  txUpdateRow_(tx, 'T_研修申込', aIndex + 2, aOrig, aNext);
+
+  var targetId = String(target['申込ID'] || '');
+  var applicants = appliedRowsInSnap_(tx, snap, input.trainingId).filter(function(a) {
+    return String(a['申込ID'] || '') !== targetId;
+  }).length;
+  txTrainingApplicantCount_(tx, found, applicants, nowIso);
+  return { canceled: true, applicants: applicants };
 }
 
 function isTrainingCancelable_(trainingRow, trainingCols) {
@@ -7080,9 +7260,6 @@ function isTrainingCancelable_(trainingRow, trainingCols) {
   return true;
 }
 
-function countAppliedApplicants_(ss, trainingId) {
-  return getTrainingApplicationRows_(ss, { appliedOnly: true, trainingId: String(trainingId || '') }).length;
-}
 
 // ── 研修申込の共通ルール ────────────────────────────────────────────────
 //
@@ -7103,38 +7280,12 @@ function countAppliedApplicants_(ss, trainingId) {
 
 // 同じ研修に同じ人の有効な申込が既にあるか。無ければ null。
 // applicant: { kind: 'MEMBER'|'EXTERNAL', memberId, staffId, externalId }
-function findExistingTrainingApplication_(ss, trainingId, applicant) {
-  var rows = getTrainingApplicationRows_(ss, { appliedOnly: true, trainingId: String(trainingId || '') });
-  var kind = String((applicant && applicant.kind) || '');
-  for (var i = 0; i < rows.length; i += 1) {
-    var row = rows[i];
-    if (kind === 'MEMBER') {
-      if (isMemberApplicationRecord_(row, trainingId, applicant.memberId, applicant.staffId)) return row;
-      continue;
-    }
-    if (String(row['申込者区分コード'] || '') !== 'EXTERNAL') continue;
-    var target = String((applicant && applicant.externalId) || '');
-    if (!target) continue;
-    // 申込者ID と 外部申込者ID のどちらに入っているかは経路によって違う（申込者解決の 2 モデル）。
-    if (String(row['申込者ID'] || '') === target || String(row['外部申込者ID'] || '') === target) return row;
-  }
-  return null;
-}
 
 // 研修IDだけ分かっている呼び出し元（管理画面の名簿追加）向け。
 
 // 定員の判定。数え方は countAppliedApplicants_ に一本化する。
 // 管理画面からは意図的に超過させられるが、超えたことは呼び出し元へ返して伝える
 // （運用の基本は定員そのものを広げること）。
-function evaluateTrainingCapacity_(ss, trainingId, capacityValue) {
-  var capacity = Number(capacityValue || 0);
-  var applicants = countAppliedApplicants_(ss, trainingId);
-  return {
-    capacity: capacity,
-    applicants: applicants,
-    isFull: capacity > 0 && applicants >= capacity,
-  };
-}
 
 function isMemberApplicationRecord_(rowObj, trainingId, memberId, staffId) {
   if (String(rowObj['研修ID'] || '') !== String(trainingId || '')) return false;
@@ -7147,43 +7298,6 @@ function isMemberApplicationRecord_(rowObj, trainingId, memberId, staffId) {
   return String(rowObj['会員ID'] || '') === String(memberId || '');
 }
 
-function backfillApplicationApplicantIdentity_(ss) {
-  var appSheet = ss.getSheetByName('T_研修申込');
-  if (!appSheet || appSheet.getLastRow() < 2) return 0;
-
-  var headers = appSheet.getRange(1, 1, 1, appSheet.getLastColumn()).getValues()[0];
-  var cols = {};
-  for (var i = 0; i < headers.length; i += 1) cols[String(headers[i] || '')] = i;
-  if (cols['申込者区分コード'] == null || cols['申込者ID'] == null || cols['会員ID'] == null) return 0;
-
-  var rows = appSheet.getRange(2, 1, appSheet.getLastRow() - 1, appSheet.getLastColumn()).getValues();
-  var nowIso = new Date().toISOString();
-  var updated = 0;
-
-  for (var r = 0; r < rows.length; r += 1) {
-    var row = rows[r];
-    var applicantType = String(row[cols['申込者区分コード']] || '').trim();
-    var applicantId = String(row[cols['申込者ID']] || '').trim();
-    var memberId = String(row[cols['会員ID']] || '').trim();
-    var changed = false;
-
-    if (!applicantType && !applicantId && memberId) {
-      row[cols['申込者区分コード']] = 'MEMBER';
-      row[cols['申込者ID']] = memberId;
-      changed = true;
-    } else if (applicantType === 'MEMBER' && !applicantId && memberId) {
-      row[cols['申込者ID']] = memberId;
-      changed = true;
-    }
-
-    if (changed) {
-      if (cols['更新日時'] != null) row[cols['更新日時']] = nowIso;
-      appSheet.getRange(r + 2, 1, 1, row.length).setValues([row]);
-      updated += 1;
-    }
-  }
-  return updated;
-}
 
 // ============================================================
 // 【申込者解決ヘルパーの使い分け — 重要・v376.21 ガードレール】
@@ -7320,32 +7434,6 @@ function getTrainingApplicationRows_(ss, options) {
   });
 }
 
-function assertTrainingMemberApplicationWritable_(ss, memberId, staffId) {
-  var normalizedMemberId = String(memberId || '').trim();
-  var normalizedStaffId = String(staffId || '').trim();
-  if (!normalizedMemberId) {
-    throw new Error('memberId が未指定です。');
-  }
-
-  var memberRows = getRowsAsObjects_(ss, 'T_会員').filter(function(row) {
-    return !toBoolean_(row['削除フラグ']) && String(row['会員ID'] || '') === normalizedMemberId;
-  });
-  if (!memberRows.length) {
-    throw new Error('対象会員が見つかりません。');
-  }
-
-  if (!normalizedStaffId) return;
-
-  var staffRows = getRowsAsObjects_(ss, 'T_事業所職員').filter(function(row) {
-    return !toBoolean_(row['削除フラグ']) && String(row['職員ID'] || '') === normalizedStaffId;
-  });
-  if (!staffRows.length) {
-    throw new Error('対象職員が見つかりません。');
-  }
-  if (String(staffRows[0]['会員ID'] || '') !== normalizedMemberId) {
-    throw new Error('職員IDと会員IDの紐付けが一致しません。');
-  }
-}
 
 
 // 研修の登録と受付期間のルールの単一情報源 src/shared/trainingRules.mjs を、
@@ -7389,13 +7477,6 @@ function jstDayEndMs_(value) {
 
 // __TRAINING_RULES_BUILD_INJECT_END__
 
-function rowToObjectByColumns_(row, columns) {
-  var result = {};
-  Object.keys(columns || {}).forEach(function(name) {
-    result[name] = row[columns[name]];
-  });
-  return result;
-}
 
 function normalizeTrainingLifecycleStatus_(raw) {
   var status = String(raw || '').trim().toUpperCase();
@@ -8063,7 +8144,6 @@ function resolveTrainingAsksMemberNumber_(trainingRow) {
 
 
 
-var EXTERNAL_TRAINING_APPLY_TABLES_ = ['T_研修', 'T_会員', 'T_事業所職員', 'T_外部申込者', 'T_研修申込'];
 
 // 申込者に見せる断りの理由（そのまま画面に出す）。それ以外の例外は想定外として上へ投げる
 
@@ -10289,6 +10369,11 @@ var SCHEDULED_JOBS_ = [
 
 
 // 値を型付きの文字列にする。'0123'（文字列）と 123（数値）、日付と同じ見た目の文字列を区別する
+function rehearsalCellKey_(v) {
+  if (v === '' || v === null || v === undefined) return '';
+  if (Object.prototype.toString.call(v) === '[object Date]') return 'date:' + v.getTime();
+  return typeof v + ':' + String(v);
+}
 
 // 前後のスナップショットを列名で突き合わせる。issues は「あってはならない変化」だけ。
 

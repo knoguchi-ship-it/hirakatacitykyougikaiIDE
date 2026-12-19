@@ -6,6 +6,7 @@ import PdfPreviewModal from './PdfPreviewModal';
 import DriveDownloadLink from './DriveDownloadLink';
 import { api } from '../services/api';
 import { useRevealOnChange } from '../shared/useRevealOnChange';
+import { useSubmitGuard } from '../shared/useSubmitGuard';
 import { formatTrainingDateJa, formatTrainingDayJa } from '../shared/trainingDate.mjs';
 
 interface TrainingApplyProps {
@@ -53,8 +54,10 @@ const TrainingApply: React.FC<TrainingApplyProps> = ({ member, activeStaffId, tr
   useRevealOnChange(modalOpen ? null : errorMsg, pageErrorRef);
   useRevealOnChange(modalOpen ? errorMsg : null, modalErrorRef);
   // モーダルの中で見せたエラーはその操作に対するもの。閉じたら持ち越さない（ページ上部に残ると別の失敗に見える）
-  const closeConfirm = () => { setConfirmTraining(null); setErrorMsg(null); };
-  const closeCancelTarget = () => { setCancelTargetTraining(null); setErrorMsg(null); };
+  // 送信中は確認の画面を閉じさせない（「閉じる」「戻る」・背景のクリック・UI/UX §7・TRD §3.3 W4）
+  const { busy, run } = useSubmitGuard();
+  const closeConfirm = () => { if (busy) return; setConfirmTraining(null); setErrorMsg(null); };
+  const closeCancelTarget = () => { if (busy) return; setCancelTargetTraining(null); setErrorMsg(null); };
 
   const isBusiness = member.type === MemberType.BUSINESS;
   const currentStaff = isBusiness ? member.staff?.find((s) => s.id === activeStaffId) : null;
@@ -105,8 +108,7 @@ const TrainingApply: React.FC<TrainingApplyProps> = ({ member, activeStaffId, tr
     if (!exists) setSelectedHistoryTrainingId(trainingHistory[0].id);
   }, [trainingHistory, selectedHistoryTrainingId]);
 
-  const handleApply = async (training: Training) => {
-    if (submittingTrainingId) return;
+  const handleApply = (training: Training) => run(async () => {
     try {
       setErrorMsg(null);
       setSubmittingTrainingId(training.id);
@@ -119,7 +121,7 @@ const TrainingApply: React.FC<TrainingApplyProps> = ({ member, activeStaffId, tr
     } finally {
       setSubmittingTrainingId(null);
     }
-  };
+  });
 
   const openApplyConfirm = (training: Training) => {
     if (submittingTrainingId) return;
@@ -144,8 +146,7 @@ const TrainingApply: React.FC<TrainingApplyProps> = ({ member, activeStaffId, tr
     }
   };
 
-  const handleCancelApply = async (training: Training) => {
-    if (submittingTrainingId) return;
+  const handleCancelApply = (training: Training) => run(async () => {
     try {
       setErrorMsg(null);
       setSubmittingTrainingId(training.id);
@@ -158,7 +159,7 @@ const TrainingApply: React.FC<TrainingApplyProps> = ({ member, activeStaffId, tr
     } finally {
       setSubmittingTrainingId(null);
     }
-  };
+  });
 
   return (
     <div className="space-y-6">
@@ -569,7 +570,7 @@ const TrainingApply: React.FC<TrainingApplyProps> = ({ member, activeStaffId, tr
             )}
 
             <div className="flex justify-end gap-2 pt-2">
-              <button type="button" onClick={closeConfirm} className="px-4 py-2 rounded-lg border border-slate-300 text-slate-700 hover:bg-slate-50">閉じる</button>
+              <button type="button" onClick={closeConfirm} disabled={busy} className="px-4 py-2 rounded-lg border border-slate-300 text-slate-700 hover:bg-slate-50 disabled:opacity-50">閉じる</button>
               <button
                 type="button"
                 onClick={() => handleApply(confirmTraining)}
@@ -594,7 +595,7 @@ const TrainingApply: React.FC<TrainingApplyProps> = ({ member, activeStaffId, tr
             )}
 
             <div className="flex justify-end gap-2 pt-2">
-              <button type="button" onClick={closeCancelTarget} className="px-4 py-2 rounded-lg border border-slate-300 text-slate-700 hover:bg-slate-50">戻る</button>
+              <button type="button" onClick={closeCancelTarget} disabled={busy} className="px-4 py-2 rounded-lg border border-slate-300 text-slate-700 hover:bg-slate-50 disabled:opacity-50">戻る</button>
               <button
                 type="button"
                 onClick={() => handleCancelApply(cancelTargetTraining)}

@@ -1,6 +1,6 @@
 // 自動生成 DBML — dbdiagram.io / ChartDB / DbSchema 等で import 可能
 // 元: docs/03_DATA_MODEL.md
-// 生成日時: 2026-12-19T07:47:14.510Z
+// 生成日時: 2026-12-19T08:01:55.706Z
 
 Project hcmn_member_system {
   database_type: "Google Spreadsheet (logical)"

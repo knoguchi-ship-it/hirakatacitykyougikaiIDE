@@ -20,6 +20,7 @@ import {
 import { EMAIL_PATTERN, PHONE_PATTERN, CARE_MANAGER_NO_PATTERN } from '../shared/validators';
 import { callGcpApi, withPreviewRole } from '../shared/api-base';
 import { GasTransportError, convertWithOutcomeCheck } from '../shared/memberConversionOutcome';
+import { submitWithOutcomeCheck, type OperationLookup } from '../shared/operationOutcome';
 import { setMasterOptions } from '../shared/masterOptions';
 import type { LinePostNotification } from '../shared/linePostNotice';
 import { AdminDashboardData, AdminPermissionData, AnnualFeeAdminData, AnnualFeeAdminRecord, RoleDefinition, MenuRegistryEntry } from '../types';
@@ -875,12 +876,21 @@ class GasApiClient implements ApiClient {
     });
   }
 
+  // 2026-12-19 docs/340 段 2・データ・IF §15: 操作ID をつけて送り、通信が途切れたら送り直さずに結果を照会する
   async applyTraining(request: { trainingId: string; memberId: string; staffId?: string }): Promise<{ applicationId: string; applicants: number; duplicate?: boolean }> {
-    return this.callAction('applyTraining', { ...request, ...this.memberSessionPayload() });
+    type R = { applicationId: string; applicants: number; duplicate?: boolean };
+    return submitWithOutcomeCheck<typeof request & { operationId?: string }, R>(request, {
+      send: (p) => this.callAction<R>('applyTraining', { ...p, ...this.memberSessionPayload() }),
+      lookup: (operationId) => this.callAction<OperationLookup<R>>('getOperationResult', { operationId, ...this.memberSessionPayload() }),
+    });
   }
 
   async cancelTraining(request: { trainingId: string; memberId: string; staffId?: string }): Promise<{ canceled: boolean; applicants: number }> {
-    return this.callAction('cancelTraining', { ...request, ...this.memberSessionPayload() });
+    type R = { canceled: boolean; applicants: number };
+    return submitWithOutcomeCheck<typeof request & { operationId?: string }, R>(request, {
+      send: (p) => this.callAction<R>('cancelTraining', { ...p, ...this.memberSessionPayload() }),
+      lookup: (operationId) => this.callAction<OperationLookup<R>>('getOperationResult', { operationId, ...this.memberSessionPayload() }),
+    });
   }
 
   async getTrainingApplicants(trainingId: string): Promise<TrainingApplicantRow[]> {

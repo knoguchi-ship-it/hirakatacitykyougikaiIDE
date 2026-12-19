@@ -908,7 +908,7 @@ function applyTrainingExternal_(payload) {
   timing.locked = Date.now();
   try {
     var db = getOrCreateDatabase_();
-    var snap = getRowsAsObjectsBatch_(db, EXTERNAL_TRAINING_APPLY_TABLES_);
+    var snap = getRowsAsObjectsBatch_(db, TRAINING_APPLY_READ_TABLES_);
     timing.read = Date.now();
     outcome = runRecordedOperation_({
       ss: db, operationId: operationId, actionName: 'applyTrainingExternal', boundary: 'public', actorId: '',
@@ -943,7 +943,6 @@ function applyTrainingExternal_(payload) {
   return JSON.stringify({ success: true, data: { applyId: applyId, confirmationMailSent: confirmationMailSent } });
 }
 
-var EXTERNAL_TRAINING_APPLY_TABLES_ = ['T_研修', 'T_会員', 'T_事業所職員', 'T_外部申込者', 'T_研修申込'];
 
 // 申込者に見せる断りの理由（そのまま画面に出す）。それ以外の例外は想定外として上へ投げる
 function publicApplyRefusal_(message) {
@@ -1067,7 +1066,7 @@ function cancelTrainingExternal_(payload) {
   lock.waitLock(LOCK_WAIT_TIMEOUT_MS);
   try {
     var db = getOrCreateDatabase_();
-    var snap = getRowsAsObjectsBatch_(db, EXTERNAL_TRAINING_APPLY_TABLES_);
+    var snap = getRowsAsObjectsBatch_(db, TRAINING_APPLY_READ_TABLES_);
     outcome = runRecordedOperation_({
       ss: db, operationId: operationId, actionName: 'cancelTrainingExternal', boundary: 'public', actorId: '',
     }, function(tx) {

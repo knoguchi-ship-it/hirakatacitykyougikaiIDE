@@ -38,7 +38,7 @@ function extractFunction(name: string): string {
 
 /** 申込を作る 4 経路。ここを増やしたらこの配列にも足すこと。 */
 const APPLY_ENTRY_POINTS = [
-  'applyTraining_',          // 会員マイページからの申込
+  'planMemberTrainingApplication_',  // 会員マイページからの申込（2026-12-19: applyTraining_ から予約部分を分けた）
   'planExternalTrainingApplication_',  // 公開ポータルからの外部申込（2026-12-19: applyTrainingExternal_ から予約部分を分けた）
   'addRosterEntry_',         // 管理: 名簿へ会員/職員を手動追加
   'addGuestRosterEntry_',    // 管理: 名簿へゲストを手動追加
