@@ -1,4 +1,4 @@
-// BUILD_INPUT_SHA256: a589695ae8de8ac096cccfbfd82c14f4279405e4c7fa16da03b463626aa0b87a
+// BUILD_INPUT_SHA256: 2910c9057eda890cf808bd652c6272fe0c47d49bf3d2ce00735b4a630a3de810
 // gas-src/00_core_env.gs — 環境（本番かどうか）・DB の ID・設定のキー。
 // build はこのフォルダの .gs を名前順につなげてから 3 つの split を作る（scripts/lib/gas-source.mjs）。
 
@@ -3969,6 +3969,14 @@ function runRecordedOperation_(ctx, planFn) {
   return { result: result, alreadyApplied: false, operationId: ctx.operationId };
 }
 
+// 計画の中で断る（データは変わっていない）ときに投げる。呼ぶ側は e.operationRefusal を答えとしてそのまま返す。
+// 断りの形（{ success:false, error } など）は機能ごとに今の形を保つ（2026-12-19・docs/340 §9.5）
+function operationRefusal_(answer) {
+  var e = new Error(String(answer && answer.error || 'refused'));
+  e.operationRefusal = answer;
+  return e;
+}
+
 /**
  * 操作記録を付けない書き込みを 1 回の一括書き込みで書く（TRD §3.3 W2・データ・IF §15.1 の対象外の操作）。
  * 1 行の上書き保存のように、2 回書いても結果が同じものに使う。結果が不明なら、送り直してよいことを伝えて止める。
@@ -5198,7 +5206,8 @@ function processApiRequest(action, payload) {
       return JSON.stringify({ success: true, data: approveResult });
     }
     if (action === 'rejectAdminChangeRequest') {
-      var rejectResult = withChangeRequestDecisionLock_(function() { return rejectAdminChangeRequest_(parsedPayload); });
+      // 2026-12-19: 鍵は却下の関数の中で取る（却下メールを鍵の外で送るため・docs/340 §9.5）。ここで重ねて取らない
+      var rejectResult = rejectAdminChangeRequest_(parsedPayload);
       if (rejectResult && rejectResult.success === false) {
         return JSON.stringify({ success: false, error: rejectResult.error || 'reject failed' });
       }
@@ -12326,6 +12335,10 @@ function approveAdminChangeRequest_(payload) {
   // 分岐の内側で宣言すると、その分岐を通らない申請種別で未定義参照になりうるため関数先頭で持つ。
   // 事業所職員の CM 番号変更ではログインIDを書き換えていないので、ここには入らない。
   var loginIdChange = null;
+  // 2026-12-19（docs/340 §9.5・E3・TRD §3.3 W5）: 職員のログインID 変更・連絡先変更のメールは、ここに積んで
+  // 申請を APPROVED に書いた後に送る。以前は APPROVED を書く前に送っており、その後で止まると
+  // 申請は審査待ちのまま「変わりました」のメールだけが届いた。
+  var deferredStaffMails = [];
   var applicantName = String(row[cols['申請者表示名']] || '');
   var changeData = {};
   try { changeData = JSON.parse(String(row[cols['申請内容JSON']] || '{}')); } catch(e) {}
@@ -12514,17 +12527,11 @@ function approveAdminChangeRequest_(payload) {
         if (n.staffEmail) targets.push(n.staffEmail);
         if (contactEmail && contactEmail !== n.staffEmail) targets.push(contactEmail);
         targets.forEach(function(to) {
-          try {
-            var m = renderConfiguredMail_(ss, 'LOGIN_ID_CHANGED_SUBJECT', 'LOGIN_ID_CHANGED_BODY',
-              LOGIN_ID_CHANGED_DEFAULT_SUBJECT, LOGIN_ID_CHANGED_DEFAULT_BODY, {
-                '氏名': n.staffName,
-                '旧ログインID': n.before,
-                '新ログインID': n.after,
-              });
-            deliverMail_('LOGIN_ID_CHANGED', to, m.subject, m.body);
-          } catch (eLidStaff) {
-            Logger.log('staff loginIdChanged mail failed: ' + eLidStaff.message);
-          }
+          deferredStaffMails.push({ kind: 'LOGIN_ID_CHANGED', to: to, logLabel: 'staff loginIdChanged mail failed: ', vars: {
+            '氏名': n.staffName,
+            '旧ログインID': n.before,
+            '新ログインID': n.after,
+          } });
         });
       });
       approvalResult.staffLoginIdChanges = staffLoginIdNotifications.length;
@@ -12538,18 +12545,12 @@ function approveAdminChangeRequest_(payload) {
       staffEmailNotifications.forEach(function(n) {
         [{ to: n.oldEmail, kind: '旧アドレス' }, { to: n.newEmail, kind: '新アドレス' }].forEach(function(t) {
           if (!t.to) return;
-          try {
-            var mail = renderConfiguredMail_(ss, 'CONTACT_EMAIL_CHANGED_SUBJECT', 'CONTACT_EMAIL_CHANGED_BODY',
-              CONTACT_EMAIL_CHANGED_DEFAULT_SUBJECT, CONTACT_EMAIL_CHANGED_DEFAULT_BODY, {
-                '氏名': n.staffName,
-                '旧メールアドレス': n.oldEmail,
-                '新メールアドレス': n.newEmail,
-                '宛先区分': t.kind,
-              });
-            deliverMail_('CONTACT_EMAIL_CHANGED', t.to, mail.subject, mail.body);
-          } catch (eNotify) {
-            Logger.log('staffUpdate notify failed (' + t.kind + '): ' + eNotify.message);
-          }
+          deferredStaffMails.push({ kind: 'CONTACT_EMAIL_CHANGED', to: t.to, logLabel: 'staffUpdate notify failed (' + t.kind + '): ', vars: {
+            '氏名': n.staffName,
+            '旧メールアドレス': n.oldEmail,
+            '新メールアドレス': n.newEmail,
+            '宛先区分': t.kind,
+          } });
         });
       });
     }
@@ -12604,6 +12605,9 @@ function approveAdminChangeRequest_(payload) {
 
   clearAllDataCache_();
   clearAdminDashboardCache_();
+
+  // 申請を APPROVED に書いた後で、積んでおいた職員のメールを送る（宛先・本文は以前と同じ）
+  changeRequestSendStaffMails_(ss, deferredStaffMails);
 
   // v376.99: 退会の確認メール。設定キーはあるのに送信箇所が無く、管理画面で文面を
   // 編集しても届かない状態だった（空回りのカード）。退会予定日は承認時にしか
@@ -12692,50 +12696,102 @@ function approveAdminChangeRequest_(payload) {
   return { success: true, requestId: requestId, result: approvalResult, warnings: chatAnomalies, memberMailHeld: memberMailHeld };
 }
 
+// 職員のログインID 変更・連絡先変更のメールを送る（承認から・申請を APPROVED に書いた後）。
+// 文面は設定から描く（v376.99）。1 通の失敗で残りを止めない
+function changeRequestSendStaffMails_(ss, mails) {
+  var templates = {
+    LOGIN_ID_CHANGED: ['LOGIN_ID_CHANGED_SUBJECT', 'LOGIN_ID_CHANGED_BODY', LOGIN_ID_CHANGED_DEFAULT_SUBJECT, LOGIN_ID_CHANGED_DEFAULT_BODY],
+    CONTACT_EMAIL_CHANGED: ['CONTACT_EMAIL_CHANGED_SUBJECT', 'CONTACT_EMAIL_CHANGED_BODY', CONTACT_EMAIL_CHANGED_DEFAULT_SUBJECT, CONTACT_EMAIL_CHANGED_DEFAULT_BODY],
+  };
+  (mails || []).forEach(function(m) {
+    var t = templates[m.kind];
+    try {
+      var rendered = renderConfiguredMail_(ss, t[0], t[1], t[2], t[3], m.vars);
+      deliverMail_(m.kind, m.to, rendered.subject, rendered.body);
+    } catch (eMail) {
+      Logger.log(m.logLabel + eMail.message);
+    }
+  });
+}
+
 // ── 管理者: 変更申請を却下 ──────────────────────────────────────────────────
+// 2026-12-19（docs/340 §9.5・TRD §3.3 W2・W3・W5・データ・IF §15.6）: 操作ID 必須。申請の行と操作記録を 1 回の一括書き込みで書く。
+// 鍵（承認と共有）はここで取り、却下メールは鍵を手放してから、新しく書いたときだけ送る。
+// 断るとき（見つからない・処理済み・鍵が取れない）は以前と同じ { success:false, error } を返す。
+var CHANGE_REQUEST_DECISION_COLUMNS_ = ['申請ID', '申請状態コード', '処理日時', '処理者メールアドレス', '処理備考', '更新日時'];
+
 function rejectAdminChangeRequest_(payload) {
   var requestId = String(payload.requestId || '').trim();
   if (!requestId) return { success: false, error: '申請IDが必要です' };
   var adminSession = payload.__adminSession;
   // v367: checkAdminBySession_() の戻り値は loginId (email)。`email` キーは存在しない
   if (!adminSession || !adminSession.loginId) return { success: false, error: 'unauthorized' };
+  var operationId = normalizeOperationId_(payload.operationId);
+  var actorId = operationActorOf_(payload);
+  var input = { requestId: requestId, processorLoginId: adminSession.loginId, note: String(payload.note || '') };
+  var mailInfo = {};
+  var ss = null;
 
-  var ss = getOrCreateDatabase_();
+  var decided = withChangeRequestDecisionLock_(function() {
+    ss = getOrCreateDatabase_();
+    try {
+      return runRecordedOperation_({
+        ss: ss, operationId: operationId, actionName: 'rejectAdminChangeRequest', boundary: APP_SECURITY_BOUNDARY, actorId: actorId,
+      }, function(tx) {
+        return changeRequestPlanReject_(tx, ss, input, new Date().toISOString(), mailInfo);
+      });
+    } catch (e) {
+      if (e && e.operationRefusal) return e.operationRefusal;
+      throw e;
+    }
+  });
+  // 鍵が取れなかった・計画の中で断った
+  if (!decided || decided.success === false) return decided;
+
+  var answer = { success: true, requestId: requestId, operationId: operationId, alreadyApplied: !!decided.alreadyApplied };
+  if (!decided.alreadyApplied && mailInfo.contactEmail !== undefined) {
+    // v368: 申請者への却下通知メール（テンプレ化・備考差込）。却下は済んでいるので、送れなくても却下の失敗にしない（W5）
+    try {
+      sendRejectionNotificationMail_(ss, {
+        contactEmail: mailInfo.contactEmail,
+        applicantName: mailInfo.applicantName,
+        requestId: requestId,
+        requestType: mailInfo.requestType,
+        processorName: adminSession.displayName || adminSession.loginId || '事務局',
+        note: input.note,
+      });
+    } catch (eMail) {
+      Logger.log('[rejectAdminChangeRequest_] mail failed: ' + eMail.message);
+      answer.mailFailed = true;
+    }
+  }
+  return answer;
+}
+
+// 却下の書き込み計画: 申請の行を確かめて、状態・処理日時・処理者・備考・更新日時の差分セルを予約する（DB には書かない・W1）
+function changeRequestPlanReject_(tx, ss, input, nowIso, mailInfo) {
   var sheet = ss.getSheetByName('T_変更申請');
-  if (!sheet) return { success: false, error: 'テーブルが見つかりません' };
-
-  var found = findRowByColumnValue_(sheet, '申請ID', requestId);
-  if (!found) return { success: false, error: '申請が見つかりません' };
-
+  if (!sheet) throw operationRefusal_({ success: false, error: 'テーブルが見つかりません' });
+  var found = findRowByColumnValue_(sheet, '申請ID', input.requestId);
+  if (!found) throw operationRefusal_({ success: false, error: '申請が見つかりません' });
   var cols = found.columns;
+  requireColumns_(cols, CHANGE_REQUEST_DECISION_COLUMNS_);
   var row = found.row;
   if (String(row[cols['申請状態コード']] || '') !== 'PENDING') {
-    return { success: false, error: 'この申請はすでに処理済みです' };
+    throw operationRefusal_({ success: false, error: 'この申請はすでに処理済みです' });
   }
-
-  var now = new Date().toISOString();
-  var contactEmail = String(row[cols['連絡先メールアドレス']] || '');
-  var applicantName = String(row[cols['申請者表示名']] || '');
-  var requestType = String(row[cols['申請種別コード']] || '');
-
-  row[cols['申請状態コード']] = 'REJECTED';
-  row[cols['処理日時']] = now;
-  row[cols['処理者メールアドレス']] = adminSession.loginId; // v367: email→loginId
-  row[cols['処理備考']] = String(payload.note || '');
-  row[cols['更新日時']] = now;
-  sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
-
-  // v368: 申請者への却下通知メール（テンプレ化・備考差込）
-  sendRejectionNotificationMail_(ss, {
-    contactEmail: contactEmail,
-    applicantName: applicantName,
-    requestId: requestId,
-    requestType: requestType,
-    processorName: adminSession.displayName || adminSession.loginId || '事務局',
-    note: String(payload.note || ''),
-  });
-
-  return { success: true, requestId: requestId };
+  var next = row.slice();
+  next[cols['申請状態コード']] = 'REJECTED';
+  next[cols['処理日時']] = nowIso;
+  next[cols['処理者メールアドレス']] = input.processorLoginId; // v367: email→loginId
+  next[cols['処理備考']] = input.note;
+  next[cols['更新日時']] = nowIso;
+  txUpdateRow_(tx, 'T_変更申請', found.rowNumber, row, next);
+  mailInfo.contactEmail = cols['連絡先メールアドレス'] == null ? '' : String(row[cols['連絡先メールアドレス']] || '');
+  mailInfo.applicantName = cols['申請者表示名'] == null ? '' : String(row[cols['申請者表示名']] || '');
+  mailInfo.requestType = cols['申請種別コード'] == null ? '' : String(row[cols['申請種別コード']] || '');
+  // 操作記録に残す結果（個人情報を入れない・データ・IF §15.4）
+  return { success: true, requestId: input.requestId };
 }
 
 // 管理者が承認した変更申請からのみ職員を追加する。

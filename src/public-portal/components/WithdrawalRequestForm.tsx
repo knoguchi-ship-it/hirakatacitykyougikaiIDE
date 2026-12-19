@@ -1,6 +1,7 @@
 import React, { useRef, useState } from 'react';
 import { useRevealOnChange } from '../../shared/useRevealOnChange';
 import { callApi } from '../../shared/api-base';
+import { useSubmitGuard } from '../../shared/useSubmitGuard';
 import { IdentityVerifyStep, type IdentityPayload } from './IdentityVerifyStep';
 import { publicIdentityErrorMessage, type PublicIdentityMemberType } from '../../shared/publicIdentity';
 import { DEFAULT_WITHDRAWAL_CONFIRMATION_ITEMS, normalizeWithdrawalConfirmationItems, type WithdrawalConfirmationItem, type WithdrawalMethod } from '../../shared/withdrawalConfirmation';
@@ -23,7 +24,8 @@ const WithdrawalRequestForm: React.FC<Props> = ({ onBack, confirmationItems }) =
   const [token, setToken] = useState('');
   const [confirmed, setConfirmed] = useState(false);
   const [withdrawalMethod, setWithdrawalMethod] = useState<WithdrawalMethod>('FISCAL_YEAR_END');
-  const [busy, setBusy] = useState(false);
+  // 送信中の印（UI/UX §7・TRD §3.3 W4）。二重押しの判定は run の同期的な印、busy は画面を止める表示だけ
+  const { busy, run } = useSubmitGuard();
   const [error, setError] = useState<string | null>(null);
   const clearError = () => setError(null);
   // 本人確認の段では IdentityVerifyStep がボタンの直前に同じエラーを出す。ここでも出すと二重表示になり、
@@ -41,8 +43,7 @@ const WithdrawalRequestForm: React.FC<Props> = ({ onBack, confirmationItems }) =
     clearError();
   };
 
-  const handleVerify = async (payload: IdentityPayload) => {
-    setBusy(true);
+  const handleVerify = (payload: IdentityPayload) => run(async () => {
     clearError();
     try {
       const res = await callApi<{ verified: boolean; token: string; error?: string }>(
@@ -55,45 +56,42 @@ const WithdrawalRequestForm: React.FC<Props> = ({ onBack, confirmationItems }) =
       setStep('confirm');
     } catch (err) {
       setError(publicIdentityErrorMessage(err));
-    } finally {
-      setBusy(false);
     }
-  };
+  });
 
-  const handleWithdraw = async (e: React.FormEvent) => {
+  const handleWithdraw = (e: React.FormEvent) => {
     e.preventDefault();
     if (!confirmed) { setError('退会に同意するチェックを入れてください。'); return; }
-    setBusy(true);
-    clearError();
-    try {
-      const res = await callApi<{ success: boolean; requestId?: string; error?: string }>('submitPublicChangeRequest', {
-        token,
-        requestType: 'WITHDRAWAL',
-        withdrawalMethod,
-        fields: {},
-        staffAdd: [],
-        staffRemove: [],
-      });
-      if (!res.success) {
-        const e = res.error || '';
-        if (e === 'token_expired') {
+    void run(async () => {
+      clearError();
+      try {
+        const res = await callApi<{ success: boolean; requestId?: string; error?: string }>('submitPublicChangeRequest', {
+          token,
+          requestType: 'WITHDRAWAL',
+          withdrawalMethod,
+          fields: {},
+          staffAdd: [],
+          staffRemove: [],
+        });
+        if (!res.success) {
+          const e = res.error || '';
+          if (e === 'token_expired') {
+            setError('セッションの有効期限が切れました（30分）。最初からやり直してください。');
+          } else {
+            setError(e || '申請の送信に失敗しました。');
+          }
+          return;
+        }
+        setStep('complete');
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '';
+        if (msg === 'token_expired') {
           setError('セッションの有効期限が切れました（30分）。最初からやり直してください。');
         } else {
-          setError(e || '申請の送信に失敗しました。');
+          setError(msg || '申請の送信に失敗しました。');
         }
-        return;
       }
-      setStep('complete');
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : '';
-      if (msg === 'token_expired') {
-        setError('セッションの有効期限が切れました（30分）。最初からやり直してください。');
-      } else {
-        setError(msg || '申請の送信に失敗しました。');
-      }
-    } finally {
-      setBusy(false);
-    }
+    });
   };
 
   const stepLabels = ['会員種別', '本人確認', '退会確認', '完了'];
@@ -102,7 +100,7 @@ const WithdrawalRequestForm: React.FC<Props> = ({ onBack, confirmationItems }) =
 
   return (
     <div className="mx-auto max-w-2xl">
-      <button onClick={onBack} className="mb-4 text-sm font-medium text-amber-700 hover:underline">
+      <button onClick={onBack} disabled={busy} className="mb-4 text-sm font-medium text-amber-700 hover:underline disabled:cursor-not-allowed disabled:opacity-50">
         ← ポータルトップへ戻る
       </button>
       <h2 className="mb-2 text-2xl font-bold text-slate-900">退会を申し込む</h2>
@@ -167,6 +165,8 @@ const WithdrawalRequestForm: React.FC<Props> = ({ onBack, confirmationItems }) =
       {step === 'confirm' && (
         <form onSubmit={handleWithdraw} className="rounded-[20px] border border-slate-200 bg-white p-6 shadow-sm">
           <h3 className="mb-4 text-lg font-semibold text-slate-800">退会内容の確認</h3>
+          {/* 送信中は退会方式・同意・「戻る」も止める（UI/UX §7） */}
+          <fieldset disabled={busy} className="min-w-0">
 
           <fieldset className="mb-5">
             <legend className="mb-3 text-sm font-semibold text-slate-800">退会方式を選択してください</legend>
@@ -204,7 +204,7 @@ const WithdrawalRequestForm: React.FC<Props> = ({ onBack, confirmationItems }) =
 
           <div className="mt-6 flex flex-col gap-3 sm:flex-row">
             <button type="button" onClick={() => { clearError(); setConfirmed(false); setStep('verify'); }}
-              className="flex-1 rounded-full border border-slate-300 bg-white px-6 py-3 text-sm font-medium text-slate-700 transition hover:border-slate-400">
+              className="flex-1 rounded-full border border-slate-300 bg-white px-6 py-3 text-sm font-medium text-slate-700 transition hover:border-slate-400 disabled:cursor-not-allowed disabled:opacity-50">
               ← 戻る
             </button>
             <button type="submit" disabled={busy || !confirmed}
@@ -212,6 +212,7 @@ const WithdrawalRequestForm: React.FC<Props> = ({ onBack, confirmationItems }) =
               {busy ? '送信中...' : '退会を申し込む'}
             </button>
           </div>
+          </fieldset>
         </form>
       )}
 

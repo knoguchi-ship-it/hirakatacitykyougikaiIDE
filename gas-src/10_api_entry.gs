@@ -1078,7 +1078,8 @@ function processApiRequest(action, payload) {
       return JSON.stringify({ success: true, data: approveResult });
     }
     if (action === 'rejectAdminChangeRequest') {
-      var rejectResult = withChangeRequestDecisionLock_(function() { return rejectAdminChangeRequest_(parsedPayload); });
+      // 2026-12-19: 鍵は却下の関数の中で取る（却下メールを鍵の外で送るため・docs/340 §9.5）。ここで重ねて取らない
+      var rejectResult = rejectAdminChangeRequest_(parsedPayload);
       if (rejectResult && rejectResult.success === false) {
         return JSON.stringify({ success: false, error: rejectResult.error || 'reject failed' });
       }

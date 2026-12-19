@@ -15,6 +15,7 @@ import {
 } from './types';
 import type { ApplicationMemberType } from './types';
 import { api } from '../../services/api';
+import { useSubmitGuard } from '../../shared/useSubmitGuard';
 import PostalCodeInput from '../PostalCodeInput';
 import { normalizeKana, normalizeAndValidateKana } from '../../utils/kanaNormalize';
 import { renderRegulationBody } from '../../shared/regulationText';
@@ -382,7 +383,8 @@ const MemberApplicationForm: React.FC<MemberApplicationFormProps> = ({
   const [form, setForm] = useState<ApplicationFormData>({ ...INITIAL_FORM_DATA });
   const [step, setStep] = useState(0);
   const [errors, setErrors] = useState<ValidationErrors>({});
-  const [submitting, setSubmitting] = useState(false);
+  // 送信中の印（UI/UX §7・TRD §3.3 W4）。二重押しの判定は run の同期的な印、submitting は画面を止める表示だけ
+  const { busy: submitting, run: runSubmit } = useSubmitGuard();
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [result, setResult] = useState<ApplicationResult | null>(null);
   const [noticeAccepted, setNoticeAccepted] = useState(false);
@@ -502,6 +504,7 @@ const MemberApplicationForm: React.FC<MemberApplicationFormProps> = ({
   };
 
   const handleBack = () => {
+    if (submitting) return; // 送信中は戻らない（UI/UX §7）
     setErrors({});
     if (step === 0) { onBack(); return; }
     setStep(prev => prev - 1);
@@ -525,10 +528,9 @@ const MemberApplicationForm: React.FC<MemberApplicationFormProps> = ({
     setStep(1);
   };
 
-  const handleSubmit = async () => {
+  const handleSubmit = () => runSubmit(async () => {
     const errs = validateStep(step, form);
     if (Object.keys(errs).length > 0) { setErrors(errs); setErrorRevealSeq(n => n + 1); return; }
-    setSubmitting(true);
     setSubmitError(null);
     try {
       const stripped = stripUnusedAddressDefaults(form);
@@ -550,10 +552,8 @@ const MemberApplicationForm: React.FC<MemberApplicationFormProps> = ({
     } catch (e) {
       setSubmitError(e instanceof Error ? e.message : '申込処理に失敗しました。');
       setErrorRevealSeq(n => n + 1);
-    } finally {
-      setSubmitting(false);
     }
-  };
+  });
 
   // ─── 完了画面 ────────────────────────────────────────
   if (result) {
@@ -1544,7 +1544,7 @@ const MemberApplicationForm: React.FC<MemberApplicationFormProps> = ({
     <div className="max-w-3xl mx-auto py-8 px-4 space-y-6">
       {/* ヘッダー */}
       <div className="flex items-center gap-4">
-        <button onClick={handleBack} className="inline-flex min-h-[44px] items-center rounded-md px-2 text-sm font-medium text-primary-600 transition hover:bg-primary-50 hover:underline">&larr; {step === 0 ? backLabel : '前のステップ'}</button>
+        <button onClick={handleBack} disabled={submitting} className="inline-flex min-h-[44px] items-center rounded-md px-2 text-sm font-medium text-primary-600 transition hover:bg-primary-50 hover:underline disabled:cursor-not-allowed disabled:opacity-50">&larr; {step === 0 ? backLabel : '前のステップ'}</button>
         <h2 className="text-2xl font-bold text-slate-800">{title}</h2>
       </div>
 
@@ -1569,13 +1569,16 @@ const MemberApplicationForm: React.FC<MemberApplicationFormProps> = ({
 
       {/* ステップ内容 */}
       <div ref={stepRef} className="bg-slate-50 rounded-2xl p-6 border border-slate-200">
-        {renderStep()}
+        {/* 送信中は入力欄も止める（UI/UX §7「送信中の操作」） */}
+        <fieldset disabled={submitting} className="min-w-0">
+          {renderStep()}
+        </fieldset>
       </div>
 
       {/* ナビゲーションボタン */}
       {step > 0 && (
         <div className="flex justify-between">
-          <button onClick={handleBack} className="px-6 py-3 rounded-lg border border-slate-300 text-slate-700 hover:bg-slate-50 font-medium">
+          <button onClick={handleBack} disabled={submitting} className="px-6 py-3 rounded-lg border border-slate-300 text-slate-700 hover:bg-slate-50 font-medium disabled:cursor-not-allowed disabled:opacity-50">
             前へ
           </button>
           {step < totalSteps - 1 ? (
@@ -1583,7 +1586,7 @@ const MemberApplicationForm: React.FC<MemberApplicationFormProps> = ({
               次へ
             </button>
           ) : (
-            <button onClick={handleSubmit} disabled={submitting} className="px-8 py-3 rounded-lg bg-green-600 text-white font-medium hover:bg-green-700 disabled:opacity-50">
+            <button onClick={() => { void handleSubmit(); }} disabled={submitting} className="px-8 py-3 rounded-lg bg-green-600 text-white font-medium hover:bg-green-700 disabled:opacity-50">
               {submitting ? '送信中...' : '入会申込を送信'}
             </button>
           )}

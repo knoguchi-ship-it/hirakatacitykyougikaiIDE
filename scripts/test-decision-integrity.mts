@@ -68,13 +68,19 @@ test('★承認・却下: ロックの中で処理し、失敗しても必ず解
 });
 
 test('★承認・却下の入口は必ずロックを通す（状態の確認もロックの中）', () => {
-  for (const action of ['approveAdminChangeRequest', 'rejectAdminChangeRequest']) {
-    const at = gas.indexOf(`if (action === '${action}') {`);
-    assert.notEqual(at, -1, `${action} の分岐が無い`);
-    const branch = gas.slice(at, gas.indexOf('}', gas.indexOf('return JSON.stringify({ success: true', at)));
-    assert.match(branch, new RegExp(`withChangeRequestDecisionLock_\\(function\\(\\) \\{ return ${action}_\\(parsedPayload\\); \\}\\)`),
-      `${action} がロックを通らずに呼ばれている`);
-  }
+  // 承認は入口でロックを取る
+  const at = gas.indexOf("if (action === 'approveAdminChangeRequest') {");
+  assert.notEqual(at, -1, 'approveAdminChangeRequest の分岐が無い');
+  const branch = gas.slice(at, gas.indexOf('}', gas.indexOf('return JSON.stringify({ success: true', at)));
+  assert.match(branch, /withChangeRequestDecisionLock_\(function\(\) \{ return approveAdminChangeRequest_\(parsedPayload\); \}\)/,
+    'approveAdminChangeRequest がロックを通らずに呼ばれている');
+  // 却下は関数の中でロックを取る（却下メールをロックの外で送るため・2026-12-19 docs/340 §9.5）。
+  // 状態の確認と書き込みはロックの中の計画で行う
+  const reject = extractFunction(gas, 'rejectAdminChangeRequest_');
+  assert.ok(reject.includes('withChangeRequestDecisionLock_(function()'), '却下がロックを通らずに処理している');
+  const lockAt = reject.indexOf('withChangeRequestDecisionLock_(function()');
+  assert.ok(reject.indexOf('changeRequestPlanReject_(') > lockAt, '却下の状態の確認がロックの外にある');
+  assert.ok(extractFunction(gas, 'changeRequestPlanReject_').includes("!== 'PENDING'"), '却下の計画が状態を確かめていない');
   // 承認・却下を直接呼ぶのは、入口と dryRun（ロック付き）だけ
   const direct = [...codeOnly(gas).matchAll(/(?<!function )\b(approveAdminChangeRequest_|rejectAdminChangeRequest_)\(/g)].length;
   assert.equal(direct, 3, '承認・却下を直接呼ぶ箇所が増えた（ロックを通しているか確かめること）');

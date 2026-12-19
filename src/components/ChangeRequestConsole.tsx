@@ -2,6 +2,8 @@ import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { memberTypeMasterLabel } from '../shared/memberTypeMaster';
 import { masterLabel } from '../shared/masterOptions';
 import { callApi } from '../shared/api-base';
+import { useSubmitGuard } from '../shared/useSubmitGuard';
+import { submitWithOutcomeCheck, type OperationLookup } from '../shared/operationOutcome';
 
 // ── 型定義 ────────────────────────────────────────────────────────────────────
 
@@ -262,7 +264,10 @@ const ChangeRequestConsole: React.FC = () => {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [statusFilter, setStatusFilter] = useState<string>('PENDING');
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
-  const [busy, setBusy] = useState<string | null>(null);
+  // 送信中の印（UI/UX §7・TRD §3.3 W4）。承認・却下はサーバーで 1 件ずつなので、送信中はどの申請の操作も止める。
+  // busyId は「処理中...」をどの申請に出すかだけに使う（二重押しの判定は run の同期的な印）
+  const { busy, run } = useSubmitGuard();
+  const [busyId, setBusyId] = useState<string | null>(null);
   const [note, setNote] = useState<Record<string, string>>({});
   const [actionError, setActionError] = useState<Record<string, string>>({});
   // 2026-10-13: 承認で反映できなかった内容。以前は Chat にしか出ず、画面は常に「完了」と表示していた。
@@ -300,9 +305,10 @@ const ChangeRequestConsole: React.FC = () => {
     return next;
   });
 
-  const handleApprove = async (req: ChangeRequest) => {
+  // 承認は止めるだけ。操作ID は承認を 1 回の一括書き込みに作り直すときに当てる（docs/340 §9.3 E1）
+  const handleApprove = (req: ChangeRequest) => run(async () => {
     if (!window.confirm(`申請 ${req.requestId} を承認しますか？\n変更内容がDBに即時反映されます。`)) return;
-    setBusy(req.requestId);
+    setBusyId(req.requestId);
     setActionError(prev => ({ ...prev, [req.requestId]: '' }));
     try {
       const result = await callApi<any>('approveAdminChangeRequest', { requestId: req.requestId, note: note[req.requestId] || '' });
@@ -324,26 +330,34 @@ const ChangeRequestConsole: React.FC = () => {
     } catch (e) {
       setActionError(prev => ({ ...prev, [req.requestId]: e instanceof Error ? e.message : '承認に失敗しました' }));
     } finally {
-      setBusy(null);
+      setBusyId(null);
     }
-  };
+  });
 
-  const handleReject = async (req: ChangeRequest) => {
+  // 却下は操作ID をつけて送り、通信が失敗したときだけ結果を照会する（データ・IF §15.6・TRD §3.3 W3）
+  const handleReject = (req: ChangeRequest) => run(async () => {
     const reason = note[req.requestId]?.trim();
     if (!reason) { setActionError(prev => ({ ...prev, [req.requestId]: '却下理由を入力してください' })); return; }
     if (!window.confirm(`申請 ${req.requestId} を却下しますか？`)) return;
-    setBusy(req.requestId);
+    setBusyId(req.requestId);
     setActionError(prev => ({ ...prev, [req.requestId]: '' }));
     try {
-      await callApi('rejectAdminChangeRequest', { requestId: req.requestId, note: reason });
-      // v376.6: busy は finally でのみ解除（API→load の隙間での再押下を防止）
+      type RejectResult = { success: boolean; requestId?: string };
+      await submitWithOutcomeCheck<{ requestId: string; note: string; operationId?: string }, RejectResult>(
+        { requestId: req.requestId, note: reason },
+        {
+          send: (p) => callApi<RejectResult>('rejectAdminChangeRequest', p),
+          lookup: (operationId) => callApi<OperationLookup<RejectResult>>('getOperationResult', { operationId }),
+        },
+      );
+      // v376.6: 送信中の印は run が終わるまで外れない（API→load の隙間での再押下を防止）
       await load();
     } catch (e) {
       setActionError(prev => ({ ...prev, [req.requestId]: e instanceof Error ? e.message : '却下に失敗しました' }));
     } finally {
-      setBusy(null);
+      setBusyId(null);
     }
-  };
+  });
 
   return (
     <div className="space-y-6">
@@ -355,7 +369,7 @@ const ChangeRequestConsole: React.FC = () => {
             公開ポータルから送信された変更・退会申請を確認・承認します。承認するとDBに反映されます。
           </p>
         </div>
-        <button onClick={load} disabled={loading}
+        <button onClick={load} disabled={loading || busy}
           className="rounded-full border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 transition hover:border-slate-400 disabled:opacity-50">
           {loading ? '読み込み中...' : '再読み込み'}
         </button>
@@ -364,7 +378,7 @@ const ChangeRequestConsole: React.FC = () => {
       {/* フィルター */}
       <div className="flex flex-wrap gap-2">
         {(['PENDING', 'APPROVED', 'REJECTED', ''] as const).map(s => (
-          <button key={s} onClick={() => setStatusFilter(s)}
+          <button key={s} onClick={() => setStatusFilter(s)} disabled={busy}
             className={`rounded-full px-4 py-1.5 text-sm font-medium transition ${
               statusFilter === s ? 'bg-slate-800 text-white' : 'border border-slate-300 bg-white text-slate-600 hover:border-slate-400'
             }`}>
@@ -453,7 +467,7 @@ const ChangeRequestConsole: React.FC = () => {
                   <input id={`cr-note-${req.requestId}`} type="text"
                     aria-invalid={!!actionError[req.requestId]}
                     aria-describedby={actionError[req.requestId] ? `cr-note-${req.requestId}-err` : undefined}
-                    value={note[req.requestId] || ''}
+                    value={note[req.requestId] || ''} disabled={busy}
                     onChange={e => setNote(prev => ({ ...prev, [req.requestId]: e.target.value }))}
                     placeholder="例: 書類確認済・内容相違のため却下"
                     className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 placeholder-slate-400 focus:border-violet-500 focus:outline-none focus:ring-1 focus:ring-violet-200" />
@@ -465,14 +479,14 @@ const ChangeRequestConsole: React.FC = () => {
                   <p id={`cr-approve-reason-${req.requestId}`} className="mb-3 text-xs text-slate-600">「▼ 変更内容を確認」で内容を開くと、承認できるようになります。</p>
                 )}
                 <div className="flex flex-wrap gap-3">
-                  <button onClick={() => handleApprove(req)} disabled={busy === req.requestId || !viewed.has(req.requestId)}
+                  <button onClick={() => { void handleApprove(req); }} disabled={busy || !viewed.has(req.requestId)}
                     aria-describedby={!viewed.has(req.requestId) ? `cr-approve-reason-${req.requestId}` : undefined}
                     className="rounded-full bg-green-600 px-5 py-2 text-sm font-semibold text-white transition hover:bg-green-700 disabled:cursor-not-allowed disabled:bg-slate-300">
-                    {busy === req.requestId ? '処理中...' : '承認してDBに反映'}
+                    {busyId === req.requestId ? '処理中...' : '承認してDBに反映'}
                   </button>
-                  <button onClick={() => handleReject(req)} disabled={busy === req.requestId}
+                  <button onClick={() => { void handleReject(req); }} disabled={busy}
                     className="rounded-full border border-red-300 bg-white px-5 py-2 text-sm font-semibold text-red-600 transition hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-50">
-                    {busy === req.requestId ? '処理中...' : '却下'}
+                    {busyId === req.requestId ? '処理中...' : '却下'}
                   </button>
                 </div>
               </div>
