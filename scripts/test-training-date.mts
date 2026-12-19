@@ -10,7 +10,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { formatTrainingDateJa, serializeTrainingDateForGas } from '../src/shared/trainingDate.mjs';
+import { formatTrainingDateJa, formatTrainingDayJa, serializeTrainingDateForGas } from '../src/shared/trainingDate.mjs';
 import { readGasSource } from './lib/gas-source.mjs';
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -83,4 +83,24 @@ test('★画面に研修の日付を生のまま・独自の整形で出さな�
     });
   }
   assert.deepEqual(hits, []);
+});
+
+test('申込開始日・締切日は日付だけ（API が「yyyy-MM-dd HH:mm」で返しても時刻を付けない・2026-12-19）', () => {
+  // ステージングの公開ポータルで締切が「令和9年1月15日(金) 0:00〜」と出ていた
+  const DAY_CASES: Array<[string, string]> = [
+    ['2027-01-15 00:00', '令和9年1月15日(金)'],
+    ['2027-01-15T00:00:00', '令和9年1月15日(金)'],
+    ['2027-01-15', '令和9年1月15日(金)'],
+    ['2027/01/15 23:59', '令和9年1月15日(金)'],
+    ['', ''],
+    ['未定', '未定'],
+  ];
+  for (const [raw, want] of DAY_CASES) assert.equal(formatTrainingDayJa(raw), want, raw);
+});
+
+test('★申込開始日・締切日を出す画面は日付だけの関数を通す', () => {
+  const pub = fs.readFileSync(path.join(ROOT, 'src/public-portal/components/PublicTrainingList.tsx'), 'utf8');
+  assert.match(pub, /formatTrainingDayJa\(t\.endDate\)/, '公開の研修一覧の申込締切');
+  const member = fs.readFileSync(path.join(ROOT, 'src/components/TrainingApply.tsx'), 'utf8');
+  assert.match(member, /const formatDateOnly = \(raw\?: string\) => formatTrainingDayJa\(/, '会員の研修申込の申込開始日・締切日');
 });

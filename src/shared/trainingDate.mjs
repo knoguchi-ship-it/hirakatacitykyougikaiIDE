@@ -54,6 +54,20 @@ export function formatTrainingDateJa(dateStr, endTime) {
   return text;
 }
 
+/**
+ * 日付だけの値（申込開始日・申込締切日）の表記: 令和9年1月15日(金)
+ * API はこの 2 つも他の日付列と同じ 'yyyy-MM-dd HH:mm' で返すため、時刻の部分を捨ててから整える
+ * （2026-12-19: 公開ポータルで締切が「令和9年1月15日(金) 0:00〜」と出ていた）。
+ * 画面だけで使う（GAS へは注入しない）。
+ * @param {string} dateStr
+ * @returns {string}
+ */
+export function formatTrainingDayJa(dateStr) {
+  var raw = String(dateStr == null ? '' : dateStr).trim();
+  var sep = raw.indexOf('T') !== -1 ? 'T' : ' ';
+  return formatTrainingDateJa(raw.split(sep)[0]);
+}
+
 /** GAS へ注入するソース（private 規約のため末尾 _ の名前にする） */
 export function serializeTrainingDateForGas() {
   return formatTrainingDateJa.toString().replace('function formatTrainingDateJa(', 'function formatTrainingDateJa_(');

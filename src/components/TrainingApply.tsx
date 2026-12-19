@@ -6,7 +6,7 @@ import PdfPreviewModal from './PdfPreviewModal';
 import DriveDownloadLink from './DriveDownloadLink';
 import { api } from '../services/api';
 import { useRevealOnChange } from '../shared/useRevealOnChange';
-import { formatTrainingDateJa } from '../shared/trainingDate.mjs';
+import { formatTrainingDateJa, formatTrainingDayJa } from '../shared/trainingDate.mjs';
 
 interface TrainingApplyProps {
   member: Member;
@@ -20,7 +20,7 @@ interface TrainingApplyProps {
 
 // 研修の日付表記は src/shared/trainingDate.mjs が正本（令和8年6月20日(土) 14:00〜16:30）
 const trainingWhen = (t: Pick<Training, 'date' | 'endTime'>) => formatTrainingDateJa(t.date, t.endTime) || '-';
-const formatDateOnly = (raw?: string) => formatTrainingDateJa(raw || '') || '-';
+const formatDateOnly = (raw?: string) => formatTrainingDayJa(raw || '') || '-';
 
 const formatYen = (amount: number) =>
   new Intl.NumberFormat('ja-JP', { style: 'currency', currency: 'JPY' }).format(amount || 0);

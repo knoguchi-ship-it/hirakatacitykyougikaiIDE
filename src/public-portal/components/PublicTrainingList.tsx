@@ -6,7 +6,7 @@ import DriveDownloadLink from '../../components/DriveDownloadLink';
 import { callApi } from '../../shared/api-base';
 import { createThumbnailBatchLoader, type ThumbnailBatchResponse } from '../thumbnailBatch';
 import { isTrainingFieldEnabled, resolveApplyCta } from '../../shared/trainingOptions';
-import { formatTrainingDateJa } from '../../shared/trainingDate.mjs';
+import { formatTrainingDateJa, formatTrainingDayJa } from '../../shared/trainingDate.mjs';
 
 // 2026-11-29 docs/338 J4: 一覧のサムネイルは 1 回でまとめて取る（研修の件数分の API を呼ばない）。
 // 応答に無い URL とまとめ取りの失敗のときだけ 1 枚ずつ（getFileThumbnail）。ページを開いている間は 1 回だけ。
@@ -66,7 +66,7 @@ const PublicTrainingList: React.FC<Props> = ({ trainings, onApply }) => {
       {trainings.map((t) => {
         const dateDisplay = formatTrainingDateJa(t.date, t.endTime);
 
-        const endDateWareki = t.endDate ? formatTrainingDateJa(t.endDate) : '';
+        const endDateWareki = t.endDate ? formatTrainingDayJa(t.endDate) : '';
         const costs = parseCost(t.cost);
         const inquiry = parseInquiry(t.fieldConfig);
         const isFull = false; // サーバー側で判定済み
