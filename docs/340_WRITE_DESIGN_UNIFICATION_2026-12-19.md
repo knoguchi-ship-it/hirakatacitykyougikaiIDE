@@ -1,7 +1,7 @@
 # 340. 書き込みの設計原則の統一（全機能）（2026-12-19）
 
 枚方市介護支援専門員連絡協議会 会員システム
-版数: 1.0 ／ 作成: 2026-12-19 ／ 状態: **設計・仕様書へ反映済み・D1〜D6 決定済み（2026-12-19 operator「推奨通り」）・未実装**
+版数: 1.0 ／ 作成: 2026-12-19 ／ 状態: **設計・仕様書へ反映済み・D1〜D6 決定済み（2026-12-19 operator「推奨通り」）・段 1・段 3（公式 LINE）はローカルで実装済み（未リリース）**
 
 > **本書の位置づけ**: 書き込みの設計原則を、公開ポータル・会員マイページ・管理画面の**全機能**で統一するための経緯・現状の事実・棚卸し・進め方。
 > **原則そのものの正本は TRD §3.3（W1〜W8）**、画面の送信中の扱いは UI/UX 定義書 §7「送信中の操作」。本書には原則の条文を再掲しない。
@@ -58,7 +58,7 @@ operator の指摘（2026-12-19）: **ここまで改修した機能と未改修
 | 会員種別の移行 | `convertMemberType` | **済**（W1〜W3。W4・W5 は未調査） |
 | 研修（申込・取消・名簿） | 公開 `applyTrainingExternal`・`cancelTrainingExternal` ／ 会員 `applyTraining`・`cancelTraining` ／ 管理 `addRosterEntry`・`addGuestRosterEntry`・`cancelRosterEntry`・`updateRosterEntry`・`saveAttendance`・`saveAttendanceBatch` | 未 |
 | 研修（登録・ファイル・メール） | `saveTraining`・`softDeleteTraining`・`restoreTraining`・`uploadTrainingFile`・`regenerateThumbnailForTraining`・`setupTrainingFileFolder`・`sendTrainingReminder`・`sendTrainingMail`・`generateTrainingEmail` | 未 |
-| 公式 LINE | `saveLinePostRequest`・`uploadLinePostAttachment`・`transitionLinePostRequest`・`deleteLinePostRequest`・`setupLinePostAssetsFolder` | 未 |
+| 公式 LINE | `saveLinePostRequest`・`uploadLinePostAttachment`・`transitionLinePostRequest`・`deleteLinePostRequest`・`setupLinePostAssetsFolder` | **済（段 3・2026-12-19・ローカル・未リリース）**。action ごとの判断は §8 |
 | 入会・変更申請 | 公開 `submitMemberApplication`・`submitPublicChangeRequest`・`sendPublicOtp`・`verifyPublicOtp`・`verifyMemberIdentityForPublic` ／ 管理 `approveAdminChangeRequest`・`rejectAdminChangeRequest` | 未 |
 | 会員本人の操作 | 会員 `memberLogin`・`requestPasswordReset`・`completePasswordReset`・`changePassword`・`updateMemberSelf`・`withdrawSelf`・`cancelWithdrawalSelf`・`saveMyBankAccount`・`submitClaim`・`deleteMyClaim`・`uploadClaimAttachment`・`removeClaimAttachment` | 未 |
 | 会員・職員の管理 | `updateMember`・`updateStaff`・`updatePersonsBatch`・`removeStaffFromOffice`・`withdrawMember`・`scheduleWithdrawMember`・`cancelScheduledWithdraw`・`executeDeleteMember`・`adminResetMemberPassword`・`adminUnlockMemberAccount`・`adminIssueMemberCredential` | 未 |
@@ -79,7 +79,7 @@ operator の指摘（2026-12-19）: **ここまで改修した機能と未改修
 | 0 | 仕様書に原則を書く（TRD §3.3・UI/UX §7）。本書 | **本書と同時に反映済み** |
 | 1 | 共通部品: `sheetsApiBatchUpdate_` を共通の層へ移す・操作ID の記録と照会を機能に依らない形にする（D1）・送信中の画面の共通部品（W4） | **済（2026-12-19・ローカル・未リリース）**。`T_操作記録`・`gas-src/06_core_operation.gs`・`getOperationResult`（3 境界）・`src/shared/operationOutcome.ts`・`useSubmitGuard.ts`・90 日の削除（日次ジョブ）。公開の `callApi` も通信の失敗を `GasTransportError` にした。会員種別の移行は同じ部品を使う形に寄せた。**本番に出すときはスキーマ整備（`T_操作記録` の作成）が要る** |
 | 2 | 研修の申込・取消・名簿（定員が絡む書き込み） | 1 本目の募集（`docs/338`）の前に要る。D2 の決定が前提 |
-| 3 | 公式 LINE | operator 指定（2026-12-19） |
+| 3 | 公式 LINE | operator 指定（2026-12-19）。**済（2026-12-19・ローカル・未リリース）**。判断は §8 |
 | 4 | 入会・変更申請・会員本人の操作（公開・会員の書き込み） | 外から届く書き込み。二重送信が起きやすい |
 | 5 | 会員・職員の管理・年会費・請求・役員 | 複数表に書くものから |
 | 6 | 設定・権限・マスタ・メールの書式 | 1 行の上書き保存が多く、W3 の対象外になるものが多い見込み |
@@ -105,3 +105,27 @@ operator の指摘（2026-12-19）: **ここまで改修した機能と未改修
 - D2 の補償方式で、数え直しの間に別の申込が入る場合の扱い
 - 106 本のうち、実際には読み取りしかしない action の数
 - 定期ジョブの一覧
+- 段 3（LINE）: 投稿済みの削除をサーバーでも止めるか・添付の使われないファイルの片付け（§8）。ステージング・本番では未確認
+
+## 8. 段 3: 公式 LINE の判断（2026-12-19）
+
+対象は `gas-src/61_line_post.gs` の書き込み 5 本と、画面 `LinePostConsole.tsx`・`LinePostEditorModal.tsx`・`PublicAssetFolderSetup.tsx`。
+直す前の事実: どれも一括書き込みと操作ID を使わず、行の更新は `updateRowByKey_`（1 セルずつ `setValue`）。保存・状態の変更・削除のたびに `T_LINE投稿依頼` を 2〜3 回全件読む。管理権限のある人の削除は、該当の行が無くても黙って成功を返す。削除済みの依頼も状態を変えられる。スクリプトの鍵は使っていない。送信中の判定は再描画頼みで、編集の「キャンセル」は送信中も押せる。
+
+| action | 操作ID（W3） | 一括書き込み（W2） | 外への作用（W5） | 画面（W4） |
+|---|---|---|---|---|
+| `saveLinePostRequest`（新規） | **当てる**。行を足す操作（§15.1）。2 回届くと依頼が 2 件になる | 依頼の行と操作記録を 1 回で書く | 通知メール（「投稿依頼をする」のとき）は書き込みが済んでから送る。鍵は無い | 編集モーダル全体を止める |
+| `saveLinePostRequest`（下書きの編集） | **当てない**。作成中の 1 行の上書きで、2 回書いても結果が同じ（§15.1 の対象外） | 差分セルだけを 1 回で書く（記録なし）。結果が不明なら「確かめてからもう一度」 | なし | 同上 |
+| `transitionLinePostRequest` | **当てる**。状態を進める操作（依頼・投稿済み・取り下げ）。依頼の 2 回目は通知メールが 2 通になる | 状態の行と操作記録を 1 回で書く | 依頼の通知メールは書き込みの後。同じ操作ID の 2 回目は送らない | 一覧のボタンを止める |
+| `deleteLinePostRequest` | **当てる**。状態を進める操作（削除・§15.1） | 削除フラグの行と操作記録を 1 回で書く | なし | 一覧のボタンを止める |
+| `uploadLinePostAttachment` | **当てない**。DB に書かない（Drive にファイルを作るだけ）。記録を DB に書いても Drive と 1 回で書けないので、二重を防げない | 対象外（DB に書かない） | Drive の操作そのもの。依頼の保存とは別の操作で、保存より前に行う（添付の URL を依頼に書くため） | 編集モーダル全体を止める |
+| `setupLinePostAssetsFolder` | **当てない**。名前で探して無い段だけ作るので、2 回押しても同じフォルダになる。値が変わらなければ何も書かない | 対象外。監査ログ（ログ用の別のスプレッドシート）→ 設定の 1 行、の順を変えない（前の値を残せなければ保存しない・`docs/337`）。別のスプレッドシートは 1 回の書き込みにまとめられない | Drive のフォルダは設定に保存する値そのものなので、保存より前に作る | ボタンを止める（研修と共通の部品） |
+
+あわせて直したこと（W1・W8）:
+- 表 `T_LINE投稿依頼` は 1 回だけ読み、行番号と元の値を持って書く。定義の列が欠けていたら 1 セルも書かずに止める。同じ投稿依頼ID が 2 行あれば止める
+- 該当が無い・削除済みの依頼は、編集・状態の変更・削除のどれでも止める（以前は管理権限の削除が黙って成功し、削除済みも状態を変えられた）
+- 保存の応答は書いた行から作り、書いた後に表を読み直さない（W2）。通知メールの前に読むのは設定（`T_システム設定`）だけで、この操作では書かない表
+
+残したこと（判断が要る・§7 に追記）:
+- 投稿済みの依頼の削除: 画面は出さないが、サーバーは止めていない（今の動きのまま）
+- 添付のアップロードで応答が届かず、もう一度上げると、使われないファイルが公開フォルダに残りうる（W3 の対象外にしたため）

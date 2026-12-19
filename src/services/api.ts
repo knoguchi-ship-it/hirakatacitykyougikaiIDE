@@ -20,6 +20,7 @@ import {
 import { EMAIL_PATTERN, PHONE_PATTERN, CARE_MANAGER_NO_PATTERN } from '../shared/validators';
 import { callGcpApi, withPreviewRole } from '../shared/api-base';
 import { GasTransportError, convertWithOutcomeCheck } from '../shared/memberConversionOutcome';
+import { submitWithOutcomeCheck, type OperationLookup } from '../shared/operationOutcome';
 import { setMasterOptions } from '../shared/masterOptions';
 import type { LinePostNotification } from '../shared/linePostNotice';
 import { AdminDashboardData, AdminPermissionData, AnnualFeeAdminData, AnnualFeeAdminRecord, RoleDefinition, MenuRegistryEntry } from '../types';
@@ -320,10 +321,14 @@ export interface ApiClient {
   saveRosterTemplateV2(template: import('../types').RosterTemplateV2): Promise<{ ok: boolean; templates: import('../types').RosterTemplateV2[] }>;
   deleteRosterTemplateV2(id: string): Promise<{ ok: boolean; templates: import('../types').RosterTemplateV2[] }>;
   duplicateRosterTemplateV2(id: string): Promise<{ ok: boolean; templates: import('../types').RosterTemplateV2[] }>;
-  // v374.1: 公式LINE投稿依頼
+  // 2026-12-19 操作ID の結果の照会（読むだけ・通信が失敗したときだけ呼ぶ・データ・IF §15.3）
+  getOperationResult(operationId: string): Promise<OperationLookup<Record<string, unknown>>>;
+  // v374.1: 公式LINE投稿依頼。2026-12-19: 新規・状態の変更・削除は操作ID をつけて送る（データ・IF §15.5・docs/340 §8）
   listLinePostRequests(payload: { status?: LinePostStatus | ''; targetType?: LinePostTargetType | ''; keyword?: string; limit?: number }): Promise<{ items: LinePostRequest[]; total: number; hasMore?: boolean; canManage?: boolean }>;
   getLinePostRequest(id: string): Promise<{ item: LinePostRequest }>;
   saveLinePostRequest(payload: {
+    /** 新規（id なし）のときの操作ID。送り直しで同じ値を渡す。省略すると 1 回ごとに作る */
+    operationId?: string;
     id?: string;
     text: string;
     trainingApplyUrl?: string;
@@ -335,10 +340,24 @@ export interface ApiClient {
     memo?: string;
     clearAttachment?: boolean;
     submitRequest?: boolean;
-  }): Promise<{ item: LinePostRequest; notification?: LinePostNotification }>;
+  }): Promise<LinePostWriteResult>;
   uploadLinePostAttachment(payload: { base64: string; mimeType: string; fileName: string }): Promise<LinePostAttachmentUploadResult>;
-  transitionLinePostRequest(payload: { id: string; action: 'request' | 'post' | 'withdraw' }): Promise<{ item: LinePostRequest; notification?: LinePostNotification }>;
-  deleteLinePostRequest(id: string): Promise<{ ok: boolean; id: string }>;
+  transitionLinePostRequest(payload: { id: string; action: 'request' | 'post' | 'withdraw' }): Promise<LinePostWriteResult>;
+  deleteLinePostRequest(id: string): Promise<{ ok: boolean; id: string; operationId?: string; alreadyApplied?: boolean; recovered?: boolean }>;
+}
+
+/**
+ * 公式LINE投稿依頼の保存・状態の変更の応答（データ・IF §15.5）。
+ * 同じ操作ID の 2 回目（alreadyApplied）と、通信の失敗の後に照会で分かったとき（recovered）は item と notification が無い。
+ */
+export interface LinePostWriteResult {
+  id?: string;
+  status?: LinePostStatus;
+  item?: LinePostRequest;
+  notification?: LinePostNotification;
+  operationId?: string;
+  alreadyApplied?: boolean;
+  recovered?: boolean;
 }
 
 export interface MemberDeleteSearchResult {
@@ -1358,7 +1377,11 @@ class GasApiClient implements ApiClient {
   async getLinePostRequest(id: string) {
     return this.callAction<{ item: LinePostRequest }>('getLinePostRequest', { id });
   }
+  async getOperationResult(operationId: string): Promise<OperationLookup<Record<string, unknown>>> {
+    return this.callAction('getOperationResult', { operationId });
+  }
   async saveLinePostRequest(payload: {
+    operationId?: string;
     id?: string;
     text: string;
     trainingApplyUrl?: string;
@@ -1370,17 +1393,32 @@ class GasApiClient implements ApiClient {
     memo?: string;
     clearAttachment?: boolean;
     submitRequest?: boolean;
-  }) {
-    return this.callAction<{ item: LinePostRequest; notification?: LinePostNotification }>('saveLinePostRequest', payload);
+  }): Promise<LinePostWriteResult> {
+    // 下書きの編集は 1 行の上書き（操作記録の対象外・データ・IF §15.1）。新規だけ操作ID をつけて送る
+    if (payload.id) {
+      const { operationId: _unused, ...rest } = payload;
+      return this.callAction<LinePostWriteResult>('saveLinePostRequest', rest);
+    }
+    return submitWithOutcomeCheck(payload, {
+      send: (p) => this.callAction<LinePostWriteResult>('saveLinePostRequest', p),
+      lookup: (operationId) => this.getOperationResult(operationId) as Promise<OperationLookup<LinePostWriteResult>>,
+    });
   }
   async uploadLinePostAttachment(payload: { base64: string; mimeType: string; fileName: string }) {
     return this.callAction<LinePostAttachmentUploadResult>('uploadLinePostAttachment', payload);
   }
-  async transitionLinePostRequest(payload: { id: string; action: 'request' | 'post' | 'withdraw' }) {
-    return this.callAction<{ item: LinePostRequest; notification?: LinePostNotification }>('transitionLinePostRequest', payload);
+  async transitionLinePostRequest(payload: { id: string; action: 'request' | 'post' | 'withdraw' }): Promise<LinePostWriteResult> {
+    return submitWithOutcomeCheck(payload as { id: string; action: 'request' | 'post' | 'withdraw'; operationId?: string }, {
+      send: (p) => this.callAction<LinePostWriteResult>('transitionLinePostRequest', p),
+      lookup: (operationId) => this.getOperationResult(operationId) as Promise<OperationLookup<LinePostWriteResult>>,
+    });
   }
   async deleteLinePostRequest(id: string) {
-    return this.callAction<{ ok: boolean; id: string }>('deleteLinePostRequest', { id });
+    type DeleteResult = { ok: boolean; id: string; operationId?: string; alreadyApplied?: boolean };
+    return submitWithOutcomeCheck({ id } as { id: string; operationId?: string }, {
+      send: (p) => this.callAction<DeleteResult>('deleteLinePostRequest', p),
+      lookup: (operationId) => this.getOperationResult(operationId) as Promise<OperationLookup<DeleteResult>>,
+    });
   }
 
   async getSharedMemo(key: string): Promise<SharedMemo> {
