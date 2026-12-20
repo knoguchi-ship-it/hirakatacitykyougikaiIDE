@@ -1,4 +1,4 @@
-// BUILD_INPUT_SHA256: dd31659a416e2cb7174a70147ef02b6165439b4cdf05fd91437b4bc92a74327b
+// BUILD_INPUT_SHA256: 337a41574f53bbf1dda0d6d329c5475d0a33663e8dda1486e9a9d2c58ebfaff8
 // gas-src/00_core_env.gs — 環境（本番かどうか）・DB の ID・設定のキー。
 // build はこのフォルダの .gs を名前順につなげてから 3 つの split を作る（scripts/lib/gas-source.mjs）。
 
@@ -1193,26 +1193,6 @@ function ensureMemberTypeAnnualFeeAmounts_(ss) {
 
 // 会員種別ごとの年会費を M_会員種別 に書き込む（設定画面「会費設定」から呼ばれる）。
 // 正本は M_会員種別.年会費金額 の 1 箇所のみ（年会費請求・メール差し込みも同じ列を読む）。
-function setMemberTypeAnnualFeeAmounts_(ss, feeMap) {
-  if (!feeMap) return;
-  var sheet = ss.getSheetByName('M_会員種別');
-  if (!sheet || sheet.getLastRow() < 2) throw new Error('M_会員種別 が初期化されていません。');
-  var cols = buildColumnIndex_(sheet);
-  requireColumns_(cols, ['コード', '年会費金額']);
-  var rows = sheet.getRange(2, 1, sheet.getLastRow() - 1, sheet.getLastColumn()).getValues();
-  var changed = false;
-  for (var i = 0; i < rows.length; i += 1) {
-    var row = rows[i];
-    var code = String(row[cols['コード']] || '');
-    if (!code || !Object.prototype.hasOwnProperty.call(feeMap, code)) continue;
-    row[cols['年会費金額']] = normalizeAnnualFeeAmount_(feeMap[code], code);
-    changed = true;
-  }
-  if (changed) {
-    sheet.getRange(2, 1, rows.length, sheet.getLastColumn()).setValues(rows);
-    invalidateMasterOptionsCache_();
-  }
-}
 
 function normalizeAnnualFeeAmount_(raw, code) {
   var amount = Number(raw);
@@ -2212,6 +2192,35 @@ function sheetsApiUserEnteredCell_(tableName, header, value) {
   var isText = (TEXT_FORMAT_COLUMNS_[tableName] || []).indexOf(header) >= 0;
   if (isText) {
     return { cell: { userEnteredValue: { stringValue: s }, userEnteredFormat: { numberFormat: { type: 'TEXT' } } }, fields: 'userEnteredValue,userEnteredFormat.numberFormat' };
+  }
+  // 日時・時刻の列（2026-12-20・docs/340 §13.2）: 研修の開催日（yyyy-MM-ddTHH:mm）と開催終了時刻（HH:mm）は、
+  // setValues では日時・時刻として読み取られていた（SpreadsheetApp で読むと Date）。同じ型で書く。ほかの表・列は変えない
+  var timeKind = tableName === 'T_研修' ? ({ '開催日': 'DATE_TIME', '開催終了時刻': 'TIME' })[header] || '' : '';
+  if (timeKind) {
+    var hm = s;
+    var dayPart = '';
+    if (timeKind === 'DATE_TIME') {
+      var sep = s.charAt(10);
+      if ((sep === 'T' || sep === ' ') && isPlainDateString_(s.slice(0, 10))) { dayPart = s.slice(0, 10); hm = s.slice(11); }
+      else hm = '';
+    }
+    var colon = hm.indexOf(':');
+    var hh = colon > 0 ? hm.slice(0, colon) : '';
+    var mm = colon > 0 ? hm.slice(colon + 1, colon + 3) : '';
+    var tail = colon > 0 ? hm.slice(colon + 3) : 'x';
+    var digitsOnly = function(t) { return t.length > 0 && isPlainNumberString_(t) && t.indexOf('-') < 0 && t.indexOf('.') < 0; };
+    var validTime = hh.length <= 2 && digitsOnly(hh) && mm.length === 2 && digitsOnly(mm) && Number(hh) < 24 && Number(mm) < 60
+      && (tail === '' || (tail.length === 3 && tail.charAt(0) === ':' && digitsOnly(tail.slice(1))));
+    if (validTime && (timeKind === 'TIME' || dayPart)) {
+      var fraction = (Number(hh) * 60 + Number(mm)) / 1440 + (tail ? Number(tail.slice(1)) / 86400 : 0);
+      return {
+        cell: {
+          userEnteredValue: { numberValue: timeKind === 'TIME' ? fraction : dateStringToSheetSerial_(dayPart) + fraction },
+          userEnteredFormat: { numberFormat: { type: timeKind, pattern: timeKind === 'TIME' ? 'hh:mm' : 'yyyy-mm-dd hh:mm' } },
+        },
+        fields: 'userEnteredValue,userEnteredFormat.numberFormat',
+      };
+    }
   }
   if (isPlainDateString_(s)) {
     return { cell: { userEnteredValue: { numberValue: dateStringToSheetSerial_(s) }, userEnteredFormat: { numberFormat: { type: 'DATE', pattern: 'yyyy-mm-dd' } } },
@@ -3380,9 +3389,11 @@ function updateSystemSettings_(request, callerPermLevel) {
   // 2026-10-26: ここまでで確かめ終え、書くのはこの下だけ（途中で止まって一部だけ保存されるのを防ぐ）。
   // 定型文の選択は、削除と食い違わないようロックの中で確かめる。
   // 2 人が同時に保存したときは、後から保存した方の内容になる（後勝ち・operator 決定 2026-10-26・docs/313 §4）。
-  var lock = LockService.getScriptLock();
-  lock.waitLock(LOCK_WAIT_TIMEOUT_MS);
-  try {
+  // 2026-12-20 docs/340 §14: 年会費（M_会員種別）と設定（T_システム設定）を 1 回の一括書き込みにした（W2）。
+  // 以前は年会費・設定の全行・足す行ごとに別々に書き、途中で失敗すると年会費だけ変わることがあった。
+  // 1 行ずつの上書きで 2 回書いても同じなので、操作ID は当てない（データ・IF §15.1・§15.11）
+  var settingsTable = null;
+  var outcome = runSettingsWrite_(null, 'updateSystemSettings', false, function(tx) {
     // 2026-10-25 docs/313: 案内文は定型文の ID だけを保存する（存在する・削除済みでない・同じ用途であること）。
     // 旧い本文のキーは書き換えない（前の版へ戻したとき、旧いコードが本文として読む）。
     SCREEN_TEXT_TEMPLATE_PURPOSES_.forEach(function(purpose) {
@@ -3392,33 +3403,58 @@ function updateSystemSettings_(request, callerPermLevel) {
     });
     if (isDryRun) {
       return {
+        dryRun: true,
         plannedSettingCount: updates.length,
         plannedMemberFeeCodeCount: request.memberTypeAnnualFees == null ? 0 : Object.keys(request.memberTypeAnnualFees).length,
       };
     }
+    var nowIso = new Date().toISOString();
     if (request.memberTypeAnnualFees != null) {
-      setMemberTypeAnnualFeeAmounts_(ss, request.memberTypeAnnualFees);
+      var typeTable = readSettingsTableForTx_(tx, 'M_会員種別');
+      assertSettingsColumns_(ss, typeTable, ['コード', '年会費金額']);
+      var feeMap = request.memberTypeAnnualFees;
+      typeTable.rows.forEach(function(found) {
+        var code = String(found.row['コード'] || '');
+        if (!code || !Object.prototype.hasOwnProperty.call(feeMap, code)) return;
+        txUpdateSettingsRow_(tx, typeTable, found, { '年会費金額': normalizeAnnualFeeAmount_(feeMap[code], code) });
+      });
     }
-    batchUpsertSystemSettings_(ss, updates);
-    var scriptProperties = PropertiesService.getScriptProperties();
-    if (request.trainingFileFolderId != null) {
-      scriptProperties.setProperty('TRAINING_FILE_FOLDER_ID', String(request.trainingFileFolderId || '').trim());
+    if (updates.length) {
+      settingsTable = readSettingsTableForTx_(tx, 'T_システム設定');
+      txUpsertSystemSettings_(ss, tx, settingsTable, updates, nowIso);
     }
-    if (request.claimAttachmentFolderId != null) {
-      scriptProperties.setProperty('CLAIM_ATTACHMENT_FOLDER_ID', String(request.claimAttachmentFolderId || '').trim());
-    }
-    if (hasOwnSettingField_(request, 'defaultBusinessStaffLimit')) scriptProperties.setProperty(DEFAULT_BUSINESS_STAFF_LIMIT_KEY, String(Math.floor(next))); // backward compatibility
-    if (hasOwnSettingField_(request, 'trainingHistoryLookbackMonths')) scriptProperties.setProperty(TRAINING_HISTORY_LOOKBACK_MONTHS_KEY, String(Math.floor(lookback))); // backward compatibility
-  } finally {
-    lock.releaseLock();
+    return { saved: true };
+  });
+  if (outcome.result.dryRun) {
+    return { plannedSettingCount: outcome.result.plannedSettingCount, plannedMemberFeeCodeCount: outcome.result.plannedMemberFeeCodeCount };
   }
-  return getSystemSettings_();
+  // 書けた後・鍵の外: キャッシュの消去と Script Properties（以前は鍵の中で、書いた直後に置いていた）
+  if (request.memberTypeAnnualFees != null) invalidateMasterOptionsCache_();
+  if (updates.length) invalidateSettingsCache_(); // docs/330 §4.2: 書いた後に設定のキャッシュを捨てる
+  var scriptProperties = PropertiesService.getScriptProperties();
+  if (request.trainingFileFolderId != null) {
+    scriptProperties.setProperty('TRAINING_FILE_FOLDER_ID', String(request.trainingFileFolderId || '').trim());
+  }
+  if (request.claimAttachmentFolderId != null) {
+    scriptProperties.setProperty('CLAIM_ATTACHMENT_FOLDER_ID', String(request.claimAttachmentFolderId || '').trim());
+  }
+  if (hasOwnSettingField_(request, 'defaultBusinessStaffLimit')) scriptProperties.setProperty(DEFAULT_BUSINESS_STAFF_LIMIT_KEY, String(Math.floor(next))); // backward compatibility
+  if (hasOwnSettingField_(request, 'trainingHistoryLookbackMonths')) scriptProperties.setProperty(TRAINING_HISTORY_LOOKBACK_MONTHS_KEY, String(Math.floor(lookback))); // backward compatibility
+  // 応答の設定は、書く計画に使った表から作る（一括書き込みの後に SpreadsheetApp で読むと古い内容が返る・W2）
+  if (!settingsTable) return getSystemSettings_();
+  primeSystemSettingsMemo_(ss, settingsTable);
+  try {
+    return getSystemSettings_();
+  } finally {
+    endSystemSettingsMemo_();
+  }
 }
 
 // 2026-12-19 docs/340 段 2（所要時間）: 1 回の要求の中で T_システム設定 を何度も読まないための写し。
 // 使う側が beginSystemSettingsMemo_ で始め、endSystemSettingsMemo_ で終える（始めていなければ毎回読む・今まで通り）。
 // 設定を書く要求の中では始めない（書いた後に古い値を返さないため）
 var _systemSettingsMemo = null;
+function endSystemSettingsMemo_() { _systemSettingsMemo = null; }
 // 写しを作る（作っていなければ 1 回だけ読む）。first は同じキーの最初の行（getSystemSettingValue_ と同じ）、
 // last は最後の行（getSystemSettingMap_ と同じ）
 function systemSettingsMemoFor_(ss) {
@@ -3700,6 +3736,147 @@ function readMemberTypeMaster_(ss) {
 
 function getActiveMemberTypeCodes_(ss) {
   return readMemberTypeMaster_(ss).map(function(t) { return t.code; });
+}
+
+// ── 設定・権限・マスタ・名簿の書式の書き込み（2026-12-20・docs/340 §14・TRD §3.3 W1〜W8・データ・IF §15.11）──────────
+// 鍵の中で「読む → 確かめる → 書く計画 → 1 回の一括書き込み」。書く計画の関数（planFn(tx, ss)）は DB に直接書かない。
+// recorded が真のもの（行を足す・削除・複製）は操作ID 必須で、本体と操作記録を同じ 1 回で書く（runRecordedOperation_）。
+// 偽のもの（1 行の上書き保存・2 回書いても同じ）は記録を付けずに 1 回で書く（commitUnrecordedWrite_）。
+// キャッシュの消去・監査ログ・Script Properties は、ここが返った後（鍵の外）で呼ぶ側が行う（W5）。
+function runSettingsWrite_(payload, actionName, recorded, planFn) {
+  var operationId = recorded ? normalizeOperationId_(payload && payload.operationId) : '';
+  var actorId = recorded ? operationActorOf_(payload) : '';
+  var ss = getOrCreateDatabase_();
+  initializeSchemaIfNeeded_(ss); // 同じ鍵を取るので、鍵より前に呼ぶ
+  var lock = LockService.getScriptLock();
+  lock.waitLock(LOCK_WAIT_TIMEOUT_MS);
+  try {
+    if (recorded) {
+      return runRecordedOperation_({
+        ss: ss, operationId: operationId, actionName: actionName, boundary: APP_SECURITY_BOUNDARY, actorId: actorId,
+      }, function(tx) { return planFn(tx, ss); });
+    }
+    var tx = createSheetWriteTx_(ss);
+    var result = planFn(tx, ss) || {};
+    commitUnrecordedWrite_(tx);
+    return { result: result, alreadyApplied: false, operationId: '' };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+// 応答: 記録つきは結果の要約 + 書けた後の作用の結果 + operationId・alreadyApplied。記録なしは今の応答の形のまま
+function settingsWriteAnswer_(outcome, extra) {
+  var answer = Object.assign({}, outcome.result, extra || {});
+  if (outcome.operationId) {
+    answer.operationId = outcome.operationId;
+    answer.alreadyApplied = outcome.alreadyApplied;
+  }
+  return answer;
+}
+
+// 表を 1 回だけ読む（W8）。見出しを書く計画に渡し、行は { index（見出しの下の 0 始まり）, row（見出し → 値） } で返す。
+// 表が無い・見出しが無いときは確かめられないので止める（W1）
+function readSettingsTableForTx_(tx, tableName) {
+  var sheet = tx.ss.getSheetByName(tableName);
+  if (!sheet) throw new Error('表「' + tableName + '」がありません。管理者に連絡してください（データは変わっていません）。');
+  var lastRow = sheet.getLastRow();
+  var lastCol = sheet.getLastColumn();
+  if (lastCol < 1 || lastRow < 1) throw new Error('表「' + tableName + '」に見出しがありません。管理者に連絡してください（データは変わっていません）。');
+  var values = sheet.getRange(1, 1, lastRow, lastCol).getValues();
+  var headers = values[0].map(function(h) { return String(h == null ? '' : h); });
+  tx.headers[tableName] = headers.slice();
+  var rows = [];
+  for (var r = 1; r < values.length; r += 1) {
+    var obj = {};
+    for (var c = 0; c < headers.length; c += 1) obj[headers[c]] = values[r][c];
+    rows.push({ index: r - 1, row: obj });
+  }
+  return { name: tableName, headers: headers, rows: rows };
+}
+
+// 書く列が表に無ければ 1 セルも書かずに止め、要確認通知に出す（W1・W6）
+function assertSettingsColumns_(ss, table, names) {
+  var missing = [];
+  for (var i = 0; i < names.length; i += 1) if (table.headers.indexOf(names[i]) < 0) missing.push(names[i]);
+  if (!missing.length) return;
+  var message = '表「' + table.name + '」に列「' + missing.join('」「') + '」がありません。';
+  notifyMembershipChatSafely_(ss, 'ANOMALY', { '手続種別': '設定・権限・マスタの保存', '異常内容': message + ' 管理者がデータ構造を確認してください。' });
+  throw new Error(message + ' 管理者に連絡してください（データは変わっていません）。');
+}
+
+// 読んだ行の列を変える計画を積む（差分セルだけ）。表に無い列は書かない（必須の列は assertSettingsColumns_ で確かめる）。
+// 読んだ行（found.row）も書いた後の内容に合わせる（応答を書いた後に読み直さずに作るため・W2）
+function txUpdateSettingsRow_(tx, table, found, changes) {
+  var orig = table.headers.map(function(h) { return found.row[h] === undefined ? '' : found.row[h]; });
+  var next = orig.slice();
+  Object.keys(changes).forEach(function(key) {
+    var c = table.headers.indexOf(key);
+    if (c >= 0) { next[c] = changes[key]; found.row[key] = changes[key]; }
+  });
+  txUpdateRow_(tx, table.name, found.index + 2, orig, next);
+}
+
+// 行を足す計画を積み、読んだ表にも足す（応答を読み直さずに作るため）
+function txAppendSettingsRow_(tx, table, obj) {
+  txAppend_(tx, table.name, obj);
+  table.rows.push({ index: -1, row: obj });
+}
+
+// 設定（T_システム設定）の書く計画。キーの行があれば値・説明・更新日時を書き（同じキーが何行もあれば最後の行・batchUpsertSystemSettings_ と同じ）、
+// 無ければ行を足す。同じ要求の中で同じキーが 2 回来たら後のものにする（行を 2 つ足さない）
+function txUpsertSystemSettings_(ss, tx, table, updates, nowIso) {
+  if (!updates || !updates.length) return 0;
+  assertSettingsColumns_(ss, table, ['設定キー', '設定値']);
+  var byKey = {};
+  table.rows.forEach(function(found) {
+    var k = String(found.row['設定キー'] || '');
+    if (k) byKey[k] = found;
+  });
+  var appended = {};
+  var pending = {};
+  updates.forEach(function(u) { pending[u.key] = u; });
+  Object.keys(pending).forEach(function(key) {
+    var u = pending[key];
+    if (byKey[key] && byKey[key].index >= 0) {
+      txUpdateSettingsRow_(tx, table, byKey[key], { '設定値': u.value, '説明': u.description || '', '更新日時': nowIso });
+    } else if (!appended[key]) {
+      appended[key] = true;
+      txAppendSettingsRow_(tx, table, { '設定キー': key, '設定値': u.value, '説明': u.description || '', '更新日時': nowIso });
+    }
+  });
+  return Object.keys(pending).length;
+}
+
+// 書いた後の設定を、表を読み直さずに同じ実行の読み（getSystemSettingValue_・getSystemSettingMap_）へ渡す。
+// 一括書き込みの後の SpreadsheetApp は古い内容を返す（TRD §3.3 W2）ので、書く計画に使った表から写しを作る。終えたら endSystemSettingsMemo_
+function primeSystemSettingsMemo_(ss, table) {
+  var first = {};
+  var last = {};
+  table.rows.forEach(function(found) {
+    var k = String(found.row['設定キー'] || '');
+    if (!k) return;
+    var v = found.row['設定値'];
+    var text = (v === null || v === undefined) ? '' : String(v);
+    if (!Object.prototype.hasOwnProperty.call(first, k)) first[k] = text;
+    last[k] = text;
+  });
+  _systemSettingsMemo = { ssId: String(ss.getId()), first: first, last: last };
+}
+
+// 監査ログ（別のスプレッドシート・一括書き込みに入らない）は書けた後・鍵の外で書く。書けなければ要確認通知で知らせ、
+// 業務の書き込みは取り消さない（TRD §3.3 W2 の例外・docs/340 §9.3 E2）。書けたら true
+function appendSettingsAuditAfterCommit_(ss, entries, label) {
+  if (!entries || !entries.length) return true;
+  try {
+    appendAuditLogEntries_(entries);
+    return true;
+  } catch (e) {
+    Logger.log('[' + label + '] audit log failed: ' + (e && e.message ? e.message : e));
+    notifyMembershipChatSafely_(ss, 'ANOMALY', { '手続種別': '設定・権限・マスタの保存',
+      '異常内容': label + 'は保存しましたが、監査ログを書けませんでした。ログ用のスプレッドシートを確認してください。' });
+    return false;
+  }
 }
 // gas-src/05_core_drive.gs — Drive の共通部品（REST・公開用の共有ドライブ・機密側の確かめ）。
 // build はこのフォルダの .gs を名前順につなげてから 3 つの split を作る（scripts/lib/gas-source.mjs）。
@@ -4900,43 +5077,18 @@ function processApiRequest(action, payload) {
     // v295: 役員自己サービス（sessionToken 検証済み → payload.memberId 確定済み）
     // v296: 請求（役員のみ）
 
+    // 2026-12-20（docs/340 §11・データ・IF §15.8）: 会員・職員の管理の書き込みは操作ID 必須・1 回の一括書き込み。
+    // Chat の確定通知は関数の中で、書けた後・新しく書いたときだけ出す（同じ操作ID の 2 回目に出さない）
     if (action === 'updateMember') {
-      // v143: 管理者用 allowlist でサニタイズしてから委譲
-      var sanitizedMemberPayload = sanitizeAdminMemberPayload_(parsedPayload);
-      sanitizedMemberPayload.__adminSession = parsedPayload.__adminSession;
-      var adminUpdateResult = updateMember_(sanitizedMemberPayload);
-      notifyMembershipChatForMember_(getOrCreateDatabase_(), 'FINAL', sanitizedMemberPayload.id, {
-        '手続種別': '会員情報変更（管理者操作）',
-        '申請ID': '',
-        '変更内容': '管理画面から会員情報が更新されました。',
-        '異常内容': '',
-      });
-      return JSON.stringify({
-        success: true,
-        data: adminUpdateResult,
-      });
+      return JSON.stringify({ success: true, data: adminUpdateMember_(parsedPayload) });
     }
 
     if (action === 'withdrawMember') {
-      var adminWithdrawalResult = withdrawMember_(parsedPayload);
-      notifyMembershipChatForMember_(getOrCreateDatabase_(), 'FINAL', parsedPayload.memberId, {
-        '手続種別': '退会（管理者処理）',
-        '申請ID': '',
-        '変更内容': '管理画面から会員を退会処理しました。',
-        '異常内容': '',
-      });
-      return JSON.stringify({ success: true, data: adminWithdrawalResult });
+      return JSON.stringify({ success: true, data: withdrawMember_(parsedPayload) });
     }
 
     if (action === 'removeStaffFromOffice') {
-      var removeStaffResult = removeStaffFromOffice_(parsedPayload);
-      notifyMembershipChatForMember_(getOrCreateDatabase_(), 'FINAL', parsedPayload.memberId, {
-        '手続種別': '職員除籍（管理者操作）',
-        '申請ID': '',
-        '変更内容': '管理画面から職員を除籍しました。',
-        '異常内容': '',
-      });
-      return JSON.stringify({ success: true, data: removeStaffResult });
+      return JSON.stringify({ success: true, data: adminRemoveStaffFromOffice_(parsedPayload) });
     }
 
     if (action === 'getAdminPersonList') {
@@ -4965,15 +5117,7 @@ function processApiRequest(action, payload) {
     }
 
     if (action === 'updateStaff') {
-      var updateStaffResult = updateStaff_(parsedPayload);
-      // memberId は更新済み職員レコードから確定した値を使う。呼出しpayloadの任意項目に依存しない。
-      notifyMembershipChatForMember_(getOrCreateDatabase_(), 'FINAL', updateStaffResult.memberId, {
-        '手続種別': '職員情報変更（管理者操作）',
-        '申請ID': '',
-        '変更内容': '管理画面から職員情報が更新されました。',
-        '異常内容': '',
-      });
-      return JSON.stringify({ success: true, data: updateStaffResult });
+      return JSON.stringify({ success: true, data: adminUpdateStaff_(parsedPayload) });
     }
 
 
@@ -5608,22 +5752,11 @@ function adminUnlockMemberAccount_(payload) {
     var nowIso = new Date().toISOString();
 
     // ロック状態・失敗回数・解除予定日時をまとめて戻す。ログイン成功時と同じ処理を通す。
+    // （2 回しても結果が同じ上書きなので操作ID は当てない・docs/340 §11.4）
     clearLoginLockout_(authSheet, authRowInfo.rowNumber, columns);
     authSheet.getRange(authRowInfo.rowNumber, columns['更新日時'] + 1).setValue(nowIso);
     SpreadsheetApp.flush();
-
-    // 監査ログ（ログインIDは記録するが、パスワード等の秘密値は扱わない）
-    try {
-      appendAuditLogEntries_([{ operatorEmail: adminSession.loginId, operation: 'ACCOUNT_UNLOCK',
-        tableName: 'T_認証アカウント', recordId: authIdInput, fieldName: 'ログインロックの解除',
-        oldValue: 'ロック状態=' + wasLocked + ' / 失敗回数=' + failedBefore,
-        newValue: 'ロック状態=false / 失敗回数=0（パスワードは変更していない）' }]);
-    } catch (auditErr) {
-      try { Logger.log('[adminUnlockMemberAccount_] audit log failed: ' + auditErr.message); } catch (e) {}
-    }
-
-    clearAllDataCache_();
-    return {
+    var unlocked = {
       authId: authIdInput,
       loginId: String(row[columns['ログインID']] || ''),
       wasLocked: wasLocked,
@@ -5633,8 +5766,25 @@ function adminUnlockMemberAccount_(payload) {
   } finally {
     lock.releaseLock();
   }
+
+  // 2026-12-20（docs/340 §11.4・TRD §3.3 W5）: 監査ログとキャッシュの消去は鍵を手放してから（別のスプレッドシートを鍵の中で待たない）
+  // 監査ログ（ログインIDは記録するが、パスワード等の秘密値は扱わない）
+  try {
+    appendAuditLogEntries_([{ operatorEmail: adminSession.loginId, operation: 'ACCOUNT_UNLOCK',
+      tableName: 'T_認証アカウント', recordId: authIdInput, fieldName: 'ログインロックの解除',
+      oldValue: 'ロック状態=' + unlocked.wasLocked + ' / 失敗回数=' + unlocked.failedCountBefore,
+      newValue: 'ロック状態=false / 失敗回数=0（パスワードは変更していない）' }]);
+  } catch (auditErr) {
+    try { Logger.log('[adminUnlockMemberAccount_] audit log failed: ' + auditErr.message); } catch (e) {}
+  }
+  clearAllDataCache_();
+  return unlocked;
 }
 
+// 2026-12-20（docs/340 §11.4・TRD §3.3 W2・W5）: 鍵の中で読んで確かめ、ソルト・ハッシュ・更新日時・失敗回数・ロック状態を
+// 1 回の一括書き込みで書く（以前は鍵なしで 6 セルを 1 つずつ書き、途中で止まるとソルトとハッシュが食い違ってログインできなくなり得た）。
+// 操作ID は当てない: 記録すると照会で新しいパスワードを引き出せる形になるため、結果（パスワード）は残さない。
+// 2 回目は別の新しいパスワードで上書きするだけで、最後に表示したものが有効になる。監査ログは鍵を手放してから（値は記録しない）
 function adminResetMemberPassword_(payload) {
   var adminSession = checkAdminBySession_();
   if (!adminSession) {
@@ -5646,51 +5796,72 @@ function adminResetMemberPassword_(payload) {
   }
 
   var ss = getOrCreateDatabase_();
-  var authSheet = ss.getSheetByName('T_認証アカウント');
-  if (!authSheet) {
-    throw new Error('認証アカウントテーブルが見つかりません。');
+  var authId;
+  var targetLoginId;
+  var newPassword;
+  var nowIso;
+  var lock = LockService.getScriptLock();
+  lock.waitLock(LOCK_WAIT_TIMEOUT_MS);
+  try {
+    var authSheet = ss.getSheetByName('T_認証アカウント');
+    if (!authSheet) {
+      throw new Error('認証アカウントテーブルが見つかりません。');
+    }
+
+    var authRowInfo = findRowByColumnValue_(authSheet, '認証ID', authIdInput);
+    if (!authRowInfo) {
+      throw new Error('指定された認証IDのアカウントが見つかりません。');
+    }
+    var columns = authRowInfo.columns;
+    requireColumns_(columns, [
+      '認証ID',
+      'ログインID',
+      '認証方式',
+      'パスワードハッシュ',
+      'パスワードソルト',
+      'パスワード更新日時',
+      'ログイン失敗回数',
+      'ロック状態',
+      '更新日時',
+      '削除フラグ',
+    ]);
+    var row = authRowInfo.row;
+    if (toBoolean_(row[columns['削除フラグ']])) {
+      throw new Error('削除済みの認証アカウントはリセットできません。');
+    }
+    if (String(row[columns['認証方式']] || '') !== 'PASSWORD') {
+      throw new Error('パスワード認証以外のアカウントはリセットできません。');
+    }
+    authId = row[columns['認証ID']];
+    targetLoginId = String(row[columns['ログインID']] || '');
+
+    newPassword = generateCredentialTempPassword_();
+    var newSalt = generateSalt_();
+    var newHash = hashPasswordCurrent_(newPassword, newSalt);
+    nowIso = new Date().toISOString();
+
+    var nextRow = row.slice();
+    nextRow[columns['パスワードソルト']] = newSalt;
+    nextRow[columns['パスワードハッシュ']] = newHash;
+    nextRow[columns['パスワード更新日時']] = nowIso;
+    nextRow[columns['ログイン失敗回数']] = 0;
+    nextRow[columns['ロック状態']] = false;
+    nextRow[columns['更新日時']] = nowIso;
+    var tx = createSheetWriteTx_(ss);
+    txUpdateRow_(tx, 'T_認証アカウント', authRowInfo.rowNumber, row, nextRow);
+    var commit = txCommit_(tx);
+    if (commit.status === 'NOT_APPLIED') {
+      throw new Error('反映できませんでした。パスワードは変わっていません。時間をおいて、もう一度お試しください。');
+    }
+    if (commit.status !== 'APPLIED') {
+      // 新しいパスワードが有効になったか分からないので、表示しない。再発行し直せば最後に表示したものが有効になる
+      throw new Error('パスワードを変えられたかを確認できませんでした。新しいパスワードはお知らせできません。もう一度パスワードを再発行してください。');
+    }
+  } finally {
+    lock.releaseLock();
   }
 
-  var authRowInfo = findRowByColumnValue_(authSheet, '認証ID', authIdInput);
-  if (!authRowInfo) {
-    throw new Error('指定された認証IDのアカウントが見つかりません。');
-  }
-  var columns = authRowInfo.columns;
-  requireColumns_(columns, [
-    '認証ID',
-    'ログインID',
-    '認証方式',
-    'パスワードハッシュ',
-    'パスワードソルト',
-    'パスワード更新日時',
-    'ログイン失敗回数',
-    'ロック状態',
-    '更新日時',
-    '削除フラグ',
-  ]);
-  var row = authRowInfo.row;
-  if (toBoolean_(row[columns['削除フラグ']])) {
-    throw new Error('削除済みの認証アカウントはリセットできません。');
-  }
-  if (String(row[columns['認証方式']] || '') !== 'PASSWORD') {
-    throw new Error('パスワード認証以外のアカウントはリセットできません。');
-  }
-  var authId = row[columns['認証ID']];
-  var targetLoginId = String(row[columns['ログインID']] || '');
-
-  var newPassword = generateCredentialTempPassword_();
-  var newSalt = generateSalt_();
-  var newHash = hashPasswordCurrent_(newPassword, newSalt);
-  var nowIso = new Date().toISOString();
-
-  authSheet.getRange(authRowInfo.rowNumber, columns['パスワードソルト'] + 1).setValue(newSalt);
-  authSheet.getRange(authRowInfo.rowNumber, columns['パスワードハッシュ'] + 1).setValue(newHash);
-  authSheet.getRange(authRowInfo.rowNumber, columns['パスワード更新日時'] + 1).setValue(nowIso);
-  authSheet.getRange(authRowInfo.rowNumber, columns['ログイン失敗回数'] + 1).setValue(0);
-  authSheet.getRange(authRowInfo.rowNumber, columns['ロック状態'] + 1).setValue(false);
-  authSheet.getRange(authRowInfo.rowNumber, columns['更新日時'] + 1).setValue(nowIso);
-
-  // 監査ログ（T_監査ログ）— 平文・ハッシュとも記録しない（AGENTS §0）
+  // 監査ログ（T_監査ログ）— 平文・ハッシュとも記録しない（AGENTS §0）。鍵を手放してから書く
   try {
     // 実行者は loginId（adminSession に email は無い。以前は空欄で記録されていた）
     appendAuditLogEntries_([{ operatorEmail: adminSession.loginId, operation: 'PASSWORD_RESET',
@@ -5874,21 +6045,11 @@ function adminIssueMemberCredential_(payload) {
     var newPassword = generateCredentialTempPassword_();
     var authId = Utilities.getUuid();
     var nowIso = new Date().toISOString();
+    // 1 行の追加。2 回目は上の重複の確認で断る（操作ID は当てない・docs/340 §11.4）
     appendRowsByHeaders_(ss, 'T_認証アカウント', [
       createPasswordAuthRow_(authId, loginId, roleCode, memberId, staffId || '', newPassword, nowIso),
     ]);
-
-    // 監査ログ（値は記録しない）
-    try {
-      // 実行者は loginId（adminSession に email は無い。以前は空欄で記録されていた）
-      appendAuditLogEntries_([{ operatorEmail: adminSession.loginId, operation: 'CREDENTIAL_ISSUE',
-        tableName: 'T_認証アカウント', recordId: authId, fieldName: '認証アカウント発行',
-        oldValue: '(なし)', newValue: '(ログインID発番・新パスワード発行・値は非記録)' }]);
-    } catch (auditErr) {
-      try { Logger.log('[adminIssueMemberCredential_] audit log failed: ' + auditErr.message); } catch (e) {}
-    }
-
-    return {
+    var issued = {
       authId: authId,
       loginId: loginId,
       newPassword: newPassword,
@@ -5898,6 +6059,17 @@ function adminIssueMemberCredential_(payload) {
   } finally {
     lock.releaseLock();
   }
+
+  // 2026-12-20（docs/340 §11.4・TRD §3.3 W5）: 監査ログは鍵を手放してから（値は記録しない）
+  try {
+    // 実行者は loginId（adminSession に email は無い。以前は空欄で記録されていた）
+    appendAuditLogEntries_([{ operatorEmail: adminSession.loginId, operation: 'CREDENTIAL_ISSUE',
+      tableName: 'T_認証アカウント', recordId: issued.authId, fieldName: '認証アカウント発行',
+      oldValue: '(なし)', newValue: '(ログインID発番・新パスワード発行・値は非記録)' }]);
+  } catch (auditErr) {
+    try { Logger.log('[adminIssueMemberCredential_] audit log failed: ' + auditErr.message); } catch (e) {}
+  }
+  return issued;
 }
 
 var PASSWORD_RESET_CODE_TTL_SECONDS = 30 * 60;
@@ -6771,11 +6943,11 @@ function getAdminPermissionData_(callerSession) {
   };
 }
 
+// 2026-12-20 docs/340 §14: 鍵の中で読む → 確かめる → 1 回の一括書き込み（W1・W2・W7）。ホワイトリストは 1 回だけ読む（W8）。
+// 新規（ID なし・サーバーが採番して行を足す）は操作ID 必須。ID を指定した保存は、2 回届いても同じ行を同じ内容にするので対象外（データ・IF §15.11）。
+// 権限の解決キャッシュの消去は書けた後・鍵の外（W5）
 function saveAdminPermission_(payload) {
   if (!payload) throw new Error('権限データが空です。');
-
-  var ss = getOrCreateDatabase_();
-  initializeSchemaIfNeeded_(ss);
 
   // 呼出元セッション情報
   var callerSession = payload.__adminSession || null;
@@ -6789,167 +6961,160 @@ function saveAdminPermission_(payload) {
 
   var linkedAuthId = String(payload.linkedAuthId || '').trim();
   if (!linkedAuthId) throw new Error('紐付け認証IDは必須です。');
-
-  // 権限コード検証
-  var permissionLevel = String(payload.permissionLevel || 'ADMIN').trim();
-  if (!isKnownMasterCode_(ss, 'M_管理者権限', permissionLevel)) {
-    throw new Error('無効な権限コードです: ' + permissionLevel);
-  }
-
-  // docs/246 Phase 2-A: roleId が指定されていれば validate（後方互換: 未指定なら legacy code から導出）
-  var assignedRoleId = String(payload.roleId || '').trim();
-  if (assignedRoleId) {
-    var role = getRoleByIdCached_(ss, assignedRoleId);
-    if (!role) throw new Error('無効な roleId です: ' + assignedRoleId);
-  } else {
-    // legacy permissionLevel から initial role id へ自動マップ（ある場合のみ）
-    assignedRoleId = LEGACY_CODE_TO_INITIAL_ROLE_ID[permissionLevel] || '';
-  }
-
-  var authSheet = ss.getSheetByName('T_認証アカウント');
-  if (!authSheet) throw new Error('T_認証アカウント シートが見つかりません。');
-  var linkedAuth = findRowByColumnValue_(authSheet, '認証ID', linkedAuthId);
-  if (!linkedAuth || toBoolean_(linkedAuth.row[linkedAuth.columns['削除フラグ']])) {
-    throw new Error('紐付け認証ID が見つかりません。');
-  }
-  if (!toBoolean_(linkedAuth.row[linkedAuth.columns['アカウント有効フラグ']])) {
-    throw new Error('紐付け先の認証アカウントが無効です。');
-  }
-
-  var linkedMemberId = String(linkedAuth.row[linkedAuth.columns['会員ID']] || '').trim();
-  if (!linkedMemberId) throw new Error('紐付け先の認証アカウントに会員IDがありません。');
-
-  var sheet = ss.getSheetByName('T_管理者Googleホワイトリスト');
-  if (!sheet) throw new Error('T_管理者Googleホワイトリスト シートが見つかりません。');
   var id = String(payload.id || '').trim();
-  var existing = id ? findRowByColumnValue_(sheet, 'ホワイトリストID', id) : null;
+  var permissionLevel = String(payload.permissionLevel || 'ADMIN').trim();
 
-  var rows = getRowsAsObjects_(ss, 'T_管理者Googleホワイトリスト').filter(function(row) {
-    return !toBoolean_(row['削除フラグ']);
-  });
-
-  // メール重複チェック
-  for (var i = 0; i < rows.length; i += 1) {
-    var rowId = String(rows[i]['ホワイトリストID'] || '');
-    var rowEmail = String(rows[i]['Googleメール'] || '').trim().toLowerCase();
-    if (rowEmail && rowEmail === normalizedEmail && rowId !== id) {
-      throw new Error('同じ Googleメールアドレスは既に登録されています。');
+  var outcome = runSettingsWrite_(payload, 'saveAdminPermission', !id, function(tx, ss) {
+    // 権限コード検証
+    if (!isKnownMasterCode_(ss, 'M_管理者権限', permissionLevel)) {
+      throw new Error('無効な権限コードです: ' + permissionLevel);
     }
-  }
 
-  // 権限制約チェック
-  if (existing) {
-    var existingPerm = String(existing.row[existing.columns['権限コード']] || '') || 'ADMIN';
-    // ADMIN は MASTER レコードを編集できない
-    if (callerPerm === 'ADMIN' && existingPerm === 'MASTER') {
-      throw new Error('管理者権限ではマスター権限のレコードを編集できません。');
+    // docs/246 Phase 2-A: roleId が指定されていれば validate（後方互換: 未指定なら legacy code から導出）
+    var assignedRoleId = String(payload.roleId || '').trim();
+    if (assignedRoleId) {
+      var role = getRoleByIdCached_(ss, assignedRoleId);
+      if (!role) throw new Error('無効な roleId です: ' + assignedRoleId);
+    } else {
+      // legacy permissionLevel から initial role id へ自動マップ（ある場合のみ）
+      assignedRoleId = LEGACY_CODE_TO_INITIAL_ROLE_ID[permissionLevel] || '';
     }
-    // ADMIN は自分の権限を変更できない
-    var existingEmail = String(existing.row[existing.columns['Googleメール']] || '').toLowerCase();
-    if (callerPerm === 'ADMIN' && callerEmail === existingEmail && permissionLevel !== existingPerm) {
-      throw new Error('管理者権限では自分の権限レベルを変更できません。');
-    }
-  }
 
-  // 最後のマスター保護
-  if (existing) {
-    var existingPermForMaster = String(existing.row[existing.columns['権限コード']] || '') || 'ADMIN';
-    if (existingPermForMaster === 'MASTER' && permissionLevel !== 'MASTER') {
-      var masterCount = 0;
-      for (var m = 0; m < rows.length; m += 1) {
-        if (String(rows[m]['権限コード'] || '') === 'MASTER' && toBoolean_(rows[m]['有効フラグ'])) {
-          masterCount += 1;
+    var authSheet = ss.getSheetByName('T_認証アカウント');
+    if (!authSheet) throw new Error('T_認証アカウント シートが見つかりません。');
+    var linkedAuth = findRowByColumnValue_(authSheet, '認証ID', linkedAuthId);
+    if (!linkedAuth || toBoolean_(linkedAuth.row[linkedAuth.columns['削除フラグ']])) {
+      throw new Error('紐付け認証ID が見つかりません。');
+    }
+    if (!toBoolean_(linkedAuth.row[linkedAuth.columns['アカウント有効フラグ']])) {
+      throw new Error('紐付け先の認証アカウントが無効です。');
+    }
+
+    var linkedMemberId = String(linkedAuth.row[linkedAuth.columns['会員ID']] || '').trim();
+    if (!linkedMemberId) throw new Error('紐付け先の認証アカウントに会員IDがありません。');
+
+    if (!ss.getSheetByName('T_管理者Googleホワイトリスト')) throw new Error('T_管理者Googleホワイトリスト シートが見つかりません。');
+    var table = readSettingsTableForTx_(tx, 'T_管理者Googleホワイトリスト');
+    assertSettingsColumns_(ss, table, ['ホワイトリストID', 'Googleメール', '権限コード', '有効フラグ', '削除フラグ', '更新日時']);
+    var existing = null;
+    var duplicates = 0;
+    if (id) {
+      table.rows.forEach(function(found) {
+        if (String(found.row['ホワイトリストID'] || '') !== id) return;
+        duplicates += 1;
+        if (!existing) existing = found;
+      });
+    }
+    if (duplicates > 1) {
+      throw new Error('同じホワイトリストID の行が ' + duplicates + ' 行あるため、保存できません。管理者に連絡してください（データは変わっていません）。');
+    }
+    var rows = table.rows.filter(function(found) { return !toBoolean_(found.row['削除フラグ']); });
+
+    // メール重複チェック
+    for (var i = 0; i < rows.length; i += 1) {
+      var rowId = String(rows[i].row['ホワイトリストID'] || '');
+      var rowEmail = String(rows[i].row['Googleメール'] || '').trim().toLowerCase();
+      if (rowEmail && rowEmail === normalizedEmail && rowId !== id) {
+        throw new Error('同じ Googleメールアドレスは既に登録されています。');
+      }
+    }
+
+    // 権限制約チェック
+    if (existing) {
+      var existingPerm = String(existing.row['権限コード'] || '') || 'ADMIN';
+      // ADMIN は MASTER レコードを編集できない
+      if (callerPerm === 'ADMIN' && existingPerm === 'MASTER') {
+        throw new Error('管理者権限ではマスター権限のレコードを編集できません。');
+      }
+      // ADMIN は自分の権限を変更できない
+      var existingEmail = String(existing.row['Googleメール'] || '').toLowerCase();
+      if (callerPerm === 'ADMIN' && callerEmail === existingEmail && permissionLevel !== existingPerm) {
+        throw new Error('管理者権限では自分の権限レベルを変更できません。');
+      }
+      // 最後のマスター保護
+      if (existingPerm === 'MASTER' && permissionLevel !== 'MASTER') {
+        var masterCount = 0;
+        for (var m = 0; m < rows.length; m += 1) {
+          if (String(rows[m].row['権限コード'] || '') === 'MASTER' && toBoolean_(rows[m].row['有効フラグ'])) {
+            masterCount += 1;
+          }
+        }
+        if (masterCount <= 1) {
+          throw new Error('最後のマスター権限者の権限を変更することはできません。');
         }
       }
-      if (masterCount <= 1) {
-        throw new Error('最後のマスター権限者の権限を変更することはできません。');
-      }
     }
-  }
 
-  var nowIso = new Date().toISOString();
-  var nextRow = {
-    ホワイトリストID: id || ('WL-' + Utilities.getUuid().slice(0, 8)),
-    Googleメール: normalizedEmail,
-    紐付け認証ID: linkedAuthId,
-    紐付け会員ID: linkedMemberId,
-    権限コード: permissionLevel, // 後方互換のため保持（rollback 用）
-    ロールID: assignedRoleId,    // docs/246 Phase 2-A: authoritative
-    有効フラグ: payload.enabled !== false,
-    変更者メール: callerEmail,
-    変更日時: nowIso,
-    作成日時: existing ? String(existing.row[existing.columns['作成日時']] || nowIso) : nowIso,
-    更新日時: nowIso,
-    削除フラグ: false,
-  };
+    var nowIso = new Date().toISOString();
+    var nextRow = {
+      ホワイトリストID: id || ('WL-' + Utilities.getUuid().slice(0, 8)),
+      Googleメール: normalizedEmail,
+      紐付け認証ID: linkedAuthId,
+      紐付け会員ID: linkedMemberId,
+      権限コード: permissionLevel, // 後方互換のため保持（rollback 用）
+      ロールID: assignedRoleId,    // docs/246 Phase 2-A: authoritative
+      有効フラグ: payload.enabled !== false,
+      変更者メール: callerEmail,
+      変更日時: nowIso,
+      作成日時: existing ? String(existing.row['作成日時'] || nowIso) : nowIso,
+      更新日時: nowIso,
+      削除フラグ: false,
+    };
+    if (existing) txUpdateSettingsRow_(tx, table, existing, nextRow);
+    else txAppendSettingsRow_(tx, table, nextRow);
+    // 記録にはメールを入れない（データ・IF §15.4）
+    return { saved: true, id: nextRow['ホワイトリストID'] };
+  });
 
-  if (existing) {
-    var headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
-    var updatedRow = existing.row.slice();
-    for (var h = 0; h < headers.length; h += 1) {
-      if (Object.prototype.hasOwnProperty.call(nextRow, headers[h])) {
-        updatedRow[h] = nextRow[headers[h]];
-      }
-    }
-    sheet.getRange(existing.rowNumber, 1, 1, updatedRow.length).setValues([updatedRow]);
-  } else {
-    appendRowsByHeaders_(ss, 'T_管理者Googleホワイトリスト', [nextRow]);
-  }
-
-  // ホワイトリスト変更時は権限解決キャッシュを両方無効化する
-  clearAdminPermissionCaches_();
-  return { saved: true, id: nextRow['ホワイトリストID'] };
+  // ホワイトリスト変更時は権限解決キャッシュを両方無効化する（書けた後・鍵の外。同じ操作ID の 2 回目は書いていないので消さない）
+  if (!outcome.alreadyApplied) clearAdminPermissionCaches_();
+  return settingsWriteAnswer_(outcome);
 }
 
+// 2026-12-20 docs/340 §14: 削除は状態を進めるので操作ID 必須（データ・IF §15.11）。最後のマスターの確かめと書き込みを同じ鍵の中で行う
+// （以前は鍵が無く、2 人が別のマスターを同時に消すと 0 人になりえた）。ホワイトリストは 1 回だけ読む（W8）
 function deleteAdminPermission_(payload) {
   var id = String(payload && payload.id || '').trim();
   if (!id) throw new Error('ホワイトリストID が未指定です。');
 
-  var ss = getOrCreateDatabase_();
-  initializeSchemaIfNeeded_(ss);
-  var sheet = ss.getSheetByName('T_管理者Googleホワイトリスト');
-  if (!sheet) throw new Error('T_管理者Googleホワイトリスト シートが見つかりません。');
-  var found = findRowByColumnValue_(sheet, 'ホワイトリストID', id);
-  if (!found) throw new Error('削除対象の管理者権限が見つかりません。');
-
-  // 最後のマスター保護
-  var targetPerm = String(found.row[found.columns['権限コード']] || '') || 'ADMIN';
-  if (targetPerm === 'MASTER') {
-    var allRows = getRowsAsObjects_(ss, 'T_管理者Googleホワイトリスト').filter(function(r) {
-      return !toBoolean_(r['削除フラグ']) && toBoolean_(r['有効フラグ']);
-    });
-    var masterCount = 0;
-    for (var i = 0; i < allRows.length; i += 1) {
-      if (String(allRows[i]['権限コード'] || '') === 'MASTER') masterCount += 1;
-    }
-    if (masterCount <= 1) {
-      throw new Error('最後のマスター権限者を削除することはできません。');
-    }
-  }
-
   // 呼出元セッション情報で変更ログを記録
   var callerSession = payload.__adminSession || null;
   var callerEmail = callerSession ? String(callerSession.loginId || '') : String(Session.getActiveUser().getEmail() || '').toLowerCase();
-  var nowIso = new Date().toISOString();
 
-  var row = found.row.slice();
-  row[found.columns['有効フラグ']] = false;
-  row[found.columns['更新日時']] = nowIso;
-  row[found.columns['削除フラグ']] = true;
-  if (found.columns['変更者メール'] != null) row[found.columns['変更者メール']] = callerEmail;
-  if (found.columns['変更日時'] != null) row[found.columns['変更日時']] = nowIso;
-  sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
-  // ホワイトリスト変更時は権限解決キャッシュを両方無効化する
-  clearAdminPermissionCaches_();
-  return { deleted: true, id: id };
+  var outcome = runSettingsWrite_(payload, 'deleteAdminPermission', true, function(tx, ss) {
+    if (!ss.getSheetByName('T_管理者Googleホワイトリスト')) throw new Error('T_管理者Googleホワイトリスト シートが見つかりません。');
+    var table = readSettingsTableForTx_(tx, 'T_管理者Googleホワイトリスト');
+    assertSettingsColumns_(ss, table, ['ホワイトリストID', '権限コード', '有効フラグ', '削除フラグ', '更新日時']);
+    var found = null;
+    for (var f = 0; f < table.rows.length; f += 1) {
+      if (String(table.rows[f].row['ホワイトリストID'] || '') === id) { found = table.rows[f]; break; }
+    }
+    if (!found) throw new Error('削除対象の管理者権限が見つかりません。');
+
+    // 最後のマスター保護
+    var targetPerm = String(found.row['権限コード'] || '') || 'ADMIN';
+    if (targetPerm === 'MASTER') {
+      var masterCount = 0;
+      for (var i = 0; i < table.rows.length; i += 1) {
+        var r = table.rows[i].row;
+        if (!toBoolean_(r['削除フラグ']) && toBoolean_(r['有効フラグ']) && String(r['権限コード'] || '') === 'MASTER') masterCount += 1;
+      }
+      if (masterCount <= 1) {
+        throw new Error('最後のマスター権限者を削除することはできません。');
+      }
+    }
+
+    var nowIso = new Date().toISOString();
+    txUpdateSettingsRow_(tx, table, found, { '有効フラグ': false, '更新日時': nowIso, '削除フラグ': true, '変更者メール': callerEmail, '変更日時': nowIso });
+    return { deleted: true, id: id };
+  });
+  // ホワイトリスト変更時は権限解決キャッシュを両方無効化する（書けた後・鍵の外）
+  if (!outcome.alreadyApplied) clearAdminPermissionCaches_();
+  return settingsWriteAnswer_(outcome);
 }
 
 // ─── docs/246 Phase 2-A: ロール CRUD ─────────────────────────────────
 
-/**
- * T_監査ログ にロール CRUD を追記する。
- * appendAdminAuditLog_ は T_会員 専用なので別関数とする。
- */
 // 監査ログ（T_監査ログ）への書き込みの唯一の出口。まとめて 1 回で書く。
 // entries: [{ operatorEmail, operation, tableName, recordId, fieldName, oldValue, newValue }]
 // 監査ログのシートが無い（スキーマ未整備）ときは何もしない。
@@ -6965,14 +7130,6 @@ function appendAuditLogEntries_(entries) {
   });
   sheet.getRange(sheet.getLastRow() + 1, 1, rows.length, rows[0].length).setValues(rows);
   return rows.length;
-}
-
-function appendRoleAuditLog_(adminEmail, roleId, op, fieldName, oldValue, newValue) {
-  try {
-    // op: 'ROLE_CREATE' / 'ROLE_UPDATE' / 'ROLE_DELETE' / 'ROLE_DUPLICATE'
-    appendAuditLogEntries_([{ operatorEmail: adminEmail, operation: op, tableName: 'T_権限ロール',
-      recordId: roleId, fieldName: fieldName, oldValue: oldValue, newValue: newValue }]);
-  } catch (e) { /* schema 未整備時は silent skip */ }
 }
 
 /**
@@ -7045,136 +7202,171 @@ function requireMasterForRoleWrite_(payload) {
   return String(session.loginId || '');
 }
 
-function saveRole_(payload) {
-  var callerEmail = requireMasterForRoleWrite_(payload);
-  var ss = getOrCreateDatabase_();
-  initializeSchemaIfNeeded_(ss);
-  var sheet = ss.getSheetByName('T_権限ロール');
-  if (!sheet) throw new Error('T_権限ロール シートが見つかりません。');
+// ロールの監査ログの 1 件（T_監査ログ・op: ROLE_CREATE / ROLE_UPDATE / ROLE_DELETE / ROLE_DUPLICATE）
+function roleAuditEntry_(adminEmail, roleId, op, fieldName, oldValue, newValue) {
+  return { operatorEmail: adminEmail, operation: op, tableName: 'T_権限ロール',
+    recordId: roleId, fieldName: fieldName, oldValue: oldValue, newValue: newValue };
+}
 
+// ロールの作成・更新の書く計画（saveRole_ と duplicateRole_ が共有する・DB に直接書かない）。
+// 返すもの: { result: 応答と記録の要約, audit: 書けた後に書く監査ログ }
+function planRoleSave_(tx, ss, table, payload, callerEmail) {
   var existingRoleId = String((payload && payload.roleId) || '').trim();
   var isUpdate = !!existingRoleId;
   var v = validateRolePayload_(payload, isUpdate);
+  assertSettingsColumns_(ss, table, ['ロールID', 'ロール名', '説明', '許可メニューJSON', '研修編集スコープ', '組込フラグ', '表示順', '更新日時', '削除フラグ']);
+  var live = table.rows.filter(function(found) { return !toBoolean_(found.row['削除フラグ']); });
 
   // ロール名重複チェック（自分以外）
-  var existingRows = getRowsAsObjects_(ss, 'T_権限ロール').filter(function(r) { return !toBoolean_(r['削除フラグ']); });
-  for (var i = 0; i < existingRows.length; i += 1) {
-    if (String(existingRows[i]['ロール名'] || '').trim() === v.roleName && String(existingRows[i]['ロールID'] || '') !== existingRoleId) {
+  for (var i = 0; i < live.length; i += 1) {
+    if (String(live[i].row['ロール名'] || '').trim() === v.roleName && String(live[i].row['ロールID'] || '') !== existingRoleId) {
       throw new Error('同名のロールが既に存在します: ' + v.roleName);
     }
   }
 
   var nowIso = new Date().toISOString();
   if (isUpdate) {
-    var found = findRowByColumnValue_(sheet, 'ロールID', existingRoleId);
+    var found = null;
+    for (var f = 0; f < table.rows.length; f += 1) {
+      if (String(table.rows[f].row['ロールID'] || '') === existingRoleId) { found = table.rows[f]; break; }
+    }
     if (!found) throw new Error('編集対象のロールが見つかりません: ' + existingRoleId);
-    if (toBoolean_(found.row[found.columns['組込フラグ']])) {
+    if (toBoolean_(found.row['組込フラグ'])) {
       throw new Error('組込ロール（MASTER）は編集できません。');
     }
-    var row = found.row.slice();
-    var oldName = String(row[found.columns['ロール名']] || '');
-    var oldDesc = String(row[found.columns['説明']] || '');
-    var oldMenus = String(row[found.columns['許可メニューJSON']] || '');
-    var oldScope = String(row[found.columns['研修編集スコープ']] || '');
-    row[found.columns['ロール名']] = v.roleName;
-    row[found.columns['説明']] = v.description;
-    row[found.columns['許可メニューJSON']] = JSON.stringify(v.allowedMenus);
-    row[found.columns['研修編集スコープ']] = v.trainingEditScope;
-    row[found.columns['更新日時']] = nowIso;
-    sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
-    // 監査
-    if (oldName !== v.roleName) appendRoleAuditLog_(callerEmail, existingRoleId, 'ROLE_UPDATE', 'ロール名', oldName, v.roleName);
-    if (oldDesc !== v.description) appendRoleAuditLog_(callerEmail, existingRoleId, 'ROLE_UPDATE', '説明', oldDesc, v.description);
-    if (oldMenus !== JSON.stringify(v.allowedMenus)) appendRoleAuditLog_(callerEmail, existingRoleId, 'ROLE_UPDATE', '許可メニューJSON', oldMenus, JSON.stringify(v.allowedMenus));
-    if (oldScope !== v.trainingEditScope) appendRoleAuditLog_(callerEmail, existingRoleId, 'ROLE_UPDATE', '研修編集スコープ', oldScope, v.trainingEditScope);
-    clearAdminPermissionCaches_();
-    return { saved: true, roleId: existingRoleId, isNew: false };
-  } else {
-    // 新規作成
-    var newRoleId = 'role-' + Utilities.getUuid().slice(0, 8) + '-custom';
-    var maxSort = 0;
-    for (var s = 0; s < existingRows.length; s += 1) {
-      var so = Number(existingRows[s]['表示順'] || 0);
-      if (so > maxSort) maxSort = so;
-    }
-    appendRowsByHeaders_(ss, 'T_権限ロール', [{
-      'ロールID': newRoleId,
-      'ロール名': v.roleName,
-      '説明': v.description,
-      '許可メニューJSON': JSON.stringify(v.allowedMenus),
-      '研修編集スコープ': v.trainingEditScope,
-      '組込フラグ': false,
-      'マスターフラグ': false,
-      '表示順': maxSort + 10,
-      '作成日時': nowIso,
-      '更新日時': nowIso,
-      '削除フラグ': false,
-    }]);
-    appendRoleAuditLog_(callerEmail, newRoleId, 'ROLE_CREATE', '新規ロール', '', v.roleName);
-    clearAdminPermissionCaches_();
-    return { saved: true, roleId: newRoleId, isNew: true };
+    var oldName = String(found.row['ロール名'] || '');
+    var oldDesc = String(found.row['説明'] || '');
+    var oldMenus = String(found.row['許可メニューJSON'] || '');
+    var oldScope = String(found.row['研修編集スコープ'] || '');
+    var newMenus = JSON.stringify(v.allowedMenus);
+    txUpdateSettingsRow_(tx, table, found, {
+      'ロール名': v.roleName, '説明': v.description, '許可メニューJSON': newMenus, '研修編集スコープ': v.trainingEditScope, '更新日時': nowIso,
+    });
+    var audit = [];
+    if (oldName !== v.roleName) audit.push(roleAuditEntry_(callerEmail, existingRoleId, 'ROLE_UPDATE', 'ロール名', oldName, v.roleName));
+    if (oldDesc !== v.description) audit.push(roleAuditEntry_(callerEmail, existingRoleId, 'ROLE_UPDATE', '説明', oldDesc, v.description));
+    if (oldMenus !== newMenus) audit.push(roleAuditEntry_(callerEmail, existingRoleId, 'ROLE_UPDATE', '許可メニューJSON', oldMenus, newMenus));
+    if (oldScope !== v.trainingEditScope) audit.push(roleAuditEntry_(callerEmail, existingRoleId, 'ROLE_UPDATE', '研修編集スコープ', oldScope, v.trainingEditScope));
+    return { result: { saved: true, roleId: existingRoleId, isNew: false }, audit: audit };
   }
+  // 新規作成
+  var newRoleId = 'role-' + Utilities.getUuid().slice(0, 8) + '-custom';
+  var maxSort = 0;
+  for (var s = 0; s < live.length; s += 1) {
+    var so = Number(live[s].row['表示順'] || 0);
+    if (so > maxSort) maxSort = so;
+  }
+  txAppendSettingsRow_(tx, table, {
+    'ロールID': newRoleId,
+    'ロール名': v.roleName,
+    '説明': v.description,
+    '許可メニューJSON': JSON.stringify(v.allowedMenus),
+    '研修編集スコープ': v.trainingEditScope,
+    '組込フラグ': false,
+    'マスターフラグ': false,
+    '表示順': maxSort + 10,
+    '作成日時': nowIso,
+    '更新日時': nowIso,
+    '削除フラグ': false,
+  });
+  return { result: { saved: true, roleId: newRoleId, isNew: true }, audit: [roleAuditEntry_(callerEmail, newRoleId, 'ROLE_CREATE', '新規ロール', '', v.roleName)] };
 }
 
+// 2026-12-20 docs/340 §14: 鍵の中で読む → 確かめる → 1 回の一括書き込み。T_権限ロール は 1 回だけ読む（W8）。
+// 新規（行を足す）は操作ID 必須、更新は 1 行の上書きなので対象外（データ・IF §15.11）。
+// 監査ログ・キャッシュの消去は書けた後・鍵の外（W5・TRD §3.3 W2 の例外）。監査ログを書けなければ auditLogFailed: true
+function saveRole_(payload) {
+  var callerEmail = requireMasterForRoleWrite_(payload);
+  var isUpdate = !!String((payload && payload.roleId) || '').trim();
+  validateRolePayload_(payload, isUpdate); // 入力の形は鍵を取る前に確かめる
+  var audit = [];
+  var outcome = runSettingsWrite_(payload, 'saveRole', !isUpdate, function(tx, ss) {
+    var planned = planRoleSave_(tx, ss, readSettingsTableForTx_(tx, 'T_権限ロール'), payload, callerEmail);
+    audit = planned.audit;
+    return planned.result;
+  });
+  if (outcome.alreadyApplied) return settingsWriteAnswer_(outcome);
+  var extra = {};
+  if (!appendSettingsAuditAfterCommit_(getOrCreateDatabase_(), audit, 'ロールの保存')) extra.auditLogFailed = true;
+  clearAdminPermissionCaches_();
+  return settingsWriteAnswer_(outcome, extra);
+}
+
+// 2026-12-20 docs/340 §14: 削除は状態を進めるので操作ID 必須。割当の確かめと書き込みを同じ鍵の中で行う
 function deleteRole_(payload) {
   var callerEmail = requireMasterForRoleWrite_(payload);
-  var ss = getOrCreateDatabase_();
-  initializeSchemaIfNeeded_(ss);
   var roleId = String((payload && payload.roleId) || '').trim();
   if (!roleId) throw new Error('roleId は必須です。');
-  var sheet = ss.getSheetByName('T_権限ロール');
-  if (!sheet) throw new Error('T_権限ロール シートが見つかりません。');
-  var found = findRowByColumnValue_(sheet, 'ロールID', roleId);
-  if (!found) throw new Error('削除対象のロールが見つかりません: ' + roleId);
-  if (toBoolean_(found.row[found.columns['組込フラグ']])) {
-    throw new Error('組込ロール（MASTER）は削除できません。');
-  }
-  // 使用中チェック
-  var wlRows = getRowsAsObjects_(ss, 'T_管理者Googleホワイトリスト').filter(function(r) {
-    return !toBoolean_(r['削除フラグ']) && toBoolean_(r['有効フラグ']);
+  var audit = [];
+  var outcome = runSettingsWrite_(payload, 'deleteRole', true, function(tx, ss) {
+    var table = readSettingsTableForTx_(tx, 'T_権限ロール');
+    assertSettingsColumns_(ss, table, ['ロールID', 'ロール名', '組込フラグ', '削除フラグ', '更新日時']);
+    var found = null;
+    for (var f = 0; f < table.rows.length; f += 1) {
+      if (String(table.rows[f].row['ロールID'] || '') === roleId) { found = table.rows[f]; break; }
+    }
+    if (!found) throw new Error('削除対象のロールが見つかりません: ' + roleId);
+    if (toBoolean_(found.row['組込フラグ'])) {
+      throw new Error('組込ロール（MASTER）は削除できません。');
+    }
+    // 使用中チェック
+    var wlRows = getRowsAsObjects_(ss, 'T_管理者Googleホワイトリスト').filter(function(r) {
+      return !toBoolean_(r['削除フラグ']) && toBoolean_(r['有効フラグ']);
+    });
+    var assigned = 0;
+    for (var i = 0; i < wlRows.length; i += 1) {
+      if (String(wlRows[i]['ロールID'] || '') === roleId) assigned += 1;
+    }
+    if (assigned > 0) {
+      throw new Error('このロールは ' + assigned + ' 件のアカウントに割当中のため削除できません。先に再割当を行ってください。');
+    }
+    var oldName = String(found.row['ロール名'] || '');
+    txUpdateSettingsRow_(tx, table, found, { '削除フラグ': true, '更新日時': new Date().toISOString() });
+    audit = [roleAuditEntry_(callerEmail, roleId, 'ROLE_DELETE', 'ロール名', oldName, '(削除)')];
+    return { deleted: true, roleId: roleId };
   });
-  var assigned = 0;
-  for (var i = 0; i < wlRows.length; i += 1) {
-    if (String(wlRows[i]['ロールID'] || '') === roleId) assigned += 1;
-  }
-  if (assigned > 0) {
-    throw new Error('このロールは ' + assigned + ' 件のアカウントに割当中のため削除できません。先に再割当を行ってください。');
-  }
-  var row = found.row.slice();
-  var oldName = String(row[found.columns['ロール名']] || '');
-  row[found.columns['削除フラグ']] = true;
-  row[found.columns['更新日時']] = new Date().toISOString();
-  sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
-  appendRoleAuditLog_(callerEmail, roleId, 'ROLE_DELETE', 'ロール名', oldName, '(削除)');
+  if (outcome.alreadyApplied) return settingsWriteAnswer_(outcome);
+  var extra = {};
+  if (!appendSettingsAuditAfterCommit_(getOrCreateDatabase_(), audit, 'ロールの削除')) extra.auditLogFailed = true;
   clearAdminPermissionCaches_();
-  return { deleted: true, roleId: roleId };
+  return settingsWriteAnswer_(outcome, extra);
 }
 
+// 2026-12-20 docs/340 §14: 複製は行を足すので操作ID 必須。以前は saveRole_ を呼んでから複製の監査ログを書いており、
+// 応答が届かず押し直すと同じ名前で止まるか、名前を変えると 2 つ目ができた。作成と同じ計画（planRoleSave_）を 1 回の書き込みにした
 function duplicateRole_(payload) {
   var callerEmail = requireMasterForRoleWrite_(payload);
   var sourceRoleId = String((payload && payload.sourceRoleId) || '').trim();
   if (!sourceRoleId) throw new Error('sourceRoleId は必須です。');
-  var ss = getOrCreateDatabase_();
-  var sheet = ss.getSheetByName('T_権限ロール');
-  if (!sheet) throw new Error('T_権限ロール シートが見つかりません。');
-  var found = findRowByColumnValue_(sheet, 'ロールID', sourceRoleId);
-  if (!found) throw new Error('複製元ロールが見つかりません: ' + sourceRoleId);
-  var srcName = String(found.row[found.columns['ロール名']] || '');
-  var srcDesc = String(found.row[found.columns['説明']] || '');
-  var srcMenus = [];
-  try { var p = JSON.parse(String(found.row[found.columns['許可メニューJSON']] || '[]')); if (Array.isArray(p)) srcMenus = p.map(String); } catch (e) {}
-  var srcScope = String(found.row[found.columns['研修編集スコープ']] || 'ALL').toUpperCase();
-  var newName = String((payload && payload.newRoleName) || (srcName + ' (コピー)')).trim();
-  // saveRole_ を再利用 — masterOnly 等の検証を共通化
-  var result = saveRole_({
-    __adminSession: payload.__adminSession,
-    roleName: newName,
-    description: srcDesc,
-    allowedMenus: srcMenus,
-    trainingEditScope: srcScope,
+  var audit = [];
+  var outcome = runSettingsWrite_(payload, 'duplicateRole', true, function(tx, ss) {
+    var table = readSettingsTableForTx_(tx, 'T_権限ロール');
+    var found = null;
+    for (var f = 0; f < table.rows.length; f += 1) {
+      if (String(table.rows[f].row['ロールID'] || '') === sourceRoleId) { found = table.rows[f]; break; }
+    }
+    if (!found) throw new Error('複製元ロールが見つかりません: ' + sourceRoleId);
+    var srcName = String(found.row['ロール名'] || '');
+    var srcDesc = String(found.row['説明'] || '');
+    var srcMenus = [];
+    try { var p = JSON.parse(String(found.row['許可メニューJSON'] || '[]')); if (Array.isArray(p)) srcMenus = p.map(String); } catch (e) {}
+    var srcScope = String(found.row['研修編集スコープ'] || 'ALL').toUpperCase();
+    var newName = String((payload && payload.newRoleName) || (srcName + ' (コピー)')).trim();
+    // 作成と同じ計画 — masterOnly 等の検証を共通化
+    var planned = planRoleSave_(tx, ss, table, {
+      roleName: newName,
+      description: srcDesc,
+      allowedMenus: srcMenus,
+      trainingEditScope: srcScope,
+    }, callerEmail);
+    audit = planned.audit.concat([roleAuditEntry_(callerEmail, planned.result.roleId, 'ROLE_DUPLICATE', '複製元', sourceRoleId, planned.result.roleId)]);
+    return planned.result;
   });
-  appendRoleAuditLog_(callerEmail, result.roleId, 'ROLE_DUPLICATE', '複製元', sourceRoleId, result.roleId);
-  return result;
+  if (outcome.alreadyApplied) return settingsWriteAnswer_(outcome);
+  var extra = {};
+  if (!appendSettingsAuditAfterCommit_(getOrCreateDatabase_(), audit, 'ロールの複製')) extra.auditLogFailed = true;
+  clearAdminPermissionCaches_();
+  return settingsWriteAnswer_(outcome, extra);
 }
 
 function getAdminPermissionEntries_(ss) {
@@ -8704,38 +8896,106 @@ function collectExistingLoginIds_(ss) {
     .filter(Boolean);
 }
 
-// ── 退会処理 ──────────────────────────────────────────
-function withdrawMember_(payload) {
-  if (!payload || !payload.memberId) throw new Error('会員IDが未指定です。');
+// ── 会員・職員の管理の書き込み（2026-12-20・docs/340 §11・データ・IF §15.8・TRD §3.3 W1〜W3・W5）──────────
+// 管理画面の会員・職員の書き込みと、会員本人の退会の取消が共有する部品。
+// 操作ID を確かめ、鍵（スクリプトの鍵）の中で操作記録を確かめてから計画（planFn(tx, ss)）を作り、本体の行と操作記録を 1 回の一括書き込みで書く。
+// 計画は DB に直接書かない（確かめて書き込み計画に積むだけ）。キャッシュの消去・監査ログ・Chat は呼ぶ側が鍵を手放してから、新しく書いたときだけ出す。
+function runMemberRecordedWrite_(payload, actionName, planFn) {
+  var operationId = normalizeOperationId_(payload && payload.operationId);
+  var actorId = operationActorOf_(payload);
   var ss = getOrCreateDatabase_();
-  var sheet = ss.getSheetByName('T_会員');
-  if (!sheet) throw new Error('T_会員 シートが見つかりません。');
+  var lock = LockService.getScriptLock();
+  lock.waitLock(LOCK_WAIT_TIMEOUT_MS);
+  try {
+    return runRecordedOperation_({
+      ss: ss, operationId: operationId, actionName: actionName, boundary: APP_SECURITY_BOUNDARY, actorId: actorId,
+    }, function(tx) { return planFn(tx, ss); });
+  } finally {
+    lock.releaseLock();
+  }
+}
 
-  var found = findRowByColumnValue_(sheet, '会員ID', String(payload.memberId));
-  if (!found) throw new Error('対象会員が見つかりません。');
+// 応答: 結果の要約 + 書けた後の作用の結果 + operationId・alreadyApplied（データ・IF §15.8）
+function memberRecordedAnswer_(outcome, extra) {
+  var answer = {};
+  Object.keys(outcome.result || {}).forEach(function(k) { answer[k] = outcome.result[k]; });
+  Object.keys(extra || {}).forEach(function(k) { answer[k] = extra[k]; });
+  answer.operationId = outcome.operationId;
+  answer.alreadyApplied = !!outcome.alreadyApplied;
+  return answer;
+}
 
-  var cols = found.columns;
-  var row = found.row.slice();
-
-  var currentStatus = String(row[cols['会員状態コード']] || 'ACTIVE');
-  if (currentStatus === 'WITHDRAWN') throw new Error('この会員は既に退会済みです。');
-
-  var withdrawnDate = normalizeDateInput_(payload.withdrawnDate) || Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyyy-MM-dd');
-  row[cols['会員状態コード']] = 'WITHDRAWN';
-  row[cols['退会日']] = withdrawnDate;
-  var midYear = payload.midYearWithdrawal === true;
-  row[cols['削除フラグ']] = midYear;
-  row[cols['更新日時']] = new Date().toISOString();
-
-  sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
-
-  // v125: 退会時に関連する T_認証アカウント の有効フラグも false にする
-  disableAuthAccountsByMemberId_(ss, String(payload.memberId));
-
+// 会員・職員の保存が消していたキャッシュ（書けた後・鍵の外で 1 回）
+function clearMemberWriteCaches_() {
   clearAllDataCache_();
   clearAdminDashboardCache_();
   clearTrainingManagementCache_();
-  return { withdrawn: true, memberId: String(payload.memberId), withdrawnDate: withdrawnDate };
+}
+
+// 書けた後の監査ログ（別のスプレッドシート・TRD §3.3 E2）。書けなければ Chat の要確認で知らせ、answer.auditLogFailed を立てる（保存は取り消さない）
+function appendMemberAuditAfterWrite_(ss, operator, memberId, changes, answer, label) {
+  if (!operator || !changes || !changes.length) return;
+  try {
+    appendAdminAuditLog_(ss, operator, memberId, changes);
+  } catch (eAudit) {
+    Logger.log('[' + label + '] audit log failed: ' + eAudit.message);
+    answer.auditLogFailed = true;
+    notifyMemberWriteChat_(ss, 'ANOMALY', memberId, label,
+      '保存は済みましたが、監査ログ（会員状態・日付の変更）を書けませんでした。ログ用のスプレッドシートを確認してください。');
+  }
+}
+
+// 書けた後の Chat（失敗しても保存は取り消さない・W5）
+function notifyMemberWriteChat_(ss, eventType, memberId, label, text) {
+  try {
+    notifyMembershipChatForMember_(ss, eventType, memberId, {
+      '手続種別': label,
+      '申請ID': '',
+      '変更内容': eventType === 'ANOMALY' ? '' : text,
+      '異常内容': eventType === 'ANOMALY' ? text : '',
+    });
+  } catch (eChat) {
+    Logger.log('[' + label + '] chat failed: ' + eChat.message);
+  }
+}
+
+// 会員の行を読んで、書く列がそろっているかを確かめる（無ければ 1 セルも書かずに止める・W1）
+function memberAdminFindMemberRow_(ss, memberId, requiredColumns) {
+  var sheet = ss.getSheetByName('T_会員');
+  if (!sheet) throw new Error('T_会員 シートが見つかりません。');
+  var found = findRowByColumnValue_(sheet, '会員ID', String(memberId));
+  if (!found) throw new Error('対象会員が見つかりません。');
+  requireColumns_(found.columns, requiredColumns);
+  return found;
+}
+
+// ── 退会処理（管理画面の即時退会）──────────────────────────────────────────
+// 2026-12-20（docs/340 §11）: 操作ID 必須。会員の行の差分セル（会員状態・退会日・削除フラグ・更新日時。値は以前と同じ）と
+// 認証アカウントの停止・操作記録を 1 回の一括書き込みで書く。以前は会員の行全体と認証を別々にその場で書いていた
+function withdrawMember_(payload) {
+  if (!payload || !payload.memberId) throw new Error('会員IDが未指定です。');
+  var memberId = String(payload.memberId);
+  var outcome = runMemberRecordedWrite_(payload, 'withdrawMember', function(tx, ss) {
+    var found = memberAdminFindMemberRow_(ss, memberId, ['会員状態コード', '退会日', '削除フラグ', '更新日時']);
+    var cols = found.columns;
+    var row = found.row.slice();
+    var currentStatus = String(row[cols['会員状態コード']] || 'ACTIVE');
+    if (currentStatus === 'WITHDRAWN') throw new Error('この会員は既に退会済みです。');
+    var withdrawnDate = normalizeDateInput_(payload.withdrawnDate) || Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyyy-MM-dd');
+    row[cols['会員状態コード']] = 'WITHDRAWN';
+    row[cols['退会日']] = withdrawnDate;
+    row[cols['削除フラグ']] = payload.midYearWithdrawal === true;
+    row[cols['更新日時']] = planTxNowIso_(tx);
+    txUpdateRow_(tx, 'T_会員', found.rowNumber, found.row, row);
+    // v125: 退会時に関連する T_認証アカウント の有効フラグも false にする（同じ一括書き込み）
+    disableAuthAccountsByMemberId_(ss, memberId, tx);
+    return { withdrawn: true, memberId: memberId, withdrawnDate: withdrawnDate };
+  });
+  if (!outcome.alreadyApplied) {
+    clearMemberWriteCaches_();
+    notifyMemberWriteChat_(getOrCreateDatabase_(), 'FINAL', memberId, '退会（管理者処理）', '管理画面から会員を退会処理しました。');
+  }
+  return memberRecordedAnswer_(outcome);
 }
 
 // 書き込み計画の中で使う更新日時（2026-12-20・docs/340 §9.5・段 4 の 5 回目）。計画が無ければ今の時刻。
@@ -8812,6 +9072,19 @@ function removeStaffFromOffice_(payload, planTx) {
   return removed;
 }
 
+// 管理画面の職員の除籍（2026-12-20・docs/340 §11）: 操作ID 必須。除籍の計画（変更申請の承認と同じ確認・同じ値）を
+// 操作記録と 1 回の一括書き込みで書く。キャッシュの消去と Chat は書けた後・鍵の外・新しく書いたときだけ
+function adminRemoveStaffFromOffice_(payload) {
+  var outcome = runMemberRecordedWrite_(payload, 'removeStaffFromOffice', function(tx) {
+    return removeStaffFromOffice_(payload, tx);
+  });
+  if (!outcome.alreadyApplied) {
+    clearMemberWriteCaches_();
+    notifyMemberWriteChat_(getOrCreateDatabase_(), 'FINAL', outcome.result.memberId, '職員除籍（管理者操作）', '管理画面から職員を除籍しました。');
+  }
+  return memberRecordedAnswer_(outcome);
+}
+
 // ── 会員IDに紐づく全認証アカウントの有効フラグを false にする ──
 // docs/307 S42（2026-10-24）: シートや列が無ければ止め、無効にした件数を返す。
 // 以前は黙って戻り、退会・削除なのにログインが有効なまま「完了」になりえた。
@@ -8834,7 +9107,8 @@ function disableAuthAccountsByMemberId_(ss, memberId, planTx) {
     if (String(data[r][cols['会員ID']] || '') === memberId) {
       var nextAuthRow = data[r].slice();
       nextAuthRow[cols['アカウント有効フラグ']] = false;
-      if (cols['更新日時'] != null) nextAuthRow[cols['更新日時']] = new Date().toISOString();
+      // 計画のときは計画の中で同じ時刻（同じセルに違う値を積まない）
+      if (cols['更新日時'] != null) nextAuthRow[cols['更新日時']] = planTx ? planTxNowIso_(planTx) : new Date().toISOString();
       if (planTx) txUpdateRow_(planTx, 'T_認証アカウント', r + 2, data[r], nextAuthRow);
       else authSheet.getRange(r + 2, 1, 1, nextAuthRow.length).setValues([nextAuthRow]);
       disabled++;
@@ -8964,7 +9238,8 @@ function disableAuthAccountsByStaffId_(ss, staffId, planTx) {
 }
 
 // ── v127: 職員IDに紐づく認証アカウントの有効フラグを true に復旧する ──
-function enableAuthAccountsByStaffId_(ss, staffId) {
+// 2026-12-20（docs/340 §11）: planTx（書き込み計画）を渡すと、その場で書かずに差分セルを計画に積む（管理画面の職員の保存）
+function enableAuthAccountsByStaffId_(ss, staffId, planTx) {
   var authSheet = ss.getSheetByName('T_認証アカウント');
   if (!authSheet || authSheet.getLastRow() < 2) return;
   var headers = authSheet.getRange(1, 1, 1, authSheet.getLastColumn()).getValues()[0];
@@ -8975,76 +9250,59 @@ function enableAuthAccountsByStaffId_(ss, staffId) {
   var data = authSheet.getRange(2, 1, authSheet.getLastRow() - 1, authSheet.getLastColumn()).getValues();
   for (var r = 0; r < data.length; r++) {
     if (String(data[r][cols['職員ID']] || '') === staffId) {
-      data[r][cols['アカウント有効フラグ']] = true;
-      data[r][cols['更新日時']] = new Date().toISOString();
-      authSheet.getRange(r + 2, 1, 1, data[r].length).setValues([data[r]]);
+      var nextAuthRow = data[r].slice();
+      nextAuthRow[cols['アカウント有効フラグ']] = true;
+      nextAuthRow[cols['更新日時']] = planTxNowIso_(planTx);
+      if (planTx) txUpdateRow_(planTx, 'T_認証アカウント', r + 2, data[r], nextAuthRow);
+      else authSheet.getRange(r + 2, 1, 1, nextAuthRow.length).setValues([nextAuthRow]);
     }
   }
 }
 
 // ── v126: 事業所会員の予約退会（Scheduled Cancellation）──
-// 翌年度4/1に退会を予約する。退会日まではサービス完全利用可能。
+// 翌年度4/1に退会を予約する。退会日まではサービス完全利用可能（アカウントは無効化しない）。
+// 2026-12-20（docs/340 §11）: 操作ID 必須。会員の行の差分セル（会員状態・退会日・更新日時）と操作記録を 1 回の一括書き込みで書く
 function scheduleWithdrawMember_(payload) {
   if (!payload || !payload.memberId) throw new Error('会員IDが未指定です。');
-  var ss = getOrCreateDatabase_();
-  var sheet = ss.getSheetByName('T_会員');
-  if (!sheet) throw new Error('T_会員 シートが見つかりません。');
-
-  var found = findRowByColumnValue_(sheet, '会員ID', String(payload.memberId));
-  if (!found) throw new Error('対象会員が見つかりません。');
-
-  var cols = found.columns;
-  var row = found.row.slice();
-
-  var currentStatus = String(row[cols['会員状態コード']] || 'ACTIVE');
-  if (currentStatus === 'WITHDRAWN') throw new Error('この会員は既に退会済みです。');
-  if (currentStatus === 'WITHDRAWAL_SCHEDULED') throw new Error('この会員は既に退会予定です。');
-
-  // 翌年度4/1を算出
-  var nextFyStart = getNextFiscalYearStart_(new Date());
-  var withdrawnDate = Utilities.formatDate(nextFyStart, 'Asia/Tokyo', 'yyyy-MM-dd');
-
-  row[cols['会員状態コード']] = 'WITHDRAWAL_SCHEDULED';
-  row[cols['退会日']] = withdrawnDate;
-  row[cols['更新日時']] = new Date().toISOString();
-  sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
-
-  // 注: アカウントは無効化しない（退会日まで利用可能）
-  clearAllDataCache_();
-  clearAdminDashboardCache_();
-  clearTrainingManagementCache_();
-  return {
-    scheduled: true,
-    memberId: String(payload.memberId),
-    withdrawnDate: withdrawnDate,
-  };
+  var memberId = String(payload.memberId);
+  var outcome = runMemberRecordedWrite_(payload, 'scheduleWithdrawMember', function(tx, ss) {
+    var found = memberAdminFindMemberRow_(ss, memberId, ['会員状態コード', '退会日', '更新日時']);
+    var cols = found.columns;
+    var row = found.row.slice();
+    var currentStatus = String(row[cols['会員状態コード']] || 'ACTIVE');
+    if (currentStatus === 'WITHDRAWN') throw new Error('この会員は既に退会済みです。');
+    if (currentStatus === 'WITHDRAWAL_SCHEDULED') throw new Error('この会員は既に退会予定です。');
+    // 翌年度4/1を算出
+    var withdrawnDate = Utilities.formatDate(getNextFiscalYearStart_(new Date()), 'Asia/Tokyo', 'yyyy-MM-dd');
+    row[cols['会員状態コード']] = 'WITHDRAWAL_SCHEDULED';
+    row[cols['退会日']] = withdrawnDate;
+    row[cols['更新日時']] = planTxNowIso_(tx);
+    txUpdateRow_(tx, 'T_会員', found.rowNumber, found.row, row);
+    return { scheduled: true, memberId: memberId, withdrawnDate: withdrawnDate };
+  });
+  if (!outcome.alreadyApplied) clearMemberWriteCaches_();
+  return memberRecordedAnswer_(outcome);
 }
 
 // ── v126: 予約退会のキャンセル ──
+// 2026-12-20（docs/340 §11）: 操作ID 必須。会員の行の差分セルと操作記録を 1 回の一括書き込みで書く
 function cancelScheduledWithdraw_(payload) {
   if (!payload || !payload.memberId) throw new Error('会員IDが未指定です。');
-  var ss = getOrCreateDatabase_();
-  var sheet = ss.getSheetByName('T_会員');
-  if (!sheet) throw new Error('T_会員 シートが見つかりません。');
-
-  var found = findRowByColumnValue_(sheet, '会員ID', String(payload.memberId));
-  if (!found) throw new Error('対象会員が見つかりません。');
-
-  var cols = found.columns;
-  var row = found.row.slice();
-
-  var currentStatus = String(row[cols['会員状態コード']] || 'ACTIVE');
-  if (currentStatus !== 'WITHDRAWAL_SCHEDULED') throw new Error('この会員は退会予定ではありません。');
-
-  row[cols['会員状態コード']] = 'ACTIVE';
-  row[cols['退会日']] = '';
-  row[cols['更新日時']] = new Date().toISOString();
-  sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
-
-  clearAllDataCache_();
-  clearAdminDashboardCache_();
-  clearTrainingManagementCache_();
-  return { cancelled: true, memberId: String(payload.memberId) };
+  var memberId = String(payload.memberId);
+  var outcome = runMemberRecordedWrite_(payload, 'cancelScheduledWithdraw', function(tx, ss) {
+    var found = memberAdminFindMemberRow_(ss, memberId, ['会員状態コード', '退会日', '更新日時']);
+    var cols = found.columns;
+    var row = found.row.slice();
+    var currentStatus = String(row[cols['会員状態コード']] || 'ACTIVE');
+    if (currentStatus !== 'WITHDRAWAL_SCHEDULED') throw new Error('この会員は退会予定ではありません。');
+    row[cols['会員状態コード']] = 'ACTIVE';
+    row[cols['退会日']] = '';
+    row[cols['更新日時']] = planTxNowIso_(tx);
+    txUpdateRow_(tx, 'T_会員', found.rowNumber, found.row, row);
+    return { cancelled: true, memberId: memberId };
+  });
+  if (!outcome.alreadyApplied) clearMemberWriteCaches_();
+  return memberRecordedAnswer_(outcome);
 }
 
 // ── v127: 職員個別更新（status/role 変更対応拡張）──
@@ -9053,10 +9311,13 @@ function cancelScheduledWithdraw_(payload) {
 // 計画では氏名・フリガナ・メール・介護支援専門員番号・日付・メール配信だけを扱い、権限（role）・状態（status）の変更は受け付けない
 // （権限の変更は旧代表者の行を、状態の変更は認証アカウントの停止・復旧と役員の自動退任 autoRetireOfficerByStaffId_ を書くため。承認は送らない）。
 // 同じ計画で除籍を積んだ職員・もう変更を積んだ職員も受け付けない（同じ行を 2 回変える計画にしない）。
-// 検証はすべて計画に積む前に済ませるので、止まったときは何も積まれていない。渡さなければ今までどおりその場で書く（管理画面の職員の保存）。
-function updateStaff_(payload, planTx) {
+// 検証はすべて計画に積む前に済ませるので、止まったときは何も積まれていない。渡さなければ今までどおりその場で書く。
+// 2026-12-20（docs/340 §11）: opts.allowRoleStatusChange（管理画面の職員の保存）なら、計画でも権限・状態の変更を受け付け、
+// 旧代表者の降格・認証アカウントの停止と復旧・役員の自動退任も同じ計画に積む（以前はそれぞれその場で書き、旧代表者を降格した後で確認に落ちることがあった）
+function updateStaff_(payload, planTx, opts) {
   if (!payload || !payload.staffId) throw new Error('職員IDが未指定です。');
-  if (planTx && (payload.role != null || payload.status != null)) {
+  var allowRoleStatusInPlan = !!(opts && opts.allowRoleStatusChange);
+  if (planTx && !allowRoleStatusInPlan && (payload.role != null || payload.status != null)) {
     throw new Error('職員の権限・状態の変更は書き込み計画に積めません。');
   }
   var plannedStaffUpdates = planTx ? (planTx.plannedStaffUpdates || (planTx.plannedStaffUpdates = {})) : null;
@@ -9158,9 +9419,11 @@ function updateStaff_(payload, planTx) {
             && String(sr[cols['職員ID']] || '') !== String(payload.staffId)
             && String(sr[cols['職員状態コード']] || '') === 'ENROLLED'
             && normalizeBusinessStaffRole_(sr[cols['職員権限コード']]) === 'REPRESENTATIVE') {
-            sr[cols['職員権限コード']] = 'ADMIN';
-            sr[cols['更新日時']] = new Date().toISOString();
-            staffSheet.getRange(ri + 2, 1, 1, sr.length).setValues([sr]);
+            var demotedRow = sr.slice();
+            demotedRow[cols['職員権限コード']] = 'ADMIN';
+            demotedRow[cols['更新日時']] = nowIso;
+            if (planTx) txUpdateRow_(planTx, 'T_事業所職員', ri + 2, sr, demotedRow);
+            else staffSheet.getRange(ri + 2, 1, 1, demotedRow.length).setValues([demotedRow]);
           }
         }
       }
@@ -9224,6 +9487,22 @@ function updateStaff_(payload, planTx) {
   if (planTx) {
     txUpdateRow_(planTx, 'T_事業所職員', found.rowNumber, found.row, row);
     plannedStaffUpdates[String(payload.staffId)] = true;
+  } else {
+    staffSheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
+  }
+
+  // ── status 変更時の認証アカウント連動（計画ならその計画に積む）──
+  if (statusChanged) {
+    var newStatus2 = String(row[cols['職員状態コード']]);
+    if (newStatus2 === 'LEFT') {
+      disableAuthAccountsByStaffId_(ss, String(payload.staffId), planTx);
+      // v297: 退職時に現職の役員レコードを自動退任
+      autoRetireOfficerByStaffId_(ss, String(payload.staffId), nowIso, planTx);
+    } else {
+      enableAuthAccountsByStaffId_(ss, String(payload.staffId), planTx);
+    }
+  }
+  if (planTx) {
     return {
       updated: true,
       planned: true,
@@ -9232,19 +9511,6 @@ function updateStaff_(payload, planTx) {
       status: String(row[cols['職員状態コード']] || ''),
       role: String(row[cols['職員権限コード']] || ''),
     };
-  }
-  staffSheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
-
-  // ── status 変更時の認証アカウント連動 ──
-  if (statusChanged) {
-    var newStatus2 = String(row[cols['職員状態コード']]);
-    if (newStatus2 === 'LEFT') {
-      disableAuthAccountsByStaffId_(ss, String(payload.staffId));
-      // v297: 退職時に現職の役員レコードを自動退任
-      autoRetireOfficerByStaffId_(ss, String(payload.staffId), nowIso);
-    } else {
-      enableAuthAccountsByStaffId_(ss, String(payload.staffId));
-    }
   }
 
   clearAllDataCache_();
@@ -9257,6 +9523,21 @@ function updateStaff_(payload, planTx) {
     status: String(row[cols['職員状態コード']] || ''),
     role: String(row[cols['職員権限コード']] || ''),
   };
+}
+
+// 管理画面の職員の保存（2026-12-20・docs/340 §11・データ・IF §15.8）: 操作ID 必須。本人の行・旧代表者の降格・認証の停止と復旧・
+// 役員の自動退任・操作記録を 1 回の一括書き込みで書く。キャッシュの消去と Chat は書けた後・鍵の外・新しく書いたときだけ
+function adminUpdateStaff_(payload) {
+  var outcome = runMemberRecordedWrite_(payload, 'updateStaff', function(tx) {
+    var planned = updateStaff_(payload, tx, { allowRoleStatusChange: true });
+    return { updated: true, staffId: planned.staffId, memberId: planned.memberId, status: planned.status, role: planned.role };
+  });
+  if (!outcome.alreadyApplied) {
+    clearMemberWriteCaches_();
+    // memberId は職員の行から確定した値を使う（payload の任意項目に依存しない）
+    notifyMemberWriteChat_(getOrCreateDatabase_(), 'FINAL', outcome.result.memberId, '職員情報変更（管理者操作）', '管理画面から職員情報が更新されました。');
+  }
+  return memberRecordedAnswer_(outcome);
 }
 
 // ── v126: 翌年度の4月1日を返す ──
@@ -10171,6 +10452,12 @@ function convertIndividualToStaff_(ss, payload, tx, logId) {
 
 // ── 退会申請取り消し（年度末前のセルフ取り消し）──────────────
 // パスワード再認証 → WITHDRAWAL_SCHEDULED を ACTIVE に戻す → 退会日クリア
+// 2026-12-20（docs/340 §11・データ・IF §15.8・TRD §3.3 W1〜W3・W5）: 操作ID 必須（退会申請 withdrawSelf_ と同じ形）。
+// パスワードの再確認は鍵の前。鍵の中で操作記録を確かめてから会員の状態・代表者を確かめ、会員の行の差分セルと操作記録を
+// 1 回の一括書き込みで書く（以前は行全体をその場で上書きしていた）。同じ操作ID の 2 回目は「退会申請中ではありません」で断らずに最初の結果を返す。
+// キャッシュの消去は鍵を手放して書けた後、新しく書いたときだけ
+
+// 本人の退会申請の取消の計画（鍵の中で読んで確かめ、会員の行の差分セルを書き込み計画に積む。DB に直接書かない）
 
 // ── 会員セルフサービス更新（OWASP Mass Assignment 対策）──────────────
 // 根拠: OWASP Top 10 A01 / ASVS V4.1.2 / CWE-915
@@ -10379,6 +10666,10 @@ var ADMIN_BATCH_PERSON_WRITABLE_STAFF_ = [
   'email', 'status', 'joinedDate', 'withdrawnDate',
 ];
 
+// 2026-12-20（docs/340 §11・データ・IF §15.8・TRD §3.3 W1〜W3・W5・E2）: 操作ID 必須。全員分の会員の行・職員の行・認証アカウントの停止を
+// 1 つの書き込み計画に積み、操作記録と 1 回の一括書き込みで書く。以前は 1 人ずつその場で書き、途中で止まるとそれより前の人が保存済みで残った。
+// 1 人でも確認に落ちたら 1 セルも書かない。同じ人が 2 回あれば断る。監査ログ（会員の状態・日付の変更）とキャッシュの消去は書けた後・鍵の外。
+// 応答は { updatedCount }（以前の 1 人ずつの結果の配列は画面が読んでいなかった）
 function updatePersonsBatch_(payload) {
   if (!payload || !Array.isArray(payload.records) || payload.records.length === 0) {
     throw new Error('保存対象のデータがありません。');
@@ -10388,118 +10679,145 @@ function updatePersonsBatch_(payload) {
   }
 
   var adminSession = checkAdminBySession_();
-  var ss = getOrCreateDatabase_();
-  var lock = LockService.getScriptLock();
-  lock.waitLock(15000);
-  try {
-    var results = [];
-    // 2026-10-13: 書き込む前に全件の形を確かめる（途中で止まって一部だけ保存されるのを減らす）。
-    for (var pi = 0; pi < payload.records.length; pi++) {
-      var pre = payload.records[pi];
-      if (!pre || !pre.personKey || !pre.personType) {
-        throw new Error('レコード ' + (pi + 1) + ': personKey または personType が未指定です。');
-      }
-      var preType = String(pre.personType);
-      if (preType !== 'INDIVIDUAL' && preType !== 'SUPPORT' && preType !== 'OFFICE_STAFF') {
-        throw new Error('レコード ' + (pi + 1) + ': 不明な personType: ' + preType);
-      }
-      if (preType === 'OFFICE_STAFF') {
-        if (!String(pre.staffId || '')) throw new Error('レコード ' + (pi + 1) + ': staffId が未指定です。');
-        // 以前は不正な状態値を黙って ENROLLED（在籍）に書き換えて成功と返していた。
-        if (Object.prototype.hasOwnProperty.call(pre, 'status') && !hasMasterOption_(null, 'M_職員状態', pre.status)) {
-          throw new Error('レコード ' + (pi + 1) + ': 職員の状態の値が不正です（' + String(pre.status || '空') + '）。');
-        }
+  // 2026-10-13: 書き込む前に全件の形を確かめる。2026-12-20: 同じ人が 2 回あれば断る（同じ行を 2 回積めないため）
+  var seenPersons = {};
+  for (var pi = 0; pi < payload.records.length; pi++) {
+    var pre = payload.records[pi];
+    if (!pre || !pre.personKey || !pre.personType) {
+      throw new Error('レコード ' + (pi + 1) + ': personKey または personType が未指定です。');
+    }
+    var preType = String(pre.personType);
+    if (preType !== 'INDIVIDUAL' && preType !== 'SUPPORT' && preType !== 'OFFICE_STAFF') {
+      throw new Error('レコード ' + (pi + 1) + ': 不明な personType: ' + preType);
+    }
+    if (preType === 'OFFICE_STAFF') {
+      if (!String(pre.staffId || '')) throw new Error('レコード ' + (pi + 1) + ': staffId が未指定です。');
+      // 以前は不正な状態値を黙って ENROLLED（在籍）に書き換えて成功と返していた。
+      if (Object.prototype.hasOwnProperty.call(pre, 'status') && !hasMasterOption_(null, 'M_職員状態', pre.status)) {
+        throw new Error('レコード ' + (pi + 1) + ': 職員の状態の値が不正です（' + String(pre.status || '空') + '）。');
       }
     }
-    for (var i = 0; i < payload.records.length; i++) {
-      var rec = payload.records[i];
-      try {
-      if (!rec || !rec.personKey || !rec.personType) {
-        throw new Error('レコード ' + (i + 1) + ': personKey または personType が未指定です。');
-      }
-      var personType = String(rec.personType);
-
-      if (personType === 'INDIVIDUAL' || personType === 'SUPPORT') {
-        // T_会員 を更新
-        var memberSanitized = { id: String(rec.memberId || rec.personKey) };
-        for (var mi = 0; mi < ADMIN_BATCH_PERSON_WRITABLE_INDIVIDUAL_.length; mi++) {
-          var mk = ADMIN_BATCH_PERSON_WRITABLE_INDIVIDUAL_[mi];
-          if (Object.prototype.hasOwnProperty.call(rec, mk)) {
-            memberSanitized[mk] = rec[mk];
-          }
-        }
-        results.push(updateMember_(memberSanitized, {
-          skipAdminCheck: true,
-          adminSession: adminSession,
-          ss: ss,
-          skipCacheClear: true,
-        }));
-
-        // status を WITHDRAWN にした場合、認証アカウントも無効化
-        if (String(rec.status) === 'WITHDRAWN') {
-          disableAuthAccountsByMemberId_(ss, memberSanitized.id);
-        }
-
-      } else if (personType === 'OFFICE_STAFF') {
-        // T_事業所職員 を更新
-        var staffId = String(rec.staffId || '');
-        if (!staffId) throw new Error('レコード ' + (i + 1) + ': staffId が未指定です。');
-
-        var staffSheet = ss.getSheetByName('T_事業所職員');
-        if (!staffSheet) throw new Error('T_事業所職員 シートが見つかりません。');
-        var staffFound = findRowByColumnValue_(staffSheet, '職員ID', staffId);
-        if (!staffFound) throw new Error('レコード ' + (i + 1) + ': 職員ID ' + staffId + ' が見つかりません。');
-
-        var sCols = staffFound.columns;
-        var sRow = staffFound.row.slice();
-        var disableStaffAuthAfterWrite = false;
-        var nowIso = new Date().toISOString();
-
-        // Allowlist でフィルタして更新
-        for (var si = 0; si < ADMIN_BATCH_PERSON_WRITABLE_STAFF_.length; si++) {
-          var sk = ADMIN_BATCH_PERSON_WRITABLE_STAFF_[si];
-          if (!Object.prototype.hasOwnProperty.call(rec, sk)) continue;
-
-          if (sk === 'email' && sCols['メールアドレス'] != null) {
-            sRow[sCols['メールアドレス']] = String(rec.email || '');
-          } else if (sk === 'status' && sCols['職員状態コード'] != null) {
-            var newStatus = String(rec.status || 'ENROLLED');
-            sRow[sCols['職員状態コード']] = newStatus;
-            // LEFT にした場合は退会日を自動セット + 認証アカウント無効化（無効化は行を書いた後）
-            if (newStatus === 'LEFT') {
-              if (!normalizeDateInput_(sRow[sCols['退会日']])) {
-                sRow[sCols['退会日']] = Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyyy-MM-dd');
-              }
-              disableStaffAuthAfterWrite = true;
-            }
-          } else if (sk === 'joinedDate' && sCols['入会日'] != null) {
-            sRow[sCols['入会日']] = normalizeDateInput_(rec.joinedDate) || '';
-          } else if (sk === 'withdrawnDate' && sCols['退会日'] != null) {
-            sRow[sCols['退会日']] = normalizeDateInput_(rec.withdrawnDate) || '';
-          }
-        }
-
-        sRow[sCols['更新日時']] = nowIso;
-        staffSheet.getRange(staffFound.rowNumber, 1, 1, sRow.length).setValues([sRow]);
-        if (disableStaffAuthAfterWrite) disableAuthAccountsByStaffId_(ss, staffId);
-        results.push({ updated: true, staffId: staffId });
-
-      } else {
-        throw new Error('レコード ' + (i + 1) + ': 不明な personType: ' + personType);
-      }
-      } catch (personErr) {
-        // 1 件ずつ書くため、途中で失敗するとそれより前は保存済みになる。件数を伝える。
-        throw new Error((i + 1) + ' 件目で保存できませんでした: ' + personErr.message + '（それより前の ' + i + ' 件は保存済みです）');
-      }
+    var personRef = preType === 'OFFICE_STAFF' ? 'staff:' + String(pre.staffId) : 'member:' + String(pre.memberId || pre.personKey);
+    if (seenPersons[personRef]) {
+      throw new Error((pi + 1) + ' 件目を保存できませんでした: 同じ人が ' + seenPersons[personRef] + ' 件目にもあります。（どの行も保存していません）');
     }
-    return results;
-  } finally {
-    // 途中で失敗しても、保存済みの分が画面に反映されるようにキャッシュを消す
-    clearAllDataCache_();
-    clearAdminDashboardCache_();
-    clearTrainingManagementCache_();
-    lock.releaseLock();
+    seenPersons[personRef] = pi + 1;
   }
+
+  var audits = [];
+  var outcome = runMemberRecordedWrite_(payload, 'updatePersonsBatch', function(tx, ss) {
+    audits = [];
+    for (var i = 0; i < payload.records.length; i++) {
+      try {
+        updatePersonsBatchPlanOne_(tx, ss, payload.records[i], i, adminSession, audits);
+      } catch (personErr) {
+        // 1 つの計画に積むため、止まったときは誰の行も書いていない
+        throw new Error((i + 1) + ' 件目を保存できませんでした: ' + personErr.message + '（どの行も保存していません）');
+      }
+    }
+    return { updatedCount: payload.records.length };
+  });
+  var answer = memberRecordedAnswer_(outcome);
+  if (!outcome.alreadyApplied) {
+    var ss = getOrCreateDatabase_();
+    clearMemberWriteCaches_();
+    var auditEntries = [];
+    audits.forEach(function(a) {
+      (a.changes || []).forEach(function(c) {
+        auditEntries.push({ operatorEmail: a.operator, operation: 'ADMIN_EDIT', tableName: 'T_会員',
+          recordId: a.memberId, fieldName: c.field, oldValue: c.oldValue, newValue: c.newValue });
+      });
+    });
+    if (auditEntries.length) {
+      try {
+        appendAuditLogEntries_(auditEntries);
+      } catch (eAudit) {
+        Logger.log('[updatePersonsBatch_] audit log failed: ' + eAudit.message);
+        answer.auditLogFailed = true;
+        try {
+          notifyMembershipChatSafely_(ss, 'ANOMALY', {
+            '手続種別': '一括編集（管理者操作）', '申請ID': '', '変更内容': '',
+            '異常内容': '保存は済みましたが、監査ログ（会員状態・日付の変更）を書けませんでした。ログ用のスプレッドシートを確認してください。',
+          });
+        } catch (eChat) {
+          Logger.log('[updatePersonsBatch_] chat failed: ' + eChat.message);
+        }
+      }
+    }
+  }
+  return answer;
+}
+
+// 一括編集の 1 人分の計画（鍵の中で読んで確かめ、書き込み計画に積む。DB に直接書かない）
+function updatePersonsBatchPlanOne_(tx, ss, rec, i, adminSession, audits) {
+  var personType = String(rec.personType);
+
+  if (personType === 'INDIVIDUAL' || personType === 'SUPPORT') {
+    // T_会員 を更新
+    var memberSanitized = { id: String(rec.memberId || rec.personKey) };
+    for (var mi = 0; mi < ADMIN_BATCH_PERSON_WRITABLE_INDIVIDUAL_.length; mi++) {
+      var mk = ADMIN_BATCH_PERSON_WRITABLE_INDIVIDUAL_[mi];
+      if (Object.prototype.hasOwnProperty.call(rec, mk)) {
+        memberSanitized[mk] = rec[mk];
+      }
+    }
+    var planned = updateMember_(memberSanitized, {
+      skipAdminCheck: true,
+      adminSession: adminSession,
+      ss: ss,
+      planTx: tx,
+    });
+    if (planned && planned.auditOperator && planned.auditChanges && planned.auditChanges.length) {
+      audits.push({ operator: planned.auditOperator, memberId: memberSanitized.id, changes: planned.auditChanges });
+    }
+
+    // status を WITHDRAWN にした場合、認証アカウントも無効化（同じ計画）
+    if (String(rec.status) === 'WITHDRAWN') {
+      disableAuthAccountsByMemberId_(ss, memberSanitized.id, tx);
+    }
+    return;
+  }
+
+  // OFFICE_STAFF: T_事業所職員 を更新
+  var staffId = String(rec.staffId || '');
+  if (!staffId) throw new Error('レコード ' + (i + 1) + ': staffId が未指定です。');
+
+  var staffSheet = ss.getSheetByName('T_事業所職員');
+  if (!staffSheet) throw new Error('T_事業所職員 シートが見つかりません。');
+  var staffFound = findRowByColumnValue_(staffSheet, '職員ID', staffId);
+  if (!staffFound) throw new Error('レコード ' + (i + 1) + ': 職員ID ' + staffId + ' が見つかりません。');
+
+  var sCols = staffFound.columns;
+  var sRow = staffFound.row.slice();
+  var disableStaffAuth = false;
+
+  // Allowlist でフィルタして更新
+  for (var si = 0; si < ADMIN_BATCH_PERSON_WRITABLE_STAFF_.length; si++) {
+    var sk = ADMIN_BATCH_PERSON_WRITABLE_STAFF_[si];
+    if (!Object.prototype.hasOwnProperty.call(rec, sk)) continue;
+
+    if (sk === 'email' && sCols['メールアドレス'] != null) {
+      sRow[sCols['メールアドレス']] = String(rec.email || '');
+    } else if (sk === 'status' && sCols['職員状態コード'] != null) {
+      var newStatus = String(rec.status || 'ENROLLED');
+      sRow[sCols['職員状態コード']] = newStatus;
+      // LEFT にした場合は退会日を自動セット + 認証アカウント無効化（同じ計画）
+      if (newStatus === 'LEFT') {
+        if (!normalizeDateInput_(sRow[sCols['退会日']])) {
+          sRow[sCols['退会日']] = Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyyy-MM-dd');
+        }
+        disableStaffAuth = true;
+      }
+    } else if (sk === 'joinedDate' && sCols['入会日'] != null) {
+      sRow[sCols['入会日']] = normalizeDateInput_(rec.joinedDate) || '';
+    } else if (sk === 'withdrawnDate' && sCols['退会日'] != null) {
+      sRow[sCols['退会日']] = normalizeDateInput_(rec.withdrawnDate) || '';
+    }
+  }
+
+  sRow[sCols['更新日時']] = planTxNowIso_(tx);
+  txUpdateRow_(tx, 'T_事業所職員', staffFound.rowNumber, staffFound.row, sRow);
+  if (disableStaffAuth) disableAuthAccountsByStaffId_(ss, staffId, tx);
 }
 
 // 2026-12-20（docs/340 §9.5・段 4 の 6 回目・TRD §3.3 W1〜W3・W5・データ・IF §15.6）: 操作ID 必須。
@@ -10508,6 +10826,30 @@ function updatePersonsBatch_(payload) {
 // 同じ操作ID の 2 回目は書かずに最初の結果を返す。キャッシュの消去は鍵を手放して書けた後、新しく書いたときだけ（Chat は入口が alreadyApplied を見て出す）
 
 // 本人の情報変更の計画（鍵の中で読んで確かめ、会員の行と職員の行を書き込み計画に積む。DB に直接書かない）
+
+// 管理画面の会員の保存（2026-12-20・docs/340 §11・データ・IF §15.8・TRD §3.3 W1〜W3・W5・E2）: 操作ID 必須。
+// 管理者用の許可リストで絞ってから、会員の行・職員の行（事業所会員）・ログインID の付け替えを計画に積み、操作記録と 1 回の一括書き込みで書く。
+// 以前は会員の行・職員の行を 1 行ずつその場で書き、途中で止まると一部だけ残った。
+// 書けた後・鍵の外・新しく書いたときだけ: キャッシュの消去 → 監査ログ（書けなければ auditLogFailed と Chat の要確認）→ Chat の確定通知
+function adminUpdateMember_(payload) {
+  // v143: 管理者用 allowlist でサニタイズしてから委譲
+  var sanitizedMemberPayload = sanitizeAdminMemberPayload_(payload);
+  sanitizedMemberPayload.__adminSession = payload.__adminSession;
+  var adminSession = checkAdminBySession_();
+  var planned = null;
+  var outcome = runMemberRecordedWrite_(payload, 'updateMember', function(tx, ss) {
+    planned = updateMember_(sanitizedMemberPayload, { adminSession: adminSession, ss: ss, planTx: tx });
+    return { updated: true, memberId: String(sanitizedMemberPayload.id) };
+  });
+  var answer = memberRecordedAnswer_(outcome);
+  if (!outcome.alreadyApplied) {
+    var ss = getOrCreateDatabase_();
+    clearMemberWriteCaches_();
+    if (planned) appendMemberAuditAfterWrite_(ss, planned.auditOperator, outcome.result.memberId, planned.auditChanges, answer, '会員情報変更（管理者操作）');
+    notifyMemberWriteChat_(ss, 'FINAL', outcome.result.memberId, '会員情報変更（管理者操作）', '管理画面から会員情報が更新されました。');
+  }
+  return answer;
+}
 
 function updateMember_(payload, options) {
   var skipAdminCheck = false;
@@ -11894,92 +12236,137 @@ function getAnnualFeeAdminData_(payload) {
   return result;
 }
 
+// ── 年会費の書き込み（2026-12-20・TRD §3.3 W1〜W8・データ・IF §15.9・docs/340 §12）────────────────────
+// 1 件の保存・一括の保存とも、操作ID 必須。鍵の中で、読む → 全部確かめる → 計画 → 年会費の行・更新履歴・
+// （一括の前年度末退会では）会員の行と認証アカウントの停止・操作記録を 1 回の一括書き込みで書く（runOfficerMoneyWrite_）。
+// 以前は退会の会員・年会費の行・更新履歴を別々に書き、途中で止まると一部だけ保存されていた。
+// キャッシュの消去と退会の監査ログは書けた後・鍵の外（W5・E2）。結果の要約に備考を入れない。
+var ANNUAL_FEE_TABLE_ = 'T_年会費納入履歴';
+var ANNUAL_FEE_LOG_TABLE_ = 'T_年会費更新履歴';
+var ANNUAL_FEE_COLUMNS_ = ['年会費履歴ID', '会員ID', '対象年度', '会費納入状態コード', '納入確認日', '金額', '備考', '作成日時', '更新日時', '削除フラグ'];
+var ANNUAL_FEE_LOG_COLUMNS_ = ['年会費更新履歴ID', '年会費履歴ID', '会員ID', '対象年度', '操作種別', '更新前JSON', '更新後JSON', '実行者メール', '実行日時'];
+var ANNUAL_FEE_ANOMALY_LABEL_ = '年会費';
+
+// 年会費の書き込みが読むもの（会員・年会費・会員種別の年会費。1 リクエストで 1 回ずつ・W8）
+function readAnnualFeeWriteContext_(tx, ss) {
+  var feeHeaders = txHeaders_(tx, ANNUAL_FEE_TABLE_);
+  assertOfficerMoneyColumns_(ss, ANNUAL_FEE_TABLE_, feeHeaders, ANNUAL_FEE_COLUMNS_, ANNUAL_FEE_ANOMALY_LABEL_);
+  assertOfficerMoneyColumns_(ss, ANNUAL_FEE_LOG_TABLE_, txHeaders_(tx, ANNUAL_FEE_LOG_TABLE_), ANNUAL_FEE_LOG_COLUMNS_, ANNUAL_FEE_ANOMALY_LABEL_);
+  var members = {};
+  getRowsAsObjects_(ss, 'T_会員').forEach(function(m) {
+    var id = String(m['会員ID'] || '');
+    if (id && !members[id]) members[id] = m; // 今までどおり最初の行
+  });
+  // 読んだ行（オブジェクト）を annualFeeSheetRowToObject_ で読むための「列名 → 列名」
+  var nameCols = {};
+  feeHeaders.forEach(function(h) { nameCols[h] = h; });
+  return { members: members, feeRows: getRowsAsObjects_(ss, ANNUAL_FEE_TABLE_), nameCols: nameCols, amountMap: getAnnualFeeAmountMap_(ss) };
+}
+
+function annualFeeMemberForWrite_(ctx, memberId, notFoundMessage) {
+  var member = ctx.members[memberId];
+  if (!member || toBoolean_(member['削除フラグ'])) throw new Error(notFoundMessage);
+  return member;
+}
+
+// 同じ会員・同じ年度の行（削除の印があっても今までどおり対象）。2 行あればデータの異常で止める（W1・W6）
+function findAnnualFeeRowForWrite_(ss, ctx, memberId, year) {
+  var found = null;
+  for (var i = 0; i < ctx.feeRows.length; i += 1) {
+    var row = ctx.feeRows[i];
+    if (String(row['会員ID'] || '') !== String(memberId) || Number(row['対象年度'] || 0) !== Number(year)) continue;
+    if (found) {
+      failOfficerMoneyAnomaly_(ss, '表「' + ANNUAL_FEE_TABLE_ + '」に同じ会員・同じ年度の行が 2 行あります（会員ID ' + memberId + '・年度 ' + year + '）。', ANNUAL_FEE_ANOMALY_LABEL_);
+    }
+    found = { index: i, row: row };
+  }
+  return found;
+}
+
+function findAnnualFeeRowById_(ss, ctx, recordId) {
+  var found = null;
+  for (var i = 0; i < ctx.feeRows.length; i += 1) {
+    if (String(ctx.feeRows[i]['年会費履歴ID'] || '') !== String(recordId)) continue;
+    if (found) failOfficerMoneyAnomaly_(ss, '表「' + ANNUAL_FEE_TABLE_ + '」に同じ年会費履歴IDの行が 2 行あります。', ANNUAL_FEE_ANOMALY_LABEL_);
+    found = { index: i, row: ctx.feeRows[i] };
+  }
+  return found;
+}
+
+// 年会費の行（無ければ追加・あれば差分セル）と更新履歴の行を計画に積む。値は以前の setValues と同じ
+function planAnnualFeeRecord_(tx, ctx, request, target, member, actorEmail, nowIso) {
+  var recordId = target ? String(target.row['年会費履歴ID'] || '') : Utilities.getUuid();
+  var values = {
+    '年会費履歴ID': recordId,
+    '会員ID': request.memberId,
+    '対象年度': request.year,
+    '会費納入状態コード': request.status,
+    '納入確認日': request.status === 'PAID' ? request.confirmedDate : '',
+    '金額': resolveAnnualFeeAmount_(member, ctx.amountMap, 0),
+    '備考': request.note,
+    '更新日時': nowIso,
+    '削除フラグ': false,
+  };
+  if (!target || !String(target.row['作成日時'] || '')) values['作成日時'] = nowIso;
+  if (target) txUpdateOfficerMoneyRow_(tx, ANNUAL_FEE_TABLE_, target, values);
+  else txAppend_(tx, ANNUAL_FEE_TABLE_, values);
+  var beforeRecord = target ? annualFeeSheetRowToObject_(target.row, ctx.nameCols) : null;
+  var afterRecord = annualFeeSheetRowToObject_(Object.assign({}, target ? target.row : {}, values), ctx.nameCols);
+  txAppend_(tx, ANNUAL_FEE_LOG_TABLE_, {
+    '年会費更新履歴ID': Utilities.getUuid(),
+    '年会費履歴ID': recordId,
+    '会員ID': request.memberId,
+    '対象年度': request.year,
+    '操作種別': target ? 'UPDATE' : 'CREATE',
+    '更新前JSON': beforeRecord ? JSON.stringify(beforeRecord) : '',
+    '更新後JSON': JSON.stringify(afterRecord),
+    '実行者メール': actorEmail,
+    '実行日時': nowIso,
+  });
+  return { recordId: recordId, created: !target, afterRecord: afterRecord };
+}
+
+// 書けた後・鍵の外で消すキャッシュ（以前の保存が鍵の中で消していたもの）
+function clearAnnualFeeWriteCaches_(years) {
+  var seen = {};
+  for (var i = 0; i < years.length; i += 1) {
+    if (seen[years[i]]) continue;
+    seen[years[i]] = true;
+    clearAnnualFeeAdminCache_(years[i]);
+  }
+  clearAllDataCache_();
+  clearAdminDashboardCache_();
+  clearTrainingManagementCache_();
+}
+
 function saveAnnualFeeRecord_(payload) {
   var request = validateAnnualFeePayload_(payload);
-  var ss = getOrCreateDatabase_();
-  initializeSchemaIfNeeded_(ss);
-
-  var memberSheet = ss.getSheetByName('T_会員');
-  var memberFound = findRowByColumnValue_(memberSheet, '会員ID', request.memberId);
-  if (!memberFound || toBoolean_(memberFound.row[memberFound.columns['削除フラグ']])) {
-    throw new Error('対象会員が見つかりません。');
-  }
-  var memberRowObj = annualFeeMemberObject_(memberFound.row, memberFound.columns);
-  assertAnnualFeeEligibleMemberForYear_(memberRowObj, request.year);
-  var amountMap = getAnnualFeeAmountMap_(ss);
-  var resolvedAmount = resolveAnnualFeeAmount_(memberRowObj, amountMap, 0);
   var actorEmail = String(Session.getActiveUser().getEmail() || '').toLowerCase();
-
-  var lock = LockService.getScriptLock();
-  lock.waitLock(5000);
-  try {
-    var feeSheet = ss.getSheetByName('T_年会費納入履歴');
-    if (!feeSheet) throw new Error('T_年会費納入履歴 シートが見つかりません。');
-    var duplicate = findAnnualFeeRowByMemberYear_(feeSheet, request.memberId, request.year);
-    var foundById = request.id ? findRowByColumnValue_(feeSheet, '年会費履歴ID', request.id) : null;
-
+  var shown = {};
+  var outcome = runOfficerMoneyWrite_(payload, 'saveAnnualFeeRecord', function(tx, ss) {
+    var ctx = readAnnualFeeWriteContext_(tx, ss);
+    var member = annualFeeMemberForWrite_(ctx, request.memberId, '対象会員が見つかりません。');
+    assertAnnualFeeEligibleMemberForYear_(member, request.year);
+    var duplicate = findAnnualFeeRowForWrite_(ss, ctx, request.memberId, request.year);
+    var foundById = request.id ? findAnnualFeeRowById_(ss, ctx, request.id) : null;
     if (request.id) {
-      if (!foundById) {
-        throw new Error('更新対象の年会費レコードが見つかりません。');
-      }
-      if (duplicate && duplicate.rowNumber !== foundById.rowNumber) {
-        throw new Error('同じ会員・同じ年度の年会費レコードが既に存在します。');
-      }
+      if (!foundById) throw new Error('更新対象の年会費レコードが見つかりません。');
+      if (duplicate && duplicate.index !== foundById.index) throw new Error('同じ会員・同じ年度の年会費レコードが既に存在します。');
     } else if (duplicate) {
       throw new Error('同じ会員・同じ年度の年会費レコードが既に存在します。');
     }
-
-    var target = foundById || duplicate;
-    var cols = target ? target.columns : buildColumnIndex_(feeSheet);
-    requireColumns_(cols, [
-      '年会費履歴ID', '会員ID', '対象年度', '会費納入状態コード',
-      '納入確認日', '金額', '備考', '作成日時', '更新日時', '削除フラグ'
-    ]);
-
-    var nowIso = new Date().toISOString();
-    var beforeRecord = target ? annualFeeSheetRowToObject_(target.row, cols) : null;
-    var recordId = target ? String(target.row[cols['年会費履歴ID']] || '') : Utilities.getUuid();
-    var nextRow = target ? target.row.slice() : new Array(Object.keys(cols).length).fill('');
-
-    nextRow[cols['年会費履歴ID']] = recordId;
-    nextRow[cols['会員ID']] = request.memberId;
-    nextRow[cols['対象年度']] = request.year;
-    nextRow[cols['会費納入状態コード']] = request.status;
-    nextRow[cols['納入確認日']] = request.status === 'PAID' ? request.confirmedDate : '';
-    nextRow[cols['金額']] = resolvedAmount;
-    nextRow[cols['備考']] = request.note;
-    nextRow[cols['更新日時']] = nowIso;
-    nextRow[cols['削除フラグ']] = false;
-    if (cols['作成日時'] != null && !target) nextRow[cols['作成日時']] = nowIso;
-    if (cols['作成日時'] != null && target && !String(nextRow[cols['作成日時']] || '')) nextRow[cols['作成日時']] = nowIso;
-
-    if (target) {
-      feeSheet.getRange(target.rowNumber, 1, 1, nextRow.length).setValues([nextRow]);
-    } else {
-      feeSheet.getRange(feeSheet.getLastRow() + 1, 1, 1, nextRow.length).setValues([nextRow]);
-    }
-
-    var afterRecord = annualFeeSheetRowToObject_(nextRow, cols);
-    appendRowsByHeaders_(ss, 'T_年会費更新履歴', [{
-      年会費更新履歴ID: Utilities.getUuid(),
-      年会費履歴ID: recordId,
-      会員ID: request.memberId,
-      対象年度: request.year,
-      操作種別: target ? 'UPDATE' : 'CREATE',
-      更新前JSON: beforeRecord ? JSON.stringify(beforeRecord) : '',
-      更新後JSON: JSON.stringify(afterRecord),
-      実行者メール: actorEmail,
-      実行日時: nowIso,
-    }]);
-
-    clearAnnualFeeAdminCache_(request.year);
-    clearAllDataCache_();
-    clearAdminDashboardCache_();
-    clearTrainingManagementCache_();
-    return mapAnnualFeeAdminRecord_(afterRecord, memberRowObj, request.year, amountMap);
-  } finally {
-    lock.releaseLock();
-  }
+    var planned = planAnnualFeeRecord_(tx, ctx, request, foundById || duplicate, member, actorEmail, new Date().toISOString());
+    shown.record = mapAnnualFeeAdminRecord_(planned.afterRecord, member, request.year, ctx.amountMap);
+    // 結果の要約（操作記録）に備考を入れない（データ・IF §15.9）
+    return {
+      id: planned.recordId, memberId: request.memberId, year: request.year, status: planned.afterRecord.status,
+      confirmedDate: planned.afterRecord.confirmedDate, amount: planned.afterRecord.amount, created: planned.created,
+    };
+  });
+  if (outcome.alreadyApplied) return officerMoneyAnswer_(outcome);
+  clearAnnualFeeWriteCaches_([request.year]);
+  // 新しく書いたときは今までと同じ行（氏名・備考など）を返す
+  return officerMoneyAnswer_(outcome, shown.record);
 }
 
 function saveAnnualFeeRecordsBatch_(payload) {
@@ -11993,163 +12380,96 @@ function saveAnnualFeeRecordsBatch_(payload) {
   for (var i = 0; i < payload.records.length; i += 1) {
     requests.push(validateAnnualFeeBatchPayload_(payload.records[i]));
   }
-  var ss = getOrCreateDatabase_();
-  initializeSchemaIfNeeded_(ss);
-  var memberSheet = ss.getSheetByName('T_会員');
-  var amountMap = getAnnualFeeAmountMap_(ss);
-  var actorEmail = String(Session.getActiveUser().getEmail() || '').toLowerCase();
-  var lock = LockService.getScriptLock();
-  lock.waitLock(15000);
-  try {
-    var feeSheet = ss.getSheetByName('T_年会費納入履歴');
-    if (!feeSheet) throw new Error('T_年会費納入履歴 シートが見つかりません。');
-    var cols = buildColumnIndex_(feeSheet);
-    requireColumns_(cols, [
-      '年会費履歴ID', '会員ID', '対象年度', '会費納入状態コード',
-      '納入確認日', '金額', '備考', '作成日時', '更新日時', '削除フラグ'
-    ]);
-    var feeData = feeSheet.getLastRow() >= 2
-      ? feeSheet.getRange(2, 1, feeSheet.getLastRow() - 1, feeSheet.getLastColumn()).getValues()
-      : [];
-    var nowIso = new Date().toISOString();
-    var results = [];
-    var withdrawnMemberIds = [];
-    var auditRows = [];
-    var updatedSheetRows = [];
-    var appendRows = [];
-    var pendingWithdrawals = [];
-    for (var ri = 0; ri < requests.length; ri += 1) {
-      var request = requests[ri];
-      var memberFound = findRowByColumnValue_(memberSheet, '会員ID', request.memberId);
-      if (!memberFound || toBoolean_(memberFound.row[memberFound.columns['削除フラグ']])) {
-        throw new Error('対象会員 ' + request.memberId + ' が見つかりません。');
-      }
-      var memberRowObj = annualFeeMemberObject_(memberFound.row, memberFound.columns);
-      assertAnnualFeeEligibleMemberForYear_(memberRowObj, request.year);
-      var resolvedAmount = resolveAnnualFeeAmount_(memberRowObj, amountMap, 0);
-      var target = null;
-      for (var fi = 0; fi < feeData.length; fi += 1) {
-        if (String(feeData[fi][cols['会員ID']] || '') === String(request.memberId) &&
-            Number(feeData[fi][cols['対象年度']] || 0) === request.year) {
-          target = { rowNumber: fi + 2, row: feeData[fi].slice(), columns: cols };
-          break;
-        }
-      }
-      if (request.id && !target) {
-        for (var fi2 = 0; fi2 < feeData.length; fi2 += 1) {
-          if (String(feeData[fi2][cols['年会費履歴ID']] || '') === request.id) {
-            target = { rowNumber: fi2 + 2, row: feeData[fi2].slice(), columns: cols };
-            break;
-          }
-        }
-      }
-      var beforeRecord = target ? annualFeeSheetRowToObject_(target.row, cols) : null;
-      if (request.status === 'WITHDRAW') {
-        var withdrawnDate = getAnnualFeeFiscalYearPreviousEndDate_(request.year);
-        var withdrawalProcessDate = Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyyy-MM-dd');
-        // 2026-10-13: 退会の確定と認証の無効化は、全件の検証が通った後にまとめて行う。
-        // 以前はループの中で即時に行っており、後続のレコードで例外になると「保存されていない」と
-        // 見えるのに、先に処理した会員は退会済み・ログイン不可になっていた。
-        pendingWithdrawals.push({ memberId: request.memberId, withdrawnDate: withdrawnDate, withdrawalProcessDate: withdrawalProcessDate });
-        if (target) {
-          var withdrawnRow = target.row.slice();
-          withdrawnRow[cols['更新日時']] = nowIso;
-          withdrawnRow[cols['削除フラグ']] = true;
-          updatedSheetRows.push({ rowNumber: target.rowNumber, data: withdrawnRow });
-          feeData[target.rowNumber - 2] = withdrawnRow;
-        }
-        auditRows.push({
-          年会費更新履歴ID: Utilities.getUuid(),
-          年会費履歴ID: target ? String(target.row[cols['年会費履歴ID']] || '') : '',
-          会員ID: request.memberId,
-          対象年度: request.year,
-          操作種別: 'WITHDRAW',
-          更新前JSON: beforeRecord ? JSON.stringify(beforeRecord) : '',
-          更新後JSON: JSON.stringify({
-            memberStatus: 'WITHDRAWN',
-            withdrawnDate: withdrawnDate,
-            withdrawalProcessDate: withdrawalProcessDate,
-            annualFeeRecordDeleted: !!target,
-          }),
-          実行者メール: actorEmail,
-          実行日時: nowIso,
-        });
-        withdrawnMemberIds.push(request.memberId);
-        continue;
-      }
-      var recordId = target ? String(target.row[cols['年会費履歴ID']] || '') : Utilities.getUuid();
-      var nextRow = target ? target.row.slice() : new Array(Object.keys(cols).length).fill('');
-      nextRow[cols['年会費履歴ID']] = recordId;
-      nextRow[cols['会員ID']] = request.memberId;
-      nextRow[cols['対象年度']] = request.year;
-      nextRow[cols['会費納入状態コード']] = request.status;
-      nextRow[cols['納入確認日']] = request.status === 'PAID' ? request.confirmedDate : '';
-      nextRow[cols['金額']] = resolvedAmount;
-      nextRow[cols['備考']] = request.note;
-      nextRow[cols['更新日時']] = nowIso;
-      nextRow[cols['削除フラグ']] = false;
-      if (cols['作成日時'] != null && !target) nextRow[cols['作成日時']] = nowIso;
-      if (cols['作成日時'] != null && target && !String(nextRow[cols['作成日時']] || '')) nextRow[cols['作成日時']] = nowIso;
-      if (target) {
-        updatedSheetRows.push({ rowNumber: target.rowNumber, data: nextRow });
-        feeData[target.rowNumber - 2] = nextRow;
-      } else {
-        appendRows.push(nextRow);
-        feeData.push(nextRow);
-      }
-      var afterRecord = annualFeeSheetRowToObject_(nextRow, cols);
-      auditRows.push({
-        年会費更新履歴ID: Utilities.getUuid(),
-        年会費履歴ID: recordId,
-        会員ID: request.memberId,
-        対象年度: request.year,
-        操作種別: target ? 'UPDATE' : 'CREATE',
-        更新前JSON: beforeRecord ? JSON.stringify(beforeRecord) : '',
-        更新後JSON: JSON.stringify(afterRecord),
-        実行者メール: actorEmail,
-        実行日時: nowIso,
-      });
-      results.push(mapAnnualFeeAdminRecord_(afterRecord, memberRowObj, request.year, amountMap));
-    }
-    for (var pw = 0; pw < pendingWithdrawals.length; pw += 1) {
-      var w = pendingWithdrawals[pw];
-      updateMember_({
-        id: w.memberId,
-        status: 'WITHDRAWN',
-        withdrawnDate: w.withdrawnDate,
-        withdrawalProcessDate: w.withdrawalProcessDate,
-        midYearWithdrawal: false,
-      }, {
-        skipAdminCheck: true,
-        auditActor: actorEmail,
-        ss: ss,
-        skipCacheClear: true,
-      });
-      disableAuthAccountsByMemberId_(ss, w.memberId);
-    }
-    for (var ui = 0; ui < updatedSheetRows.length; ui += 1) {
-      var u = updatedSheetRows[ui];
-      feeSheet.getRange(u.rowNumber, 1, 1, u.data.length).setValues([u.data]);
-    }
-    if (appendRows.length > 0) {
-      var startRow = feeSheet.getLastRow() + 1;
-      feeSheet.getRange(startRow, 1, appendRows.length, appendRows[0].length).setValues(appendRows);
-    }
-    if (auditRows.length > 0) {
-      appendRowsByHeaders_(ss, 'T_年会費更新履歴', auditRows);
-    }
-    var yearSet = {};
-    for (var yi = 0; yi < requests.length; yi += 1) yearSet[requests[yi].year] = true;
-    for (var yearKey in yearSet) {
-      if (Object.prototype.hasOwnProperty.call(yearSet, yearKey)) clearAnnualFeeAdminCache_(yearKey);
-    }
-    clearAllDataCache_();
-    clearAdminDashboardCache_();
-    clearTrainingManagementCache_();
-    return { savedRecords: results, withdrawnMemberIds: withdrawnMemberIds };
-  } finally {
-    lock.releaseLock();
+  // 同じ会員・同じ年度、同じ会員の退会が 2 回入った保存は書かずに断る（以前は後の値が勝ち、追加の行では行番号がずれた）
+  var seenKeys = {};
+  var seenWithdraw = {};
+  for (var d = 0; d < requests.length; d += 1) {
+    var key = requests[d].memberId + '|' + requests[d].year;
+    if (seenKeys[key]) throw new Error('同じ会員・同じ年度が 2 回含まれています（会員ID ' + requests[d].memberId + '・年度 ' + requests[d].year + '）。');
+    seenKeys[key] = true;
+    if (requests[d].status !== 'WITHDRAW') continue;
+    if (seenWithdraw[requests[d].memberId]) throw new Error('同じ会員の前年度末退会が 2 回含まれています（会員ID ' + requests[d].memberId + '）。');
+    seenWithdraw[requests[d].memberId] = true;
   }
+  var actorEmail = String(Session.getActiveUser().getEmail() || '').toLowerCase();
+  var shown = { savedRecords: [], withdrawals: [] };
+  var outcome = runOfficerMoneyWrite_(payload, 'saveAnnualFeeRecordsBatch', function(tx, ss) {
+    var ctx = readAnnualFeeWriteContext_(tx, ss);
+    var nowIso = new Date().toISOString();
+    // 1) 全件を確かめる（1 件でも通らなければ何も書かない・W1）
+    var usedRows = {};
+    var items = requests.map(function(request) {
+      var member = annualFeeMemberForWrite_(ctx, request.memberId, '対象会員 ' + request.memberId + ' が見つかりません。');
+      assertAnnualFeeEligibleMemberForYear_(member, request.year);
+      var target = findAnnualFeeRowForWrite_(ss, ctx, request.memberId, request.year);
+      if (!target && request.id) target = findAnnualFeeRowById_(ss, ctx, request.id);
+      if (target) {
+        if (usedRows[target.index]) throw new Error('同じ年会費の行を 2 回変えようとしています（会員ID ' + request.memberId + '）。');
+        usedRows[target.index] = true;
+      }
+      return { request: request, member: member, target: target };
+    });
+    // 2) 計画に積む（退会は変更申請の退会の承認と同じく、会員の行と認証の停止を計画に渡す）
+    var withdrawnMemberIds = [];
+    items.forEach(function(item) {
+      var request = item.request;
+      var target = item.target;
+      if (request.status !== 'WITHDRAW') {
+        var planned = planAnnualFeeRecord_(tx, ctx, request, target, item.member, actorEmail, nowIso);
+        shown.savedRecords.push(mapAnnualFeeAdminRecord_(planned.afterRecord, item.member, request.year, ctx.amountMap));
+        return;
+      }
+      var withdrawnDate = getAnnualFeeFiscalYearPreviousEndDate_(request.year);
+      var withdrawalProcessDate = Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyyy-MM-dd');
+      var memberPlan = updateMember_({
+        id: request.memberId,
+        status: 'WITHDRAWN',
+        withdrawnDate: withdrawnDate,
+        withdrawalProcessDate: withdrawalProcessDate,
+        midYearWithdrawal: false,
+      }, { skipAdminCheck: true, auditActor: actorEmail, ss: ss, planTx: tx });
+      disableAuthAccountsByMemberId_(ss, request.memberId, tx);
+      if (target) txUpdateOfficerMoneyRow_(tx, ANNUAL_FEE_TABLE_, target, { '削除フラグ': true, '更新日時': nowIso });
+      txAppend_(tx, ANNUAL_FEE_LOG_TABLE_, {
+        '年会費更新履歴ID': Utilities.getUuid(),
+        '年会費履歴ID': target ? String(target.row['年会費履歴ID'] || '') : '',
+        '会員ID': request.memberId,
+        '対象年度': request.year,
+        '操作種別': 'WITHDRAW',
+        '更新前JSON': target ? JSON.stringify(annualFeeSheetRowToObject_(target.row, ctx.nameCols)) : '',
+        '更新後JSON': JSON.stringify({
+          memberStatus: 'WITHDRAWN',
+          withdrawnDate: withdrawnDate,
+          withdrawalProcessDate: withdrawalProcessDate,
+          annualFeeRecordDeleted: !!target,
+        }),
+        '実行者メール': actorEmail,
+        '実行日時': nowIso,
+      });
+      shown.withdrawals.push({ memberId: request.memberId, auditOperator: memberPlan && memberPlan.auditOperator || '', auditChanges: memberPlan && memberPlan.auditChanges || [] });
+      withdrawnMemberIds.push(request.memberId);
+    });
+    // 結果の要約（操作記録）は件数と会員ID だけ
+    return { savedCount: shown.savedRecords.length, withdrawnCount: withdrawnMemberIds.length, withdrawnMemberIds: withdrawnMemberIds };
+  });
+  if (outcome.alreadyApplied) return officerMoneyAnswer_(outcome);
+  var extra = { savedRecords: shown.savedRecords };
+  clearAnnualFeeWriteCaches_(requests.map(function(r) { return r.year; }));
+  // 退会の監査ログは別のスプレッドシート。書けた後に書き、書けなければ要確認で知らせる（保存は取り消さない・E2）
+  var ss = getOrCreateDatabase_();
+  shown.withdrawals.forEach(function(w) {
+    try {
+      appendAdminAuditLog_(ss, w.auditOperator, w.memberId, w.auditChanges);
+    } catch (eAudit) {
+      Logger.log('[saveAnnualFeeRecordsBatch] audit log failed: ' + eAudit.message);
+      extra.auditLogFailed = true;
+      notifyMembershipChatSafely_(ss, 'ANOMALY', {
+        '手続種別': '年会費の前年度末退会',
+        '異常内容': '前年度末退会の保存は済みましたが、監査ログ（会員状態・退会日の変更・会員ID ' + w.memberId + '）を書けませんでした。ログ用のスプレッドシートを確認してください。',
+      });
+    }
+  });
+  return officerMoneyAnswer_(outcome, extra);
 }
 
 function validateAnnualFeePayload_(payload) {
@@ -12229,24 +12549,6 @@ function buildColumnIndex_(sheet) {
   return cols;
 }
 
-function findAnnualFeeRowByMemberYear_(sheet, memberId, year) {
-  if (!sheet || sheet.getLastRow() < 2) return null;
-  var cols = buildColumnIndex_(sheet);
-  requireColumns_(cols, ['会員ID', '対象年度']);
-  var rows = sheet.getRange(2, 1, sheet.getLastRow() - 1, sheet.getLastColumn()).getValues();
-  for (var i = 0; i < rows.length; i += 1) {
-    var row = rows[i];
-    if (String(row[cols['会員ID']] || '') !== String(memberId || '')) continue;
-    if (Number(row[cols['対象年度']] || 0) !== Number(year || 0)) continue;
-    return {
-      rowNumber: i + 2,
-      row: row,
-      columns: cols,
-    };
-  }
-  return null;
-}
-
 function annualFeeSheetRowToObject_(row, cols) {
   return {
     id: String(row[cols['年会費履歴ID']] || ''),
@@ -12258,16 +12560,6 @@ function annualFeeSheetRowToObject_(row, cols) {
     note: String(row[cols['備考']] || ''),
     updatedAt: String(row[cols['更新日時']] || ''),
   };
-}
-
-function annualFeeMemberObject_(row, cols) {
-  var obj = {};
-  for (var key in cols) {
-    if (Object.prototype.hasOwnProperty.call(cols, key)) {
-      obj[key] = row[cols[key]];
-    }
-  }
-  return obj;
 }
 
 function buildAnnualFeeDisplayName_(memberRow) {
@@ -13666,9 +13958,18 @@ function sendTrainingReminder_(request) {
     throw new Error('trainingId is required');
   }
 
-  var allData = fetchAllDataFromDb_();
+  var startedAtMs = Date.now();
   var trainingId = String(request.trainingId);
   var dryRun = request.dryRun !== false;
+  // 2026-12-20（データ・IF §15.10）: 管理 API から送る（dryRun: false）ときは操作ID が必須。同じ操作ID の 2 回目は送らない。
+  // エディタの関数（管理者のセッションが無い）は今どおり記録なしで送る
+  var operationId = '';
+  var actorId = '';
+  if (!dryRun && request.__adminSession) {
+    operationId = normalizeOperationId_(request.operationId);
+    actorId = operationActorOf_(request);
+  }
+  var allData = fetchAllDataFromDb_();
   var testRecipient = String(request.testRecipient || '').trim().toLowerCase();
   var subject = String(request.subject || '');
   var body = String(request.body || '');
@@ -13732,19 +14033,43 @@ function sendTrainingReminder_(request) {
     return result;
   }
 
-  for (var j = 0; j < recipients.length; j += 1) {
-    var to = recipients[j].email;
+  var ss = null;
+  if (operationId) {
+    // 送る前の記録（鍵の中）。書けなければ 1 通も送らない。同じ操作ID の 2 回目は前の結果を返す
+    ss = getOrCreateDatabase_();
+    var started = recordMailSendStart_(ss, operationId, 'sendTrainingReminder', actorId, { total: recipients.length, trainingId: trainingId });
+    if (started.alreadyApplied) {
+      var prev = started.result || {};
+      result.sentCount = Number(prev.sent || 0);
+      result.status = String(prev.status || '');
+      result.unsent = Number(prev.unsent || 0);
+      result.operationId = operationId;
+      result.alreadyApplied = true;
+      return result;
+    }
+  }
+
+  var items = recipients.map(function(r) { return { key: r.email, name: r.name, email: r.email }; });
+  var outcome = sendMailItemsWithinBudget_(items, startedAtMs, function(item) {
     // v376.67 是正: 研修リマインダーは TRAINING_REMINDER カテゴリで送る。
     // 従来 'BULK_MAIL' を渡していたため、設定「研修リマインダーメール」の有効/無効トグル
     // （TRAINING_REMINDER_ENABLED）が効かず、逆に「一括メール送信」を無効にすると
     // 研修リマインダーまで止まっていた（送信ログのカテゴリも誤記録）。
-    var sendRes = deliverMail_('TRAINING_REMINDER', to, subject, body, { name: '枚方市介護支援専門員連絡協議会 事務局' });
-    if (sendRes && sendRes.sent) {
-      result.sentTo.push(to);
-      result.sentCount += 1;
-    }
+    var sendRes = deliverMail_('TRAINING_REMINDER', item.email, subject, body, { name: '枚方市介護支援専門員連絡協議会 事務局' });
+    if (sendRes && sendRes.sent) result.sentTo.push(item.email);
+    return sendRes;
+  });
+  result.sentCount = outcome.sent;
+  result.failedCount = outcome.failed.length;
+  result.errors = outcome.failed.map(function(f) { return f.item.email + ': ' + f.error; });
+  result.unsent = outcome.unsent.length;
+  var summary = mailSendSummary_(recipients.length, outcome, { trainingId: trainingId });
+  result.status = summary.status;
+  if (operationId) {
+    if (updateOperationRecordResult_(ss, operationId, summary) !== 'APPLIED') result.resultRecordFailed = true;
+    result.operationId = operationId;
+    result.alreadyApplied = false;
   }
-
   return result;
 }
 
@@ -14153,85 +14478,201 @@ function assertTrainingOperationAllowed_(opAction, payload, session, getSs) {
   });
 }
 
-// v376.7: 研修の soft delete（削除フラグ=true）。物理削除しない。
-//   payload: { trainingId: string }
-//   返却: { trainingId, applicantCount, deleted: true }
-//   申込実績がある場合も削除可能（呼出側で警告表示 → 確認後実行する設計）。
-//   削除後は公開ポータル/admin dashboard から自動非表示（既存の !削除フラグ filter 経由）。
-function softDeleteTraining_(payload) {
-  var trainingId = String((payload && payload.trainingId) || '').trim();
-  if (!trainingId) throw new Error('trainingId が必要です。');
-  var ss = getOrCreateDatabase_();
-  var sheet = ss.getSheetByName('T_研修');
-  if (!sheet) throw new Error('T_研修 シートが見つかりません。');
-  var found = findRowByColumnValue_(sheet, '研修ID', trainingId);
-  if (!found) throw new Error('対象研修が見つかりません: ' + trainingId);
-  var cols = found.columns;
-  var row = found.row.slice();
-  if (toBoolean_(row[cols['削除フラグ']])) {
-    return { trainingId: trainingId, applicantCount: 0, deleted: true, alreadyDeleted: true };
-  }
-  row[cols['削除フラグ']] = true;
-  if (cols['更新日時'] != null) row[cols['更新日時']] = new Date().toISOString();
-  sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
+// ── 研修の登録・削除・復元（2026-12-20・TRD §3.3 W1〜W8・データ・IF §15.10・docs/340 §13）────────────────
+// - 新規登録・削除・復元は操作ID 必須。鍵の中で、読む → 確かめる → 研修の行と操作記録を 1 回の一括書き込み（runRecordedOperation_）
+// - 変更は 1 行の上書き（データ・IF §15.1 の対象外）。差分セルだけを 1 回で書き、申込者数は書かない
+//   （鍵はプロジェクトごとなので、公開・会員の申込が同じ間に書いた申込者数を、読んだ古い値で戻さない）
+// - 差し替えた古い案内状・サムネイルのゴミ箱移動とキャッシュの消去は、書けた後・鍵の外（W5）
+// ※ build pruner の罠を避けるため、正規表現リテラルと引数名 action を使わない（gas-admin-tool §4）
+var TRAINING_TABLE_ = 'T_研修';
+var TRAINING_REQUIRED_COLUMNS_ = ['研修ID', '研修名', '開催日', '研修状態コード', '削除フラグ', '更新日時'];
 
-  // 申込件数を返却（参考表示用、削除をブロックしない）
-  var applicantCount = 0;
-  try {
-    var applySheet = ss.getSheetByName('T_研修申込');
-    if (applySheet && applySheet.getLastRow() >= 2) {
-      var applies = getRowsAsObjects_(ss, 'T_研修申込');
-      applicantCount = applies.filter(function (r) {
-        return !toBoolean_(r['削除フラグ']) &&
-               String(r['研修ID'] || '') === trainingId &&
-               String(r['申込状態コード'] || '') !== 'CANCELED';
-      }).length;
-    }
-  } catch (e) {}
-
-  try { clearAllDataCache_(); } catch (e) {}
-  try { clearAdminDashboardCache_(); } catch (e) {}
-  return { trainingId: trainingId, applicantCount: applicantCount, deleted: true };
-}
-
-// v376.7: 研修の復元（削除フラグ=false）。soft delete の取消。
-function restoreTraining_(payload) {
-  var trainingId = String((payload && payload.trainingId) || '').trim();
-  if (!trainingId) throw new Error('trainingId が必要です。');
-  var ss = getOrCreateDatabase_();
-  var sheet = ss.getSheetByName('T_研修');
-  if (!sheet) throw new Error('T_研修 シートが見つかりません。');
-  var found = findRowByColumnValue_(sheet, '研修ID', trainingId);
-  if (!found) throw new Error('対象研修が見つかりません: ' + trainingId);
-  var cols = found.columns;
-  var row = found.row.slice();
-  if (!toBoolean_(row[cols['削除フラグ']])) {
-    return { trainingId: trainingId, restored: true, alreadyActive: true };
-  }
-  row[cols['削除フラグ']] = false;
-  if (cols['更新日時'] != null) row[cols['更新日時']] = new Date().toISOString();
-  sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
-  try { clearAllDataCache_(); } catch (e) {}
-  try { clearAdminDashboardCache_(); } catch (e) {}
-  return { trainingId: trainingId, restored: true };
-}
-
-/**
- * 研修を新規登録または更新する。
- * payload.id が空の場合は新規作成、ある場合は既存行を更新する。
- */
-function saveTraining_(payload) {
-  // 2026-11-02（docs/319 1.1 #5）: 申込の受付と同じスクリプトロックの中で保存する。
-  // 以前はロック無しで行全体を読み直して書いており、その間に入った申込の「申込者数」を古い値で上書きしえた。
+// スクリプトの鍵の中で fn を実行する（研修の登録・メールの書式の書き込みが共有する。鍵は「確かめる＋1 回の書き込み」の間だけ）
+function withScriptWriteLock_(fn) {
   var lock = LockService.getScriptLock();
-  lock.waitLock(15000);
+  lock.waitLock(LOCK_WAIT_TIMEOUT_MS);
   try {
-    return saveTrainingLocked_(payload);
+    return fn();
   } finally {
     lock.releaseLock();
   }
 }
 
+// 表を 1 回読み、見出しと行（行の位置 i はシートの i + 2 行目）を返す。表・必要な列が無ければ止めて知らせる（W1・W6）
+function readTableForWrite_(ss, tableName, requiredColumns, procedureLabel) {
+  var sheet = ss.getSheetByName(tableName);
+  if (!sheet) throw new Error(tableName + ' シートが見つかりません。');
+  var values = sheet.getDataRange().getValues();
+  var headers = (values[0] || []).map(String);
+  var missing = requiredColumns.filter(function(c) { return headers.indexOf(c) < 0; });
+  if (missing.length) failWriteAnomaly_(ss, procedureLabel, '表「' + tableName + '」に列「' + missing.join('」「') + '」がありません。');
+  return { headers: headers, rows: rowsFromValues_(values) };
+}
+
+// keyColumn が key の行（{ index, row }）。無ければ null。2 行あれば止めて知らせる
+function findUniqueRowForWrite_(ss, table, keyColumn, key, procedureLabel) {
+  var found = null;
+  for (var i = 0; i < table.rows.length; i += 1) {
+    if (String(table.rows[i][keyColumn] || '') !== key) continue;
+    if (found) failWriteAnomaly_(ss, procedureLabel, keyColumn + '「' + key + '」の行が 2 つあります。');
+    found = { index: i, row: table.rows[i] };
+  }
+  return found;
+}
+
+// データの異常（列の欠け・ID の重複）は要確認通知に出してから止める（W6）。通常の入力の誤りは通知しない
+function failWriteAnomaly_(ss, procedureLabel, message) {
+  notifyMembershipChatSafely_(ss, 'ANOMALY', {
+    '手続種別': procedureLabel,
+    '異常内容': message + ' 管理者がデータ構造を確認してください。',
+  });
+  throw new Error(message + ' 管理者に連絡してください（データは変わっていません）。');
+}
+
+// 読んだ行（found: { index, row }）の列を変える計画を積む（差分セルだけ。表に無い列は書かない＝今どおり）
+function txUpdateFoundRow_(tx, tableName, found, changes) {
+  var headers = txHeaders_(tx, tableName);
+  var orig = headers.map(function(h) { return found.row[h] === undefined ? '' : found.row[h]; });
+  var next = orig.slice();
+  Object.keys(changes).forEach(function(key) {
+    var c = headers.indexOf(key);
+    if (c >= 0) next[c] = changes[key];
+  });
+  txUpdateRow_(tx, tableName, found.index + 2, orig, next);
+}
+
+// v376.7: 研修の soft delete（削除フラグ=true）。物理削除しない。
+//   payload: { trainingId, operationId }
+//   返却: { trainingId, applicantCount, deleted: true, alreadyDeleted? } + operationId・alreadyApplied
+//   申込実績がある場合も削除可能（呼出側で警告表示 → 確認後実行する設計）。
+//   削除後は公開ポータル/admin dashboard から自動非表示（既存の !削除フラグ filter 経由）。
+function softDeleteTraining_(payload) {
+  return runTrainingDeleteFlagWrite_(payload, 'softDeleteTraining', true);
+}
+
+// v376.7: 研修の復元（削除フラグ=false）。soft delete の取消。返却: { trainingId, restored: true, alreadyActive? } + operationId・alreadyApplied
+function restoreTraining_(payload) {
+  return runTrainingDeleteFlagWrite_(payload, 'restoreTraining', false);
+}
+
+function runTrainingDeleteFlagWrite_(payload, actionName, deleted) {
+  var trainingId = String((payload && payload.trainingId) || '').trim();
+  if (!trainingId) throw new Error('trainingId が必要です。');
+  var operationId = normalizeOperationId_(payload.operationId);
+  var actorId = operationActorOf_(payload);
+  var ss = getOrCreateDatabase_();
+  var outcome = withScriptWriteLock_(function() {
+    return runRecordedOperation_({
+      ss: ss, operationId: operationId, actionName: actionName, boundary: APP_SECURITY_BOUNDARY, actorId: actorId,
+    }, function(tx) {
+      var table = readTableForWrite_(ss, TRAINING_TABLE_, TRAINING_REQUIRED_COLUMNS_, '研修の登録');
+      tx.headers[TRAINING_TABLE_] = table.headers;
+      var found = findUniqueRowForWrite_(ss, table, '研修ID', trainingId, '研修の登録');
+      if (!found) throw new Error('対象研修が見つかりません: ' + trainingId);
+      var isDeleted = toBoolean_(found.row['削除フラグ']);
+      if (deleted && isDeleted) return { trainingId: trainingId, applicantCount: 0, deleted: true, alreadyDeleted: true };
+      if (!deleted && !isDeleted) return { trainingId: trainingId, restored: true, alreadyActive: true };
+      txUpdateFoundRow_(tx, TRAINING_TABLE_, found, { '削除フラグ': deleted, '更新日時': new Date().toISOString() });
+      // 申込件数は削除の確認の参考（削除を止めない）
+      return deleted
+        ? { trainingId: trainingId, applicantCount: countActiveTrainingApplications_(ss, trainingId), deleted: true }
+        : { trainingId: trainingId, restored: true };
+    });
+  });
+  var result = outcome.result || {};
+  if (!outcome.alreadyApplied && !result.alreadyDeleted && !result.alreadyActive) clearTrainingCachesSafely_();
+  return Object.assign({}, result, { operationId: outcome.operationId, alreadyApplied: outcome.alreadyApplied });
+}
+
+// 取消されていない申込の件数（削除の確認の参考表示用）。読めなければ 0（削除を止めない・今どおり）
+function countActiveTrainingApplications_(ss, trainingId) {
+  try {
+    return getRowsAsObjects_(ss, 'T_研修申込').filter(function(r) {
+      return !toBoolean_(r['削除フラグ']) && String(r['研修ID'] || '') === trainingId && String(r['申込状態コード'] || '') !== 'CANCELED';
+    }).length;
+  } catch (e) {
+    return 0;
+  }
+}
+
+// 書けた後・鍵の外で研修のキャッシュを消す。消せなくても書き込みは済んでいるので止めない
+function clearTrainingCachesSafely_() {
+  try {
+    clearAllDataCache_();
+    clearAdminDashboardCache_();
+    clearTrainingManagementCache_();
+  } catch (e) {
+    Logger.log('[training cache] ' + (e && e.message ? e.message : String(e)));
+  }
+}
+
+/**
+ * 研修を新規登録または更新する。
+ * payload.id が空の場合は新規作成（operationId 必須）、ある場合は既存行の変更。
+ * 2026-11-02（docs/319 1.1 #5）: 申込の受付と同じスクリプトロックの中で保存する。
+ */
+function saveTraining_(payload) {
+  var lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+  var saved;
+  try {
+    saved = saveTrainingLocked_(payload);
+  } finally {
+    lock.releaseLock();
+  }
+  // 書けた後・鍵の外（W5）: 新しく書いたときだけ、差し替えた古いファイルをゴミ箱へ移し、キャッシュを消す
+  if (saved.wrote) {
+    saved.trashUrls.forEach(function(url) { trashFileFromUrlIfPossible_(url); });
+    clearTrainingCachesSafely_();
+  }
+  return saved.response;
+}
+
+// 研修の行に書く値（新規と変更で共通）。askMemberNumber は呼ぶ側が決める（変更で画面が送らなければ保存済みの値）
+function trainingColumnValuesFromPayload_(payload, lifecycleStatus, askMemberNumber) {
+  return {
+    '研修名': payload.title || '',
+    '開催日': payload.date || '',
+    '開催終了時刻': payload.endTime || '',
+    '定員': Number(payload.capacity || 0),
+    '開催場所': payload.location || '',
+    '研修状態コード': lifecycleStatus,
+    '主催者': payload.organizer || '',
+    '法定外研修フラグ': payload.isNonMandatory ? true : false,
+    '研修概要': payload.summary || '',
+    '研修内容': payload.description || '',
+    '費用JSON': payload.fees ? JSON.stringify(payload.fees) : '[]',
+    '申込開始日': payload.applicationOpenDate || '',
+    '申込締切日': payload.applicationCloseDate || '',
+    '講師': payload.instructor || '',
+    '案内状URL': payload.guidePdfUrl || '',
+    '案内状サムネイルURL': payload.thumbnailUrl || '',
+    '申込URL': payload.applicationUrl || '', // v376.30: 外部申込フォーム URL
+    '項目設定JSON': serializeTrainingOptions_(
+      payload.fieldConfig,
+      payload.cancelAllowed,
+      payload.inquiryPerson,
+      payload.inquiryContactType,
+      payload.inquiryContactValue,
+      payload.inquiryPhone,
+      payload.inquiryEmail,
+      askMemberNumber
+    ),
+  };
+}
+
+// 新しい研修ID（T + 8 桁）。読んだ表の研修ID と重ならないものを選ぶ
+function newTrainingId_(table) {
+  var used = {};
+  table.rows.forEach(function(r) { used[String(r['研修ID'] || '')] = true; });
+  for (var i = 0; i < 5; i += 1) {
+    var id = 'T' + Utilities.getUuid().split('-').join('').substring(0, 8).toUpperCase();
+    if (!used[id]) return id;
+  }
+  throw new Error('研修IDを採番できませんでした。もう一度お試しください。');
+}
+
+// 入力の確認 → 計画 → 1 回の書き込み（鍵の中で呼ぶ）。返却: { wrote, trashUrls, response }
 function saveTrainingLocked_(payload) {
   if (!payload) throw new Error('payload が空です。');
   // 2026-11-02（BR-22・docs/319 §5.5）: 画面と同じ確認（src/shared/trainingRules.mjs）を通し、誤りをまとめて返す。
@@ -14284,131 +14725,73 @@ function saveTrainingLocked_(payload) {
   // 管理者セッション情報
   var adminSession = payload.__adminSession || null;
   var adminEmail = adminSession ? String(adminSession.loginId || '') : '';
-  var adminPerm = adminSession ? String(adminSession.adminPermissionLevel || '') : '';
+  var id = String(payload.id || '');
+  // 新規は操作ID が要る（データ・IF §15.10）。入力の確認の後・DB を開く前に確かめる
+  var operationId = id ? '' : normalizeOperationId_(payload.operationId);
 
   var ss = getOrCreateDatabase_();
-  var sheet = ss.getSheetByName('T_研修');
-  if (!sheet) throw new Error('T_研修 シートが見つかりません。');
-
+  if (!ss.getSheetByName('T_研修')) throw new Error('T_研修 シートが見つかりません。');
   var now = new Date().toISOString();
-  var id = String(payload.id || '');
 
   if (id) {
-    // 既存行を更新
-    var found = findRowByColumnValue_(sheet, '研修ID', id);
+    // 既存行の変更: 差分セルだけを 1 回で書く（記録なし・データ・IF §15.1 の対象外）
+    var table = readTableForWrite_(ss, TRAINING_TABLE_, TRAINING_REQUIRED_COLUMNS_, '研修の登録');
+    var found = findUniqueRowForWrite_(ss, table, '研修ID', id, '研修の登録');
     if (!found) throw new Error('研修ID「' + id + '」が見つかりません。');
-    var cols = found.columns;
-    var row = found.row.slice();
+    var row = found.row;
 
     // docs/246 Phase 1-A: 旧 'TRAINING_REGISTRAR' ハードコードを trainingEditScope='OWN' 判定へ置換。
     // 挙動完全維持（LEGACY_ROLE_TRAINING_SCOPE で TR のみ OWN、他は ALL）。
     var trainingScope = adminSession ? String(adminSession.trainingEditScope || 'ALL').toUpperCase() : 'ALL';
     if (trainingScope === 'OWN') {
-      var registrarEmail = String(cols['登録者メール'] != null ? row[cols['登録者メール']] : '' || '').trim().toLowerCase();
+      var registrarEmail = String(row['登録者メール'] || '').trim().toLowerCase();
       if (!registrarEmail || registrarEmail !== adminEmail.toLowerCase()) {
         throw new Error('研修登録者は自身が登録した研修のみ編集可能です。');
       }
     }
 
-    function setCol(name, value) {
-      var idx = cols[name];
-      if (idx != null) row[idx] = value !== undefined ? value : '';
-    }
-
-    // v349: PDF / サムネイル差し替え時に旧ファイルを Drive 上で trashed する。
-    var oldPdfUrl = cols['案内状URL'] != null ? String(row[cols['案内状URL']] || '') : '';
-    var oldThumbUrl = cols['案内状サムネイルURL'] != null ? String(row[cols['案内状サムネイルURL']] || '') : '';
-    var newPdfUrl = String(payload.guidePdfUrl || '');
-    var newThumbUrl = String(payload.thumbnailUrl || '');
-    if (oldPdfUrl && oldPdfUrl !== newPdfUrl) {
-      trashFileFromUrlIfPossible_(oldPdfUrl);
-    }
-    if (oldThumbUrl && oldThumbUrl !== newThumbUrl) {
-      trashFileFromUrlIfPossible_(oldThumbUrl);
-    }
-
-    setCol('研修名', payload.title || '');
-    setCol('開催日', payload.date || '');
-    setCol('開催終了時刻', payload.endTime || '');
-    setCol('定員', Number(payload.capacity || 0));
-    setCol('開催場所', payload.location || '');
-    setCol('研修状態コード', lifecycleStatus);
-    setCol('主催者', payload.organizer || '');
-    setCol('法定外研修フラグ', payload.isNonMandatory ? true : false);
-    setCol('研修概要', payload.summary || '');
-    setCol('研修内容', payload.description || '');
-    setCol('費用JSON', payload.fees ? JSON.stringify(payload.fees) : '[]');
-    setCol('申込開始日', payload.applicationOpenDate || '');
-    setCol('申込締切日', payload.applicationCloseDate || '');
-    setCol('講師', payload.instructor || '');
-    setCol('案内状URL', payload.guidePdfUrl || '');
-    setCol('案内状サムネイルURL', payload.thumbnailUrl || '');
-    setCol('申込URL', payload.applicationUrl || ''); // v376.30: 外部申込フォーム URL
-    setCol('項目設定JSON', serializeTrainingOptions_(
-      payload.fieldConfig,
-      payload.cancelAllowed,
-      payload.inquiryPerson,
-      payload.inquiryContactType,
-      payload.inquiryContactValue,
-      payload.inquiryPhone,
-      payload.inquiryEmail,
+    var changes = trainingColumnValuesFromPayload_(payload, lifecycleStatus,
       // 画面が送らなかった（古い画面など）ときは、保存済みの設定を消さずに残す
-      typeof payload.askMemberNumber === 'boolean'
-        ? payload.askMemberNumber
-        : parseTrainingOptions_(cols['項目設定JSON'] != null ? row[cols['項目設定JSON']] : '').askMemberNumber
-    ));
-    setCol('更新日時', now);
+      typeof payload.askMemberNumber === 'boolean' ? payload.askMemberNumber : parseTrainingOptions_(row['項目設定JSON']).askMemberNumber);
+    changes['更新日時'] = now;
+    var tx = createSheetWriteTx_(ss);
+    tx.headers[TRAINING_TABLE_] = table.headers;
+    txUpdateFoundRow_(tx, TRAINING_TABLE_, found, changes);
+    commitUnrecordedWrite_(tx);
 
-    sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
-    clearAllDataCache_();
-    clearAdminDashboardCache_();
-    clearTrainingManagementCache_();
-    return buildTrainingSaveResponse_(payload, lifecycleStatus, Number((cols['申込者数'] != null ? row[cols['申込者数']] : payload.applicants) || 0));
+    // v349: PDF / サムネイル差し替え時に旧ファイルを Drive 上で trashed にする（書けた後・鍵の外で呼ぶ側が行う）
+    var trashUrls = [];
+    var oldPdfUrl = String(row['案内状URL'] || '');
+    var oldThumbUrl = String(row['案内状サムネイルURL'] || '');
+    if (oldPdfUrl && oldPdfUrl !== String(payload.guidePdfUrl || '')) trashUrls.push(oldPdfUrl);
+    if (oldThumbUrl && oldThumbUrl !== String(payload.thumbnailUrl || '')) trashUrls.push(oldThumbUrl);
+    var applicants = table.headers.indexOf('申込者数') >= 0 ? row['申込者数'] : payload.applicants;
+    return { wrote: true, trashUrls: trashUrls, response: buildTrainingSaveResponse_(payload, lifecycleStatus, Number(applicants || 0)) };
   }
 
-  // 新規作成
-  var newId = 'T' + Utilities.getUuid().replace(/-/g, '').substring(0, 8).toUpperCase();
-  appendRowsByHeaders_(ss, 'T_研修', [{
-    '研修ID': newId,
-    '研修名': payload.title || '',
-    '開催日': payload.date || '',
-    '開催終了時刻': payload.endTime || '',
-    '定員': Number(payload.capacity || 0),
-    '申込者数': 0,
-    '開催場所': payload.location || '',
-    '研修状態コード': lifecycleStatus,
-    '主催者': payload.organizer || '',
-    '法定外研修フラグ': payload.isNonMandatory ? true : false,
-    '研修概要': payload.summary || '',
-    '研修内容': payload.description || '',
-    '費用JSON': payload.fees ? JSON.stringify(payload.fees) : '[]',
-    '申込開始日': payload.applicationOpenDate || '',
-    '申込締切日': payload.applicationCloseDate || '',
-    '講師': payload.instructor || '',
-    '案内状URL': payload.guidePdfUrl || '',
-    '案内状サムネイルURL': payload.thumbnailUrl || '',
-    '申込URL': payload.applicationUrl || '', // v376.30: 外部申込フォーム URL
-    '項目設定JSON': serializeTrainingOptions_(
-      payload.fieldConfig,
-      payload.cancelAllowed,
-      payload.inquiryPerson,
-      payload.inquiryContactType,
-      payload.inquiryContactValue,
-      payload.inquiryPhone,
-      payload.inquiryEmail,
-      typeof payload.askMemberNumber === 'boolean' ? payload.askMemberNumber : null
-    ),
-    '登録者メール': adminEmail,
-    '作成日時': now,
-    '更新日時': now,
-    '削除フラグ': false,
-  }]);
-
-  payload.id = newId;
-  clearAllDataCache_();
-  clearAdminDashboardCache_();
-  clearTrainingManagementCache_();
-  return buildTrainingSaveResponse_(payload, lifecycleStatus, 0);
+  // 新規作成: 研修の行と操作記録を 1 回で書く。同じ操作ID の 2 回目は書かずに同じ研修ID を返す
+  var outcome = runRecordedOperation_({
+    ss: ss, operationId: operationId, actionName: 'saveTraining', boundary: APP_SECURITY_BOUNDARY, actorId: operationActorOf_(payload),
+  }, function(planTx) {
+    var newTable = readTableForWrite_(ss, TRAINING_TABLE_, TRAINING_REQUIRED_COLUMNS_, '研修の登録');
+    planTx.headers[TRAINING_TABLE_] = newTable.headers;
+    var newId = newTrainingId_(newTable);
+    var values = trainingColumnValuesFromPayload_(payload, lifecycleStatus,
+      typeof payload.askMemberNumber === 'boolean' ? payload.askMemberNumber : null);
+    values['研修ID'] = newId;
+    values['申込者数'] = 0;
+    values['登録者メール'] = adminEmail;
+    values['作成日時'] = now;
+    values['更新日時'] = now;
+    values['削除フラグ'] = false;
+    txAppend_(planTx, TRAINING_TABLE_, values);
+    return { trainingId: newId, created: true };
+  });
+  payload.id = String((outcome.result && outcome.result.trainingId) || '');
+  var response = buildTrainingSaveResponse_(payload, lifecycleStatus, 0);
+  response.operationId = outcome.operationId;
+  response.alreadyApplied = outcome.alreadyApplied;
+  return { wrote: !outcome.alreadyApplied, trashUrls: [], response: response };
 }
 
 /**
@@ -15625,11 +16008,19 @@ function regenerateThumbnailForTraining_(payload) {
     if (!newThumbUrl) {
       return { trainingId: trainingId, thumbnailUrl: '', thumbnailGenerationStatus: 'pending', reason: 'thumbnail_not_ready' };
     }
-    updateTrainingThumbnailUrlByRowId_(ss, trainingId, newThumbUrl);
-    if (oldThumb) trashFileFromUrlIfPossible_(oldThumb);
-    clearAllDataCache_();
-    clearAdminDashboardCache_();
-    clearTrainingManagementCache_();
+    // 2026-12-20（docs/340 §13・W2・W5）: PNG を作るのは鍵の外（PDF の変換を最大 25 秒待つ）。
+    // 研修の行は鍵の中で読み直し、URL と更新日時を 1 回で書く。書けなかったら新しい PNG をゴミ箱へ移し、
+    // 書けたか分からないときは残す（行が新しい PNG を指しているかもしれない）。古い PNG は書けた後に移す
+    var status = writeTrainingThumbnailUrl_(ss, trainingId, newThumbUrl);
+    if (status === 'NOT_APPLIED' || status === 'NOT_FOUND') {
+      trashFileFromUrlIfPossible_(newThumbUrl);
+      return { trainingId: trainingId, thumbnailUrl: '', thumbnailGenerationStatus: 'failed', reason: status === 'NOT_FOUND' ? 'training_not_found' : 'write_failed' };
+    }
+    if (status !== 'APPLIED') {
+      return { trainingId: trainingId, thumbnailUrl: '', thumbnailGenerationStatus: 'failed', reason: 'write_unknown' };
+    }
+    if (oldThumb && oldThumb !== newThumbUrl) trashFileFromUrlIfPossible_(oldThumb);
+    clearTrainingCachesSafely_();
     return { trainingId: trainingId, thumbnailUrl: newThumbUrl, thumbnailGenerationStatus: 'generated' };
   } catch (e) {
     Logger.log('regenerateThumbnailForTraining_: error trainingId=' + trainingId + ' msg=' + e.message);
@@ -15752,6 +16143,20 @@ function generateAndSaveThumbnailForPdf_(pdfFileId, folder) {
  * 誤って呼ばれても damage は「サムネイル再生成」だけで非破壊。元 PDF が現 deployer
  * から不可視 (Drive REST 404) のものはスキップして失敗扱い + 理由をログへ。
  */
+
+// 研修の案内状サムネイルURL と更新日時を、鍵の中で読み直してから 1 回の一括書き込みで書く（記録なし・1 行の上書き）。
+// 戻り: 'APPLIED' / 'NOT_APPLIED' / 'UNKNOWN' / 'NOT_FOUND'（研修が無い・削除された）。列の欠け・ID の重複は止めて知らせる
+function writeTrainingThumbnailUrl_(ss, trainingId, thumbUrl) {
+  return withScriptWriteLock_(function() {
+    var table = readTableForWrite_(ss, TRAINING_TABLE_, ['研修ID', '案内状サムネイルURL', '更新日時', '削除フラグ'], '研修の登録');
+    var found = findUniqueRowForWrite_(ss, table, '研修ID', trainingId, '研修の登録');
+    if (!found || toBoolean_(found.row['削除フラグ'])) return 'NOT_FOUND';
+    var tx = createSheetWriteTx_(ss);
+    tx.headers[TRAINING_TABLE_] = table.headers;
+    txUpdateFoundRow_(tx, TRAINING_TABLE_, found, { '案内状サムネイルURL': thumbUrl, '更新日時': new Date().toISOString() });
+    return txCommit_(tx).status;
+  });
+}
 
 function updateTrainingThumbnailUrlByRowId_(ss, trainingId, thumbUrl) {
   var sheet = ss.getSheetByName('T_研修');
@@ -16235,6 +16640,17 @@ function seedScreenTextTemplates_(ss) {
   invalidateSettingsCache_(); // docs/330 §4.2: 書いた後に設定のキャッシュを捨てる
 }
 
+// 書く計画に使った表から、書いた後の定型文の一覧を作る（一括書き込みの後に読み直すと古い内容が返る・TRD §3.3 W2）。
+// 並びと絞り込みは一覧の読み（listScreenTextTemplates_）と同じ
+function screenTextTemplatesFromTable_(table) {
+  return table.rows.map(function(found) { return found.row; })
+    .filter(function(row) { return String(row['テンプレートID'] || '') && !toBoolean_(row['削除フラグ']); })
+    .map(screenTextTemplateRowToObject_)
+    .sort(function(a, b) { return a.sortOrder - b.sortOrder || (a.id < b.id ? -1 : 1); });
+}
+
+// 2026-12-20 docs/340 §14: 鍵の中で読む → 確かめる → 1 回の一括書き込み。新規（サーバーが採番して行を足す）は操作ID 必須、
+// 編集は 1 行の上書きなので対象外（データ・IF §15.11）。設定のキャッシュの消去は書けた後・鍵の外（W5）
 function saveScreenTextTemplate_(payload) {
   payload = payload || {};
   var purpose = findScreenTextTemplatePurpose_(payload.purpose);
@@ -16247,57 +16663,57 @@ function saveScreenTextTemplate_(payload) {
   if (body.length > 2000) throw new Error('定型文の本文は 2000 文字以内で入力してください。');
   var sortOrder = Number(payload.sortOrder || 0);
   if (!isFinite(sortOrder) || sortOrder < 0 || sortOrder > 999) sortOrder = 0;
+  var id = String(payload.id || '').trim();
 
-  var ss = getOrCreateDatabase_();
-  initializeSchemaIfNeeded_(ss);
-  var sheet = ss.getSheetByName('T_画面文テンプレート');
-  if (!sheet) throw new Error('T_画面文テンプレート が初期化されていません。');
-  // 2026-10-26: 削除・設定の保存と食い違わないよう、確かめてから書くまでをロックの中で行う（initializeSchemaIfNeeded_ も同じロックを取るので、その後に取る）
-  var lock = LockService.getScriptLock();
-  lock.waitLock(LOCK_WAIT_TIMEOUT_MS);
-  try {
+  var templates = null;
+  // 2026-10-26: 削除・設定の保存と食い違わないよう、確かめてから書くまでをロックの中で行う
+  var outcome = runSettingsWrite_(payload, 'saveScreenTextTemplate', !id, function(tx, ss) {
+    if (!ss.getSheetByName('T_画面文テンプレート')) throw new Error('T_画面文テンプレート が初期化されていません。');
+    var table = readSettingsTableForTx_(tx, 'T_画面文テンプレート');
+    assertSettingsColumns_(ss, table, ['テンプレートID', '用途コード', '名前', '本文', '表示順', '更新日時', '削除フラグ']);
     var now = new Date().toISOString();
-    var id = String(payload.id || '').trim();
     // 選ぶときに見分けられるよう、同じ用途の中で同じ名前は付けない
-    var sameName = listScreenTextTemplates_(ss).some(function(t) { return t.purpose === purpose.code && t.id !== id && t.name.trim() === name; });
+    var sameName = screenTextTemplatesFromTable_(table).some(function(t) { return t.purpose === purpose.code && t.id !== id && t.name.trim() === name; });
     if (sameName) throw new Error('この用途には「' + name + '」という名前の定型文がすでにあります。別の名前にしてください。');
     if (!id) {
-      id = 'STT-' + Utilities.getUuid().substring(0, 8);
-      appendRowsByHeaders_(ss, 'T_画面文テンプレート', [{ 'テンプレートID': id, '用途コード': purpose.code, '名前': name, '本文': body,
-        '表示順': sortOrder, '作成日時': now, '更新日時': now, '削除フラグ': false }]);
-      invalidateSettingsCache_(); // docs/330 §4.2: 書いた後に設定のキャッシュを捨てる
-      return { id: id, created: true, templates: listScreenTextTemplates_(ss) };
+      var newId = 'STT-' + Utilities.getUuid().substring(0, 8);
+      txAppendSettingsRow_(tx, table, { 'テンプレートID': newId, '用途コード': purpose.code, '名前': name, '本文': body,
+        '表示順': sortOrder, '作成日時': now, '更新日時': now, '削除フラグ': false });
+      templates = screenTextTemplatesFromTable_(table);
+      return { id: newId, created: true }; // 記録に名前・本文を入れない
     }
-    var found = findRowByColumnValue_(sheet, 'テンプレートID', id);
-    if (!found || toBoolean_(found.row[found.columns['削除フラグ']])) throw new Error('対象の定型文が見つかりません。');
-    if (String(found.row[found.columns['用途コード']] || '') !== purpose.code) throw new Error('定型文の用途は変えられません。');
-    var row = found.row.slice();
-    row[found.columns['名前']] = name;
-    row[found.columns['本文']] = body;
-    row[found.columns['表示順']] = sortOrder;
-    row[found.columns['更新日時']] = now;
-    sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
-    invalidateSettingsCache_(); // docs/330 §4.2: 書いた後に設定のキャッシュを捨てる
-    return { id: id, updated: true, templates: listScreenTextTemplates_(ss) };
-  } finally {
-    lock.releaseLock();
-  }
+    var found = null;
+    for (var f = 0; f < table.rows.length; f += 1) {
+      if (String(table.rows[f].row['テンプレートID'] || '') === id) { found = table.rows[f]; break; }
+    }
+    if (!found || toBoolean_(found.row['削除フラグ'])) throw new Error('対象の定型文が見つかりません。');
+    if (String(found.row['用途コード'] || '') !== purpose.code) throw new Error('定型文の用途は変えられません。');
+    txUpdateSettingsRow_(tx, table, found, { '名前': name, '本文': body, '表示順': sortOrder, '更新日時': now });
+    templates = screenTextTemplatesFromTable_(table);
+    return { id: id, updated: true };
+  });
+  // 同じ操作ID の 2 回目はこの実行で書いていないので、一覧はそのまま読める
+  if (outcome.alreadyApplied) return settingsWriteAnswer_(outcome, { templates: listScreenTextTemplates_(getOrCreateDatabase_()) });
+  invalidateSettingsCache_(); // docs/330 §4.2: 書いた後に設定のキャッシュを捨てる（鍵の外）
+  return settingsWriteAnswer_(outcome, { templates: templates });
 }
 
+// 2026-12-20 docs/340 §14: 削除は状態を進めるので操作ID 必須（データ・IF §15.11）。確かめてから書くまでを鍵の中で 1 回の一括書き込み
 function deleteScreenTextTemplate_(payload) {
   var id = String((payload && payload.id) || '').trim();
   if (!id) throw new Error('定型文の ID が空です。');
-  var ss = getOrCreateDatabase_();
-  initializeSchemaIfNeeded_(ss);
-  var sheet = ss.getSheetByName('T_画面文テンプレート');
-  if (!sheet) throw new Error('T_画面文テンプレート が初期化されていません。');
+  var templates = null;
   // 2026-10-26: 2 人が同じ用途の別の定型文を同時に消して 0 件になる・設定の保存と同時に選ばれた定型文を消す、を防ぐ
-  var lock = LockService.getScriptLock();
-  lock.waitLock(LOCK_WAIT_TIMEOUT_MS);
-  try {
-    var found = findRowByColumnValue_(sheet, 'テンプレートID', id);
-    if (!found || toBoolean_(found.row[found.columns['削除フラグ']])) throw new Error('対象の定型文が見つかりません。');
-    var purpose = findScreenTextTemplatePurpose_(found.row[found.columns['用途コード']]);
+  var outcome = runSettingsWrite_(payload, 'deleteScreenTextTemplate', true, function(tx, ss) {
+    if (!ss.getSheetByName('T_画面文テンプレート')) throw new Error('T_画面文テンプレート が初期化されていません。');
+    var table = readSettingsTableForTx_(tx, 'T_画面文テンプレート');
+    assertSettingsColumns_(ss, table, ['テンプレートID', '用途コード', '更新日時', '削除フラグ']);
+    var found = null;
+    for (var f = 0; f < table.rows.length; f += 1) {
+      if (String(table.rows[f].row['テンプレートID'] || '') === id) { found = table.rows[f]; break; }
+    }
+    if (!found || toBoolean_(found.row['削除フラグ'])) throw new Error('対象の定型文が見つかりません。');
+    var purpose = findScreenTextTemplatePurpose_(found.row['用途コード']);
     var map = getSystemSettingMap_(ss);
     // 書き込む前に止める: 選ばれている定型文・その用途の最後の 1 件
     for (var i = 0; i < SCREEN_TEXT_TEMPLATE_PURPOSES_.length; i += 1) {
@@ -16305,17 +16721,15 @@ function deleteScreenTextTemplate_(payload) {
         throw new Error('この定型文は「' + SCREEN_TEXT_TEMPLATE_PURPOSES_[i].label + '」で使われています。先に別の定型文を選んで保存してください。');
       }
     }
-    var sameKind = listScreenTextTemplates_(ss).filter(function(t) { return purpose && t.purpose === purpose.code; });
+    var sameKind = screenTextTemplatesFromTable_(table).filter(function(t) { return purpose && t.purpose === purpose.code; });
     if (sameKind.length <= 1) throw new Error('この用途の定型文は最後の 1 件なので削除できません。');
-    var row = found.row.slice();
-    row[found.columns['削除フラグ']] = true;
-    row[found.columns['更新日時']] = new Date().toISOString();
-    sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
-    invalidateSettingsCache_(); // docs/330 §4.2: 書いた後に設定のキャッシュを捨てる
-    return { id: id, deleted: true, templates: listScreenTextTemplates_(ss) };
-  } finally {
-    lock.releaseLock();
-  }
+    txUpdateSettingsRow_(tx, table, found, { '削除フラグ': true, '更新日時': new Date().toISOString() });
+    templates = screenTextTemplatesFromTable_(table);
+    return { id: id, deleted: true };
+  });
+  if (outcome.alreadyApplied) return settingsWriteAnswer_(outcome, { templates: listScreenTextTemplates_(getOrCreateDatabase_()) });
+  invalidateSettingsCache_(); // docs/330 §4.2: 書いた後に設定のキャッシュを捨てる（鍵の外）
+  return settingsWriteAnswer_(outcome, { templates: templates });
 }
 
 // 設定の保存で、選んだ定型文の ID を確かめる（存在する・削除済みでない・同じ用途）
@@ -17547,76 +17961,108 @@ function listMailTemplates_(payload) {
 }
 
 // 汎用保存。payload.id 一致で上書き update、無ければ新規 insert。
+// 2026-12-20（データ・IF §15.10）: 新規は操作ID 必須で、行と操作記録を鍵の中の 1 回の一括書き込みで書く（同じ操作ID の 2 回目は書かない）。
+// 変更は差分セルだけを 1 回で書く（記録なし・1 行の上書き）
 function saveMailTemplate_(payload) {
+  return saveMailTemplateAs_(payload, 'saveMailTemplate');
+}
+
+var MAIL_TEMPLATE_TABLE_ = 'T_メールテンプレート';
+var MAIL_TEMPLATE_REQUIRED_COLUMNS_ = ['テンプレートID', 'カテゴリ', '名前', '件名', '本文', '削除フラグ', '更新日時'];
+
+function saveMailTemplateAs_(payload, actionName) {
   if (!payload) throw new Error('payload が空です。');
   var category = normalizeMailTemplateCategory_(payload.category);
   if (!String(payload.name || '').trim()) throw new Error('テンプレート名は必須です。');
+  var id = payload.id ? String(payload.id) : '';
+  var operationId = id ? '' : normalizeOperationId_(payload.operationId);
+  var actorId = id ? '' : operationActorOf_(payload);
   var ss = getOrCreateDatabase_();
   initializeSchemaIfNeeded_(ss);
-  var sheet = ss.getSheetByName('T_メールテンプレート');
-  if (!sheet) throw new Error('T_メールテンプレート シートが見つかりません。');
+  if (!ss.getSheetByName(MAIL_TEMPLATE_TABLE_)) throw new Error('T_メールテンプレート シートが見つかりません。');
   var nowIso = new Date().toISOString();
   var name = String(payload.name).trim();
   var subject = String(payload.subject || '');
   var body = String(payload.body || '');
-  var id = payload.id ? String(payload.id) : '';
 
   if (id) {
-    // 上書き update
-    var found = findRowByColumnValue_(sheet, 'テンプレートID', id);
-    if (!found || toBoolean_(found.row[found.columns['削除フラグ']])) {
-      throw new Error('更新対象のテンプレートが見つかりません。');
-    }
-    var existingCategory = String(found.row[found.columns['カテゴリ']] || '').toUpperCase();
-    var createdAt = String(found.row[found.columns['作成日時']] || '');
-    var isDefault = toBoolean_(found.row[found.columns['既定フラグ']]);
-    var row = found.row.slice();
-    row[found.columns['名前']] = name;
-    row[found.columns['件名']] = subject;
-    row[found.columns['本文']] = body;
-    row[found.columns['更新日時']] = nowIso;
-    sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
-    return {
-      id: id, category: existingCategory || category, name: name, subject: subject, body: body,
-      isDefault: isDefault, savedAt: nowIso, updatedAt: nowIso, createdAt: createdAt,
-    };
+    // 上書き update（差分セルだけ）
+    return withScriptWriteLock_(function() {
+      var table = readTableForWrite_(ss, MAIL_TEMPLATE_TABLE_, MAIL_TEMPLATE_REQUIRED_COLUMNS_, 'メールの書式');
+      var found = findUniqueRowForWrite_(ss, table, 'テンプレートID', id, 'メールの書式');
+      if (!found || toBoolean_(found.row['削除フラグ'])) {
+        throw new Error('更新対象のテンプレートが見つかりません。');
+      }
+      var tx = createSheetWriteTx_(ss);
+      tx.headers[MAIL_TEMPLATE_TABLE_] = table.headers;
+      txUpdateFoundRow_(tx, MAIL_TEMPLATE_TABLE_, found, { '名前': name, '件名': subject, '本文': body, '更新日時': nowIso });
+      commitUnrecordedWrite_(tx);
+      var existingCategory = String(found.row['カテゴリ'] || '').toUpperCase();
+      return {
+        id: id, category: existingCategory || category, name: name, subject: subject, body: body,
+        isDefault: toBoolean_(found.row['既定フラグ']), savedAt: nowIso, updatedAt: nowIso, createdAt: String(found.row['作成日時'] || ''),
+      };
+    });
   }
 
-  // 新規 insert
-  var newId = Utilities.getUuid();
-  appendRowsByHeaders_(ss, 'T_メールテンプレート', [{
-    'テンプレートID': newId,
-    'カテゴリ': category,
-    '名前': name,
-    '件名': subject,
-    '本文': body,
-    '既定フラグ': false,
-    '作成日時': nowIso,
-    '更新日時': nowIso,
-    '削除フラグ': false,
-  }]);
+  // 新規 insert（記録つき）。記録には件名・本文を入れない
+  var outcome = withScriptWriteLock_(function() {
+    return runRecordedOperation_({
+      ss: ss, operationId: operationId, actionName: actionName, boundary: APP_SECURITY_BOUNDARY, actorId: actorId,
+    }, function(tx) {
+      tx.headers[MAIL_TEMPLATE_TABLE_] = readTableForWrite_(ss, MAIL_TEMPLATE_TABLE_, MAIL_TEMPLATE_REQUIRED_COLUMNS_, 'メールの書式').headers;
+      var newId = Utilities.getUuid();
+      txAppend_(tx, MAIL_TEMPLATE_TABLE_, {
+        'テンプレートID': newId,
+        'カテゴリ': category,
+        '名前': name,
+        '件名': subject,
+        '本文': body,
+        '既定フラグ': false,
+        '作成日時': nowIso,
+        '更新日時': nowIso,
+        '削除フラグ': false,
+      });
+      return { id: newId, created: true, savedAt: nowIso };
+    });
+  });
+  var saved = outcome.result || {};
+  var savedAt = String(saved.savedAt || nowIso);
   return {
-    id: newId, category: category, name: name, subject: subject, body: body,
-    isDefault: false, savedAt: nowIso, updatedAt: nowIso, createdAt: nowIso,
+    id: String(saved.id || ''), category: category, name: name, subject: subject, body: body,
+    isDefault: false, savedAt: savedAt, updatedAt: savedAt, createdAt: savedAt,
+    operationId: outcome.operationId, alreadyApplied: outcome.alreadyApplied,
   };
 }
 
-// 汎用削除（soft delete）。
+// 汎用削除（soft delete）。操作ID 必須・記録つき（2 回目は「見つかりません」で断らず前の結果を返す）
 function deleteMailTemplate_(payload) {
+  return deleteMailTemplateAs_(payload, 'deleteMailTemplate');
+}
+
+function deleteMailTemplateAs_(payload, actionName) {
   if (!payload || !payload.id) throw new Error('テンプレートIDは必須です。');
+  var id = String(payload.id);
+  var operationId = normalizeOperationId_(payload.operationId);
+  var actorId = operationActorOf_(payload);
   var ss = getOrCreateDatabase_();
   initializeSchemaIfNeeded_(ss);
-  var sheet = ss.getSheetByName('T_メールテンプレート');
-  if (!sheet) throw new Error('T_メールテンプレート シートが見つかりません。');
-  var found = findRowByColumnValue_(sheet, 'テンプレートID', String(payload.id));
-  if (!found || toBoolean_(found.row[found.columns['削除フラグ']])) {
-    throw new Error('指定テンプレートが見つかりません。');
-  }
-  var row = found.row.slice();
-  row[found.columns['削除フラグ']] = true;
-  row[found.columns['更新日時']] = new Date().toISOString();
-  sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
-  return { deletedId: String(payload.id) };
+  if (!ss.getSheetByName(MAIL_TEMPLATE_TABLE_)) throw new Error('T_メールテンプレート シートが見つかりません。');
+  var outcome = withScriptWriteLock_(function() {
+    return runRecordedOperation_({
+      ss: ss, operationId: operationId, actionName: actionName, boundary: APP_SECURITY_BOUNDARY, actorId: actorId,
+    }, function(tx) {
+      var table = readTableForWrite_(ss, MAIL_TEMPLATE_TABLE_, MAIL_TEMPLATE_REQUIRED_COLUMNS_, 'メールの書式');
+      tx.headers[MAIL_TEMPLATE_TABLE_] = table.headers;
+      var found = findUniqueRowForWrite_(ss, table, 'テンプレートID', id, 'メールの書式');
+      if (!found || toBoolean_(found.row['削除フラグ'])) {
+        throw new Error('指定テンプレートが見つかりません。');
+      }
+      txUpdateFoundRow_(tx, MAIL_TEMPLATE_TABLE_, found, { '削除フラグ': true, '更新日時': new Date().toISOString() });
+      return { deletedId: id };
+    });
+  });
+  return { deletedId: id, operationId: outcome.operationId, alreadyApplied: outcome.alreadyApplied };
 }
 
 // 旧 T_システム設定 の CREDENTIAL_EMAIL_TEMPLATES（JSON 配列）を T_メールテンプレート へ移行。
@@ -17663,13 +18109,15 @@ function getCredentialEmailTemplates_() {
 
 function saveCredentialEmailTemplate_(payload) {
   payload = payload || {};
-  return saveMailTemplate_({
+  // 2026-12-20: 操作ID と管理者のセッションを渡し、自分の action 名で記録する（以前は新しい payload を作って落としていた）
+  return saveMailTemplateAs_({
     id: payload.id, category: 'CREDENTIAL', name: payload.name, subject: payload.subject, body: payload.body,
-  });
+    operationId: payload.operationId, __adminSession: payload.__adminSession,
+  }, 'saveCredentialEmailTemplate');
 }
 
 function deleteCredentialEmailTemplate_(payload) {
-  return deleteMailTemplate_(payload);
+  return deleteMailTemplateAs_(payload, 'deleteCredentialEmailTemplate');
 }
 
 // ── 一括メール テンプレート管理（v224）──────────────────
@@ -17683,42 +18131,88 @@ function getBulkMailTemplates_() {
   try { return JSON.parse(raw); } catch (e) { return []; }
 }
 
+// 2026-12-20（データ・IF §15.10）: 書くのは T_システム設定 の BULK_MAIL_TEMPLATES の 1 行だけ（設定の表の全行を書き戻さない）。
+// 鍵の中で表を読み直し、1 回の一括書き込みで書く。新規・削除は操作ID 必須で記録つき、変更は記録なし。設定のキャッシュは書けた後に捨てる
+var BULK_MAIL_TEMPLATES_KEY_ = 'BULK_MAIL_TEMPLATES';
+
+// mutate(templates) は { templates, result } を返す（断るときは例外）。operationId が空なら記録しない
+function runBulkMailTemplatesWrite_(payload, actionName, operationId, mutate) {
+  var ss = getOrCreateDatabase_();
+  var actorId = operationId ? operationActorOf_(payload) : '';
+  var plan = function(tx) {
+    var table = readTableForWrite_(ss, 'T_システム設定', ['設定キー', '設定値', '更新日時'], 'メールの書式');
+    tx.headers['T_システム設定'] = table.headers;
+    var found = findUniqueRowForWrite_(ss, table, '設定キー', BULK_MAIL_TEMPLATES_KEY_, 'メールの書式');
+    var templates = [];
+    var raw = found ? String(found.row['設定値'] || '') : '';
+    if (raw) {
+      try { templates = JSON.parse(raw); } catch (e) { templates = null; }
+      // 読めない内容を空の一覧で上書きしない
+      if (!templates || typeof templates.length !== 'number') throw new Error('一括メールの書式の保存内容を読めません。管理者に連絡してください（データは変わっていません）。');
+    }
+    var next = mutate(templates);
+    var value = JSON.stringify(next.templates);
+    var nowIso = new Date().toISOString();
+    if (found) {
+      txUpdateFoundRow_(tx, 'T_システム設定', found, { '設定値': value, '更新日時': nowIso });
+    } else {
+      txAppend_(tx, 'T_システム設定', { '設定キー': BULK_MAIL_TEMPLATES_KEY_, '設定値': value, '説明': '一括メールテンプレート一覧（JSON）', '更新日時': nowIso });
+    }
+    return next.result;
+  };
+  var outcome = withScriptWriteLock_(function() {
+    if (operationId) {
+      return runRecordedOperation_({
+        ss: ss, operationId: operationId, actionName: actionName, boundary: APP_SECURITY_BOUNDARY, actorId: actorId,
+      }, plan);
+    }
+    var tx = createSheetWriteTx_(ss);
+    var result = plan(tx);
+    commitUnrecordedWrite_(tx);
+    return { result: result, alreadyApplied: false, operationId: '' };
+  });
+  if (!outcome.alreadyApplied) invalidateSettingsCache_();
+  return outcome;
+}
+
 function saveBulkMailTemplate_(payload) {
   if (!payload || !String(payload.name || '').trim()) throw new Error('テンプレート名は必須です。');
-  var ss = getOrCreateDatabase_();
-  var templates = getBulkMailTemplates_();
-  var id = payload.id ? String(payload.id) : Utilities.getUuid();
-  var now = new Date().toISOString();
-  var idx = templates.findIndex(function(t) { return t.id === id; });
+  var givenId = payload.id ? String(payload.id) : '';
+  var operationId = givenId ? '' : normalizeOperationId_(payload.operationId);
   var record = {
-    id: id,
+    id: givenId,
     name: String(payload.name).trim(),
     subject: String(payload.subject || ''),
     body: String(payload.body || ''),
-    savedAt: now,
+    savedAt: new Date().toISOString(),
   };
-  if (idx >= 0) {
-    templates[idx] = record;
-  } else {
-    templates.push(record);
+  var outcome = runBulkMailTemplatesWrite_(payload, 'saveBulkMailTemplate', operationId, function(templates) {
+    if (!record.id) record.id = Utilities.getUuid();
+    var idx = -1;
+    for (var i = 0; i < templates.length; i += 1) if (templates[i] && templates[i].id === record.id) idx = i;
+    // 見つからない id の保存は今どおり追加になる
+    if (idx >= 0) templates[idx] = record; else templates.push(record);
+    return { templates: templates, result: givenId ? {} : { id: record.id, created: true, savedAt: record.savedAt } };
+  });
+  if (!givenId) {
+    record.id = String((outcome.result && outcome.result.id) || record.id);
+    if (outcome.result && outcome.result.savedAt) record.savedAt = String(outcome.result.savedAt);
+    record.operationId = outcome.operationId;
+    record.alreadyApplied = outcome.alreadyApplied;
   }
-  batchUpsertSystemSettings_(ss, [
-    { key: 'BULK_MAIL_TEMPLATES', value: JSON.stringify(templates), description: '一括メールテンプレート一覧（JSON）' }
-  ]);
   return record;
 }
 
 function deleteBulkMailTemplate_(payload) {
   if (!payload || !payload.id) throw new Error('テンプレートIDは必須です。');
-  var ss = getOrCreateDatabase_();
-  var templates = getBulkMailTemplates_();
-  var before = templates.length;
-  templates = templates.filter(function(t) { return t.id !== String(payload.id); });
-  if (templates.length === before) throw new Error('指定テンプレートが見つかりません。');
-  batchUpsertSystemSettings_(ss, [
-    { key: 'BULK_MAIL_TEMPLATES', value: JSON.stringify(templates), description: '一括メールテンプレート一覧（JSON）' }
-  ]);
-  return { deletedId: payload.id };
+  var id = String(payload.id);
+  var operationId = normalizeOperationId_(payload.operationId);
+  var outcome = runBulkMailTemplatesWrite_(payload, 'deleteBulkMailTemplate', operationId, function(templates) {
+    var kept = templates.filter(function(t) { return !(t && t.id === id); });
+    if (kept.length === templates.length) throw new Error('指定テンプレートが見つかりません。');
+    return { templates: kept, result: { deletedId: id } };
+  });
+  return { deletedId: payload.id, operationId: outcome.operationId, alreadyApplied: outcome.alreadyApplied };
 }
 
 function getAdminEmailAliases_() {
@@ -18162,6 +18656,109 @@ function sendMailViaGmailApi_(params) {
     + '。送信元エイリアスが「名前として送信」に登録済みか、gmail.send の承認が済んでいるか確認してください。');
 }
 
+// ── メールの送信の二重送信と時間切れ（2026-12-20・TRD §3.3 W3・データ・IF §15.10・docs/340 §13.3）──────────
+// 送る前に「送信を始めた」記録（結果JSON の status: 'SENDING'）を鍵の中の 1 回の一括書き込みで書き、メールは鍵の外で送る。
+// 同じ操作ID の 2 回目は送らずに前の結果を返す。処理の開始から MAIL_SEND_TIME_BUDGET_MS_ を過ぎたら残りを送らず
+// （GAS の 6 分の時間切れで、誰に送ったか分からなくなるのを避ける）、送り終えたら記録を件数で書き直す。
+// 記録には件数だけを入れる（宛先・氏名・件名・本文を入れない）
+var MAIL_SEND_TIME_BUDGET_MS_ = 270000;
+
+// 送る前の記録。戻り: runRecordedOperation_ と同じ { result, alreadyApplied, operationId }。書けなければ例外（1 通も送らない）
+function recordMailSendStart_(ss, operationId, actionName, actorId, summary) {
+  return withScriptWriteLock_(function() {
+    return runRecordedOperation_({
+      ss: ss, operationId: operationId, actionName: actionName, boundary: APP_SECURITY_BOUNDARY, actorId: actorId,
+    }, function() {
+      var started = { status: 'SENDING' };
+      Object.keys(summary || {}).forEach(function(k) { started[k] = summary[k]; });
+      return started;
+    });
+  });
+}
+
+// items: [{ key, name, email, preError? }]。sendOne(item) は deliverMail_ の戻りを返す（例外は失敗に数える）。
+// 戻り: { sent, suppressed, suppressedReason, deliveryMode, failed: [{ item, error }], unsent: [item] }
+function sendMailItemsWithinBudget_(items, startedAtMs, sendOne) {
+  var out = { sent: 0, suppressed: 0, suppressedReason: '', deliveryMode: 'LIVE', failed: [], unsent: [] };
+  for (var i = 0; i < items.length; i += 1) {
+    var item = items[i];
+    if (Date.now() - startedAtMs > MAIL_SEND_TIME_BUDGET_MS_) {
+      out.unsent.push(item);
+      continue;
+    }
+    if (item.preError) {
+      out.failed.push({ item: item, error: item.preError });
+      continue;
+    }
+    try {
+      var delivered = sendOne(item);
+      // 配信停止・カテゴリ無効で止まった分を「送信済み」に数えない
+      if (delivered && delivered.sent === false) {
+        out.suppressed += 1;
+        out.suppressedReason = String(delivered.reason || out.suppressedReason);
+      } else {
+        out.sent += 1;
+        if (delivered && delivered.mode && delivered.mode !== 'LIVE') out.deliveryMode = delivered.mode;
+      }
+    } catch (e) {
+      out.failed.push({ item: item, error: e && e.message ? e.message : String(e) });
+    }
+  }
+  return out;
+}
+
+// 送り終えた件数の要約（記録に書く形）。extra は trainingId・notFound・excluded など
+function mailSendSummary_(total, outcome, extra) {
+  var summary = {
+    status: outcome.unsent.length ? 'PARTIAL' : 'DONE',
+    total: total,
+    sent: outcome.sent,
+    suppressed: outcome.suppressed,
+    failed: outcome.failed.length,
+    unsent: outcome.unsent.length,
+  };
+  Object.keys(extra || {}).forEach(function(k) { summary[k] = extra[k]; });
+  return summary;
+}
+
+// 送り直しで選び直す宛先のキー: 送れなかったもの（メールアドレスが無いものを除く）と、送っていないもの
+function mailRetryKeys_(outcome) {
+  var keys = [];
+  outcome.failed.forEach(function(f) { if (!f.item.preError) keys.push(f.item.key); });
+  outcome.unsent.forEach(function(item) { keys.push(item.key); });
+  return keys;
+}
+
+// 操作記録の結果JSON を書き直す（送り終えた件数）。同じ実行で一括書き込みの後なので Sheets API で読む（docs/317 P0）。
+// 戻り: 'APPLIED' / 'NOT_APPLIED' / 'UNKNOWN' / 'NOT_FOUND'。失敗しても例外にしない（メールは送った後なので）
+function updateOperationRecordResult_(ss, operationId, result) {
+  try {
+    return withScriptWriteLock_(function() {
+      var values = fetchSheetsValuesBatch_(ss, ["'" + OPERATION_RECORD_TABLE_ + "'"], 'ROWS');
+      if (!values || !values[0] || !values[0].length) return 'UNKNOWN';
+      var matrix = values[0];
+      var headers = (matrix[0] || []).map(String);
+      var idCol = headers.indexOf('操作ID');
+      var resultCol = headers.indexOf('結果JSON');
+      if (idCol < 0 || resultCol < 0) return 'NOT_FOUND';
+      for (var r = 1; r < matrix.length; r += 1) {
+        if (String(matrix[r][idCol] || '') !== operationId) continue;
+        var orig = headers.map(function(h, c) { return matrix[r][c] === undefined ? '' : matrix[r][c]; });
+        var next = orig.slice();
+        next[resultCol] = JSON.stringify(result || {});
+        var tx = createSheetWriteTx_(ss);
+        tx.headers[OPERATION_RECORD_TABLE_] = headers;
+        txUpdateRow_(tx, OPERATION_RECORD_TABLE_, r + 1, orig, next);
+        return txCommit_(tx).status;
+      }
+      return 'NOT_FOUND';
+    });
+  } catch (e) {
+    Logger.log('[mail send record] ' + (e && e.message ? e.message : String(e)));
+    return 'UNKNOWN';
+  }
+}
+
 function sendTrainingMail_(payload) {
   if (!checkAdminBySession_()) return JSON.stringify({ success: false, error: 'unauthorized' });
   if (!payload) return JSON.stringify({ success: false, error: 'パラメータが不足しています' });
@@ -18177,6 +18774,15 @@ function sendTrainingMail_(payload) {
 
   if (!subject || !body) {
     return JSON.stringify({ success: false, error: 'パラメータが不足しています' });
+  }
+  // 2026-12-20（データ・IF §15.10）: 操作ID が必須。同じ操作ID の 2 回目は送らない（二重送信を止める）
+  var startedAtMs = Date.now();
+  var operationId, actorId;
+  try {
+    operationId = normalizeOperationId_(payload.operationId);
+    actorId = operationActorOf_(payload);
+  } catch (opErr) {
+    return JSON.stringify({ success: false, error: opErr.message });
   }
 
   // targetApplyIds + trainingId から recipients を組み立てる
@@ -18256,48 +18862,61 @@ function sendTrainingMail_(payload) {
     return Utilities.newBlob(bytes, att.mimeType, att.name);
   });
 
-  var errors = [];
-  var sentCount = 0;
-  var suppressedCount = 0;
-  var suppressedReason = '';
-  for (var i = 0; i < recipients.length; i += 1) {
-    var rec = recipients[i];
-    if (!String(rec.email || '').trim()) {
-      errors.push({ applyId: rec.applyId, error: (rec.name || rec.applyId) + ': メールアドレスが登録されていません' });
-      continue;
-    }
-    try {
-      var mergeVars = { '氏名': rec.name, '事業所名': rec.officeName || '' };
-      var personalSubject = renderMergeTags_(subject, mergeVars);
-      var personalBody = renderMergeTags_(body, mergeVars);
-      var delivered = deliverMail_('TRAINING_REMINDER', rec.email, personalSubject, personalBody, {
-        from: from,
-        replyTo: replyTo,
-        attachments: commonAttachments.slice(),
-        name: '枚方市介護支援専門員連絡協議会',
-      });
-      // 2026-10-13: 配信停止・カテゴリ無効で止まった分を「送信済み」に数えない。
-      // 以前は戻り値を見ず、1 通も届かなくても「N 件送信完了」と表示していた。
-      if (delivered && delivered.sent === false) {
-        suppressedCount += 1;
-        suppressedReason = String(delivered.reason || suppressedReason);
-      } else {
-        sentCount += 1;
-      }
-    } catch (e) {
-      errors.push({ applyId: rec.applyId, error: (rec.name || rec.applyId) + ': ' + e.message });
-    }
+  // 送る前の記録（鍵の中）。書けなければ 1 通も送らない。同じ操作ID の 2 回目は前の結果を返す
+  var ss = getOrCreateDatabase_();
+  var started;
+  try {
+    started = recordMailSendStart_(ss, operationId, 'sendTrainingMail', actorId,
+      { total: recipients.length, trainingId: trainingId, notFound: notFoundCount });
+  } catch (recErr) {
+    return JSON.stringify({ success: false, error: recErr.message });
+  }
+  if (started.alreadyApplied) {
+    var prev = started.result || {};
+    return JSON.stringify({ success: true, data: {
+      sent: Number(prev.sent || 0), suppressed: Number(prev.suppressed || 0), suppressedReason: '',
+      notFound: Number(prev.notFound || 0), errors: [], unsent: Number(prev.unsent || 0), unsentNames: [], retryKeys: [],
+      status: String(prev.status || ''), operationId: operationId, alreadyApplied: true,
+    } });
   }
 
+  var items = recipients.map(function(rec) {
+    return {
+      key: rec.applyId, name: rec.name, email: String(rec.email || '').trim(), officeName: rec.officeName || '',
+      preError: String(rec.email || '').trim() ? '' : 'メールアドレスが登録されていません',
+    };
+  });
+  var outcome = sendMailItemsWithinBudget_(items, startedAtMs, function(rec) {
+    var mergeVars = { '氏名': rec.name, '事業所名': rec.officeName || '' };
+    var personalSubject = renderMergeTags_(subject, mergeVars);
+    var personalBody = renderMergeTags_(body, mergeVars);
+    // 2026-10-13: 配信停止・カテゴリ無効で止まった分を「送信済み」に数えない（sendMailItemsWithinBudget_ が数える）
+    return deliverMail_('TRAINING_REMINDER', rec.email, personalSubject, personalBody, {
+      from: from,
+      replyTo: replyTo,
+      attachments: commonAttachments.slice(),
+      name: '枚方市介護支援専門員連絡協議会',
+    });
+  });
+  var summary = mailSendSummary_(recipients.length, outcome, { trainingId: trainingId, notFound: notFoundCount });
+  var recorded = updateOperationRecordResult_(ss, operationId, summary);
+
   var resultData = {
-    sent: sentCount,
-    suppressed: suppressedCount,
-    suppressedReason: suppressedReason,
+    sent: outcome.sent,
+    suppressed: outcome.suppressed,
+    suppressedReason: outcome.suppressedReason,
     notFound: notFoundCount,
-    errors: errors.map(function(e) { return e.error; }),
+    errors: outcome.failed.map(function(f) { return (f.item.name || f.item.key) + ': ' + f.error; }),
+    unsent: outcome.unsent.length,
+    unsentNames: outcome.unsent.map(function(item) { return item.name || item.key; }),
+    retryKeys: mailRetryKeys_(outcome),
+    status: summary.status,
+    operationId: operationId,
+    alreadyApplied: false,
   };
-  if (errors.length > 0 && sentCount === 0 && suppressedCount === 0) {
-    return JSON.stringify({ success: false, error: errors[0].error, data: resultData });
+  if (recorded !== 'APPLIED') resultData.resultRecordFailed = true;
+  if (outcome.failed.length > 0 && outcome.sent === 0 && outcome.suppressed === 0 && outcome.unsent.length === 0) {
+    return JSON.stringify({ success: false, error: resultData.errors[0], data: resultData });
   }
   return JSON.stringify({ success: true, data: resultData });
 }
@@ -18828,6 +19447,10 @@ function sendBulkMemberMail_(payload) {
   var subject = String(payload.subject || '').trim();
   var body    = String(payload.body    || '').trim();
   if (!subject || !body) throw new Error('件名と本文は必須です。');
+  // 2026-12-20（データ・IF §15.10）: 操作ID が必須。同じ操作ID の 2 回目は送らない（二重送信を止める）
+  var startedAtMs = Date.now();
+  var operationId = normalizeOperationId_(payload.operationId);
+  var actorId = operationActorOf_(payload);
 
   // ── 送信元エイリアス検証 ──────────────────────────────────────
   var ownerEmail = Session.getEffectiveUser().getEmail();
@@ -18881,83 +19504,81 @@ function sendBulkMemberMail_(payload) {
     }
   }
 
-  // ── 送信ループ ────────────────────────────────────────────────
-  var errors          = [];
-  var autoAttachMissed = [];
-  var sentCount       = 0;
-  // 2026-07-03 是正: REDIRECT/SUPPRESS を「成功」と偽装しない（メール誤集約事故の再発防止）。
-  var suppressedCount = 0;
-  var deliveryMode    = 'LIVE';
-  var fileNames       = Object.keys(autoAttachMap);
-  var indvAttachMap   = payload.individualAttachments || {};
-
-  for (var i = 0; i < targetRecipients.length; i += 1) {
-    var rec = targetRecipients[i];
-    if (!rec.email) {
-      errors.push({ recipientKey: rec.recipientKey, displayName: rec.displayName, error: 'メールアドレス未登録' });
-      continue;
-    }
-
-    try {
-      // 差し込みタグ置換
-      var mergeVars = { '氏名': rec.displayName, '事業所名': rec.officeName || '', '会員番号': rec.memberId || '' };
-      var personalSubject = renderMergeTags_(subject, mergeVars);
-      var personalBody = renderMergeTags_(body, mergeVars);
-
-      var allAttachments = commonAttachments.slice();
-
-      // Drive 自動添付（2026-10-13: 拡張子を除いたファイル名が氏名と完全一致するものだけ・docs/304 M1）。
-      // 以前は部分一致の先頭 1 件で、「山田太」さんに「山田太郎.pdf」が付くなど別人の書類を送りえた。
-      if (useAutoAttach && folderId && rec.name) {
-        var wantName = String(rec.name).replace(/[\s\u3000]+/g, '');
-        var matchedFiles = [];
-        for (var j = 0; j < fileNames.length; j += 1) {
-          var baseName = fileNames[j].replace(/\.[^.]+$/, '').replace(/[\s\u3000]+/g, '');
-          if (baseName === wantName) matchedFiles.push(autoAttachMap[fileNames[j]]);
-        }
-        if (matchedFiles.length === 1) {
-          try {
-            allAttachments.push(matchedFiles[0].getBlob());
-          } catch (be) {
-            // 添付を取れないまま送らない（添付なしで送って成功に数えていた）
-            errors.push({ recipientKey: rec.recipientKey, displayName: rec.displayName, error: '自動添付ファイルを取得できなかったため送信していません' });
-            continue;
-          }
-        } else if (matchedFiles.length > 1) {
-          errors.push({ recipientKey: rec.recipientKey, displayName: rec.displayName, error: '自動添付の候補が複数あるため送信していません（同じ名前のファイルが ' + matchedFiles.length + ' 件）' });
-          continue;
-        } else {
-          autoAttachMissed.push(rec.displayName);
-        }
-      }
-
-      // 個人追加添付
-      var indvAtt = indvAttachMap[String(rec.recipientKey)];
-      if (indvAtt) {
-        var indvBytes = Utilities.base64Decode(indvAtt.base64);
-        allAttachments.push(Utilities.newBlob(indvBytes, indvAtt.mimeType, indvAtt.name));
-      }
-
-      var bulkSendRes = deliverMail_('BULK_MAIL', rec.email, personalSubject, personalBody, {
-        from: from,
-        replyTo: from,
-        name: '枚方市介護支援専門員連絡協議会',
-        attachments: allAttachments,
-      });
-      if (bulkSendRes && bulkSendRes.sent) {
-        sentCount += 1;
-        if (bulkSendRes.mode && bulkSendRes.mode !== 'LIVE') deliveryMode = bulkSendRes.mode;
-      } else {
-        suppressedCount += 1;
-      }
-    } catch (e) {
-      errors.push({ recipientKey: rec.recipientKey, displayName: rec.displayName, error: e.message });
-    }
+  // ── 送る前の記録（鍵の中）。書けなければ 1 通も送らない。同じ操作ID の 2 回目は前の結果を返す ──
+  var recordSs = getOrCreateDatabase_();
+  var started = recordMailSendStart_(recordSs, operationId, 'sendBulkMemberMail', actorId,
+    { total: targetRecipients.length, excluded: excludedCount });
+  if (started.alreadyApplied) {
+    var prev = started.result || {};
+    return {
+      sent: Number(prev.sent || 0), total: Number(prev.total || 0), errors: [], autoAttachMissed: [],
+      logId: operationId, deliveryMode: String(prev.deliveryMode || 'LIVE'), suppressedCount: Number(prev.suppressed || 0),
+      excludedCount: Number(prev.excluded || 0), unsent: Number(prev.unsent || 0), unsentNames: [], retryKeys: [],
+      status: String(prev.status || ''), operationId: operationId, alreadyApplied: true,
+    };
   }
 
+  // ── 送信ループ（鍵の外・時間の上限まで） ─────────────────────────
+  var autoAttachMissed = [];
+  var fileNames       = Object.keys(autoAttachMap);
+  var indvAttachMap   = payload.individualAttachments || {};
+  var items = targetRecipients.map(function(r) {
+    return { key: String(r.recipientKey), name: r.displayName, email: r.email, rec: r, preError: r.email ? '' : 'メールアドレス未登録' };
+  });
+
+  var outcome = sendMailItemsWithinBudget_(items, startedAtMs, function(item) {
+    var rec = item.rec;
+    // 差し込みタグ置換
+    var mergeVars = { '氏名': rec.displayName, '事業所名': rec.officeName || '', '会員番号': rec.memberId || '' };
+    var personalSubject = renderMergeTags_(subject, mergeVars);
+    var personalBody = renderMergeTags_(body, mergeVars);
+
+    var allAttachments = commonAttachments.slice();
+
+    // Drive 自動添付（2026-10-13: 拡張子を除いたファイル名が氏名と完全一致するものだけ・docs/304 M1）。
+    // 以前は部分一致の先頭 1 件で、「山田太」さんに「山田太郎.pdf」が付くなど別人の書類を送りえた。
+    if (useAutoAttach && folderId && rec.name) {
+      var wantName = String(rec.name).replace(/[\s\u3000]+/g, '');
+      var matchedFiles = [];
+      for (var j = 0; j < fileNames.length; j += 1) {
+        var baseName = fileNames[j].replace(/\.[^.]+$/, '').replace(/[\s\u3000]+/g, '');
+        if (baseName === wantName) matchedFiles.push(autoAttachMap[fileNames[j]]);
+      }
+      if (matchedFiles.length === 1) {
+        try {
+          allAttachments.push(matchedFiles[0].getBlob());
+        } catch (be) {
+          // 添付を取れないまま送らない（添付なしで送って成功に数えていた）
+          throw new Error('自動添付ファイルを取得できなかったため送信していません');
+        }
+      } else if (matchedFiles.length > 1) {
+        throw new Error('自動添付の候補が複数あるため送信していません（同じ名前のファイルが ' + matchedFiles.length + ' 件）');
+      } else {
+        autoAttachMissed.push(rec.displayName);
+      }
+    }
+
+    // 個人追加添付
+    var indvAtt = indvAttachMap[String(rec.recipientKey)];
+    if (indvAtt) {
+      var indvBytes = Utilities.base64Decode(indvAtt.base64);
+      allAttachments.push(Utilities.newBlob(indvBytes, indvAtt.mimeType, indvAtt.name));
+    }
+
+    // 2026-07-03 是正: REDIRECT/SUPPRESS を「成功」と偽装しない（sendMailItemsWithinBudget_ が数える）
+    return deliverMail_('BULK_MAIL', rec.email, personalSubject, personalBody, {
+      from: from,
+      replyTo: from,
+      name: '枚方市介護支援専門員連絡協議会',
+      attachments: allAttachments,
+    });
+  });
+  var summary = mailSendSummary_(targetRecipients.length, outcome, { excluded: excludedCount, deliveryMode: outcome.deliveryMode });
+  var recorded = updateOperationRecordResult_(recordSs, operationId, summary);
+
   // ── T_メール送信ログ記録（append-only、個人情報なし） ────────────
-  // v259: getLogSs_() 経由でログSSに書き込む。バグ修正: 以前は引数ミスで書き込まれていなかった
-  var logId = Utilities.getUuid();
+  // v259: getLogSs_() 経由でログSSに書き込む。2026-12-20: ログID は操作ID（照会と送信ログを結び付ける）
+  var logId = operationId;
   var now   = new Date().toISOString();
   try {
     appendRowsByHeaders_(getLogSs_(), 'T_メール送信ログ', [{
@@ -18966,26 +19587,34 @@ function sendBulkMemberMail_(payload) {
       '送信者メール': from,
       '件名テンプレート': subject.substring(0, 200),
       '宛先数':       targetRecipients.length,
-      '成功数':       sentCount,
-      'エラー数':     errors.length,
+      '成功数':       outcome.sent,
+      'エラー数':     outcome.failed.length,
       // 2026-07-03 是正: REDIRECT 送信をログ上も区別する（実宛先未達を「成功」と記録しない）
-      '送信種別':     deliveryMode === 'REDIRECT' ? 'BULK_MEMBER_REDIRECT' : 'BULK_MEMBER',
+      '送信種別':     outcome.deliveryMode === 'REDIRECT' ? 'BULK_MEMBER_REDIRECT' : 'BULK_MEMBER',
       '削除フラグ':   false,
     }]);
   } catch (le) {
     Logger.log('sendBulkMemberMail_: ログ記録失敗: ' + le.message);
   }
 
-  return {
-    sent:             sentCount,
+  var answer = {
+    sent:             outcome.sent,
     total:            targetRecipients.length,
-    errors:           errors.map(function(e) { return e.displayName + ': ' + e.error; }),
+    errors:           outcome.failed.map(function(f) { return f.item.name + ': ' + f.error; }),
     autoAttachMissed: autoAttachMissed,
     logId:            logId,
-    deliveryMode:     deliveryMode,
-    suppressedCount:  suppressedCount,
+    deliveryMode:     outcome.deliveryMode,
+    suppressedCount:  outcome.suppressed,
     excludedCount:    excludedCount,
+    unsent:           outcome.unsent.length,
+    unsentNames:      outcome.unsent.map(function(item) { return item.name; }),
+    retryKeys:        mailRetryKeys_(outcome),
+    status:           summary.status,
+    operationId:      operationId,
+    alreadyApplied:   false,
   };
+  if (recorded !== 'APPLIED') answer.resultRecordFailed = true;
+  return answer;
 }
 
 /**
@@ -19826,6 +20455,31 @@ function loadRosterTemplatesV2_() {
   return { templates: list };
 }
 
+var ROSTER_TEMPLATE_LIBRARY_KEY_ = 'ROSTER_TEMPLATE_LIBRARY_V2';
+
+// 2026-12-20 docs/340 §14: 書式の一覧は T_システム設定 の 1 セル（JSON）。鍵の中で 1 回読み、変えた一覧を 1 回の一括書き込みで書く。
+// 以前は鍵が無く、2 人が別の書式を同時に保存すると、後の保存が前の保存の書式を一覧から消した（読んでから書くまでの間の取りこぼし）。
+// changeFn(一覧) は新しい一覧を返す（確かめて断るときは例外）。返すもの: 書いた後の一覧
+function planRosterTemplateLibrary_(tx, ss, changeFn) {
+  var table = readSettingsTableForTx_(tx, 'T_システム設定');
+  assertSettingsColumns_(ss, table, ['設定キー', '設定値']);
+  var raw = '[]';
+  for (var i = 0; i < table.rows.length; i += 1) {
+    if (String(table.rows[i].row['設定キー'] || '') === ROSTER_TEMPLATE_LIBRARY_KEY_) { raw = String(table.rows[i].row['設定値'] || '[]'); break; }
+  }
+  var list = [];
+  try { list = JSON.parse(raw); } catch (e) { list = []; }
+  if (!Array.isArray(list)) list = [];
+  var next = changeFn(list);
+  txUpsertSystemSettings_(ss, tx, table, [{
+    key: ROSTER_TEMPLATE_LIBRARY_KEY_,
+    value: JSON.stringify(next),
+    description: '名簿テンプレートライブラリ V2（Visual Designer 用）',
+  }], new Date().toISOString());
+  return next;
+}
+
+// 書式の保存。ID は画面が作る（新しい書式も画面が ID を付けて送る）ので、2 回届いても同じ書式を同じ内容にする。操作ID は当てない（データ・IF §15.11）
 function saveRosterTemplateV2_(payload) {
   var p = payload || {};
   var template = p.template;
@@ -19833,12 +20487,18 @@ function saveRosterTemplateV2_(payload) {
   if (!template.id || typeof template.id !== 'string') throw new Error('テンプレートIDが必要です。');
   if (!template.name || typeof template.name !== 'string') throw new Error('テンプレート名が必要です。');
   if (!Array.isArray(template.columns)) throw new Error('columns 配列が必要です。');
+  var outcome = runSettingsWrite_(p, 'saveRosterTemplateV2', false, function(tx, ss) {
+    return { ok: true, templates: planRosterTemplateLibrary_(tx, ss, function(list) { return rosterTemplatesWith_(list, template); }) };
+  });
+  invalidateSettingsCache_(); // 書けた後・鍵の外（設定の表を書いたため）
+  return settingsWriteAnswer_(outcome);
+}
 
-  var ss = getOrCreateDatabase_();
-  var current = loadRosterTemplatesV2_().templates;
+// 一覧に書式を入れる（同じ ID があれば置き換え、無ければ足す）。既定（isDefault）は 1 つだけ
+function rosterTemplatesWith_(list, template) {
   var now = new Date().toISOString();
   var found = false;
-  current = current.map(function(t) {
+  var current = list.map(function(t) {
     if (t.id === template.id) {
       found = true;
       return Object.assign({}, t, template, { updatedAt: now });
@@ -19846,9 +20506,10 @@ function saveRosterTemplateV2_(payload) {
     return t;
   });
   if (!found) {
-    template.createdAt = template.createdAt || now;
-    template.updatedAt = now;
-    current.push(template);
+    var added = Object.assign({}, template);
+    added.createdAt = added.createdAt || now;
+    added.updatedAt = now;
+    current.push(added);
   }
   // isDefault 排他処理
   if (template.isDefault) {
@@ -19856,40 +20517,45 @@ function saveRosterTemplateV2_(payload) {
       return Object.assign({}, t, { isDefault: t.id === template.id });
     });
   }
-  batchUpsertSystemSettings_(ss, [{
-    key: 'ROSTER_TEMPLATE_LIBRARY_V2',
-    value: JSON.stringify(current),
-    description: '名簿テンプレートライブラリ V2（Visual Designer 用）',
-  }]);
-  return { ok: true, templates: current };
+  return current;
 }
 
+// 書式の削除。一覧から外すだけで、2 回届いても結果は同じ（無い ID は何もしない）なので操作ID は当てない（データ・IF §15.11）
 function deleteRosterTemplateV2_(payload) {
   var id = String((payload || {}).id || '').trim();
   if (!id) throw new Error('テンプレートIDが必要です。');
-  var ss = getOrCreateDatabase_();
-  var current = loadRosterTemplatesV2_().templates.filter(function(t){ return t.id !== id; });
-  batchUpsertSystemSettings_(ss, [{
-    key: 'ROSTER_TEMPLATE_LIBRARY_V2',
-    value: JSON.stringify(current),
-    description: '名簿テンプレートライブラリ V2（Visual Designer 用）',
-  }]);
-  return { ok: true, templates: current };
+  var outcome = runSettingsWrite_(payload || {}, 'deleteRosterTemplateV2', false, function(tx, ss) {
+    return { ok: true, templates: planRosterTemplateLibrary_(tx, ss, function(list) { return list.filter(function(t) { return t.id !== id; }); }) };
+  });
+  invalidateSettingsCache_(); // 書けた後・鍵の外
+  return settingsWriteAnswer_(outcome);
 }
 
+// 書式の複製。新しい ID をサーバーが作って足すので、2 回届くと 2 つできる。操作ID 必須（データ・IF §15.11）。
+// 記録には新しい書式の ID だけを入れる（一覧・書式の中身を入れない）。同じ操作ID の 2 回目は今の一覧を読んで返す
 function duplicateRosterTemplateV2_(payload) {
   var id = String((payload || {}).id || '').trim();
   if (!id) throw new Error('テンプレートIDが必要です。');
-  var current = loadRosterTemplatesV2_().templates;
-  var src = current.filter(function(t){ return t.id === id; })[0];
-  if (!src) throw new Error('テンプレートが見つかりません。');
-  var copy = JSON.parse(JSON.stringify(src));
-  copy.id = Utilities.getUuid();
-  copy.name = (src.name || '名前なし') + ' (コピー)';
-  copy.isDefault = false;
-  copy.createdAt = new Date().toISOString();
-  copy.updatedAt = copy.createdAt;
-  return saveRosterTemplateV2_({ template: copy });
+  var templates = null;
+  var outcome = runSettingsWrite_(payload || {}, 'duplicateRosterTemplateV2', true, function(tx, ss) {
+    var copyId = '';
+    templates = planRosterTemplateLibrary_(tx, ss, function(list) {
+      var src = list.filter(function(t){ return t.id === id; })[0];
+      if (!src) throw new Error('テンプレートが見つかりません。');
+      var copy = JSON.parse(JSON.stringify(src));
+      copy.id = Utilities.getUuid();
+      copy.name = (src.name || '名前なし') + ' (コピー)';
+      copy.isDefault = false;
+      copy.createdAt = new Date().toISOString();
+      copy.updatedAt = copy.createdAt;
+      copyId = copy.id;
+      return rosterTemplatesWith_(list, copy);
+    });
+    return { ok: true, id: copyId };
+  });
+  if (outcome.alreadyApplied) return settingsWriteAnswer_(outcome, { templates: loadRosterTemplatesV2_().templates });
+  invalidateSettingsCache_(); // 書けた後・鍵の外
+  return settingsWriteAnswer_(outcome, { templates: templates });
 }
 // gas-src/63_admin_misc.gs — 共有メモ・規程・データの書き出し。
 // build はこのフォルダの .gs を名前順につなげてから 3 つの split を作る（scripts/lib/gas-source.mjs）。
@@ -19919,6 +20585,9 @@ function getSharedMemo_(payload) {
   };
 }
 
+// 2026-12-20 docs/340 §14: 版（バージョン）の確かめと書き込みを同じ鍵の中で 1 回の一括書き込みにした（W1・W2）。
+// 以前は鍵が無く、2 人が同じ版から同時に保存すると、両方とも確かめを通って後の保存が前の保存を黙って消した。
+// 1 行の上書き保存で、同じ内容の送り直しは版の確かめで「競合」として止まる（2 回書かない）ので、操作ID は当てない（データ・IF §15.11）
 function saveSharedMemo_(payload) {
   var key = String((payload && payload.key) || 'ANNUAL_FEE_BOARD');
   var content = String((payload && payload.content !== undefined) ? payload.content : '');
@@ -19927,56 +20596,53 @@ function saveSharedMemo_(payload) {
   var editorEmail = session ? String(session.loginId || '') : '';
   var editorName = session ? String(session.displayName || '') : '';
 
-  var ss = getOrCreateDatabase_();
-  // シートが存在しない場合はヘッダー付きで新規作成
-  var sheet = getOrCreateSheet_(ss, 'T_共有メモ');
-  writeSheetHeaders_(sheet, テーブル定義['T_共有メモ']);
-
-  var now = new Date().toISOString();
-  var found = (sheet.getLastRow() >= 2) ? findRowByColumnValue_(sheet, 'キー', key) : null;
-
-  if (found) {
-    var serverVersion = parseInt(String(found.row[found.columns['バージョン']] || '0'), 10) || 0;
-    // 楽観的排他制御: クライアントのバージョンが古い場合は競合として返す
-    if (clientVersion < serverVersion) {
-      return {
-        conflict: true,
-        current: {
-          key: key,
-          content: String(found.row[found.columns['内容']] || ''),
-          updatedByEmail: String(found.row[found.columns['更新者メール']] || ''),
-          updatedByName: String(found.row[found.columns['更新者名']] || ''),
-          updatedAt: String(found.row[found.columns['更新日時']] || ''),
-          version: serverVersion,
-        },
-      };
+  var outcome = runSettingsWrite_(payload, 'saveSharedMemo', false, function(tx, ss) {
+    // シートが存在しない場合はヘッダー付きで新規作成（データの書き込みではない。一括書き込みの前に確定する）
+    if (!ss.getSheetByName('T_共有メモ')) {
+      writeSheetHeaders_(getOrCreateSheet_(ss, 'T_共有メモ'), テーブル定義['T_共有メモ']);
     }
-    var newVersion = serverVersion + 1;
-    var newRow = found.row.slice();
-    newRow[found.columns['内容']] = content;
-    newRow[found.columns['更新者メール']] = editorEmail;
-    newRow[found.columns['更新者名']] = editorName;
-    newRow[found.columns['更新日時']] = now;
-    newRow[found.columns['バージョン']] = newVersion;
-    sheet.getRange(found.rowNumber, 1, 1, newRow.length).setValues([newRow]);
-    return { key: key, content: content, updatedByEmail: editorEmail, updatedByName: editorName, updatedAt: now, version: newVersion };
-  }
+    var table = readSettingsTableForTx_(tx, 'T_共有メモ');
+    assertSettingsColumns_(ss, table, ['キー', '内容', '更新者メール', '更新者名', '更新日時', 'バージョン']);
+    var now = new Date().toISOString();
+    var found = null;
+    for (var f = 0; f < table.rows.length; f += 1) {
+      if (String(table.rows[f].row['キー'] || '') === key) { found = table.rows[f]; break; }
+    }
 
-  // 新規行を追加
-  appendRowsByHeaders_(ss, 'T_共有メモ', [{
-    'キー': key,
-    '内容': content,
-    '更新者メール': editorEmail,
-    '更新者名': editorName,
-    '更新日時': now,
-    'バージョン': 1,
-  }]);
-  return { key: key, content: content, updatedByEmail: editorEmail, updatedByName: editorName, updatedAt: now, version: 1 };
+    if (found) {
+      var serverVersion = parseInt(String(found.row['バージョン'] || '0'), 10) || 0;
+      // 楽観的排他制御: クライアントのバージョンが古い場合は競合として返す（何も書かない）
+      if (clientVersion < serverVersion) {
+        return {
+          conflict: true,
+          current: {
+            key: key,
+            content: String(found.row['内容'] || ''),
+            updatedByEmail: String(found.row['更新者メール'] || ''),
+            updatedByName: String(found.row['更新者名'] || ''),
+            updatedAt: String(found.row['更新日時'] || ''),
+            version: serverVersion,
+          },
+        };
+      }
+      var newVersion = serverVersion + 1;
+      txUpdateSettingsRow_(tx, table, found, { '内容': content, '更新者メール': editorEmail, '更新者名': editorName, '更新日時': now, 'バージョン': newVersion });
+      return { key: key, content: content, updatedByEmail: editorEmail, updatedByName: editorName, updatedAt: now, version: newVersion };
+    }
+
+    // 新規行を追加
+    txAppendSettingsRow_(tx, table, {
+      'キー': key,
+      '内容': content,
+      '更新者メール': editorEmail,
+      '更新者名': editorName,
+      '更新日時': now,
+      'バージョン': 1,
+    });
+    return { key: key, content: content, updatedByEmail: editorEmail, updatedByName: editorName, updatedAt: now, version: 1 };
+  });
+  return settingsWriteAnswer_(outcome);
 }
-
-
-
-
 
 // ============================================================
 // v376.65（案C Phase 1）: 規程・重要事項マスタ
@@ -20095,75 +20761,114 @@ function validateRegulationPayload_(payload, memberTypeCodes) {
   return { title: title, body: body, kind: kind, target: targetType, linkUrl: linkUrl, linkLabel: linkLabel };
 }
 
+// 規程ID「REG-数字」の数字（それ以外は 0）。新規の採番に使う（正規表現を使わない・build の罠）
+function regulationSeqOf_(id) {
+  var s = String(id || '');
+  if (s.indexOf('REG-') !== 0 || s.length <= 4) return 0;
+  var digits = s.slice(4);
+  for (var i = 0; i < digits.length; i += 1) {
+    var ch = digits.charCodeAt(i);
+    if (ch < 48 || ch > 57) return 0;
+  }
+  return parseInt(digits, 10) || 0;
+}
+
+var REGULATION_WRITE_COLUMNS_ = ['規程ID', '区分コード', 'タイトル', '本文', '外部リンクURL', '外部リンク文言', '対象会員種別',
+  '版数', '施行日', '表示順', '公開フラグ', '更新者メール', '削除フラグ', '作成日時', '更新日時'];
+
+// 規程の変更（changes: [{ op: 'upsert' | 'delete', item }]）を読んだ表に対する書く計画にする（DB に直接書かない）。
+// 保存・削除・一括保存の 3 本が共有する。返すもの: 変更ごとの結果
+function planRegulationChanges_(tx, ss, table, changes, email, memberTypeCodes) {
+  var now = new Date().toISOString();
+  // 新規採番の起点（既存の最大連番）
+  var maxSeq = 0;
+  table.rows.forEach(function(found) { maxSeq = Math.max(maxSeq, regulationSeqOf_(found.row['規程ID'])); });
+  var findLive = function(id) {
+    var hit = null;
+    var count = 0;
+    table.rows.forEach(function(found) {
+      if (found.index < 0 || String(found.row['規程ID'] || '') !== id) return;
+      count += 1;
+      if (!hit) hit = found;
+    });
+    if (count > 1) throw new Error('同じ規程ID の行が ' + count + ' 行あるため、保存できません。管理者に連絡してください（データは変わっていません）。');
+    return hit;
+  };
+  var result = [];
+  for (var c = 0; c < changes.length; c += 1) {
+    var ch = changes[c] || {};
+    var op = String(ch.op || 'upsert');
+    var item = ch.item || {};
+    var id = String(item.id || '').trim();
+
+    if (op === 'delete') {
+      if (!id) throw new Error('削除には規程IDが必要です。');
+      var target = findLive(id);
+      if (!target) throw new Error('削除対象の規程が見つかりません: ' + id);
+      txUpdateSettingsRow_(tx, table, target, { '削除フラグ': true, '公開フラグ': false, '更新者メール': email, '更新日時': now });
+      result.push({ id: id, op: 'delete' });
+      continue;
+    }
+
+    var v = validateRegulationPayload_(item, memberTypeCodes);
+    var sortOrder = Number(item.sortOrder || 0);
+    if (!isFinite(sortOrder) || sortOrder < 0 || sortOrder > 999) sortOrder = 0;
+    var published = item.published != null ? !!item.published : true;
+    var effectiveDate = String(item.effectiveDate || '').trim();
+
+    if (!id) {
+      maxSeq += 1;
+      var newId = 'REG-' + ('000' + maxSeq).slice(-3);
+      txAppendSettingsRow_(tx, table, {
+        '規程ID': newId, '区分コード': v.kind, 'タイトル': v.title, '本文': v.body,
+        '外部リンクURL': v.linkUrl, '外部リンク文言': v.linkLabel, '対象会員種別': v.target,
+        '版数': 1, '施行日': effectiveDate, '表示順': sortOrder, '公開フラグ': published,
+        '更新者メール': email, '削除フラグ': false, '作成日時': now, '更新日時': now
+      });
+      result.push({ id: newId, op: 'create', version: 1 });
+      continue;
+    }
+
+    var found = findLive(id);
+    if (!found) throw new Error('対象の規程が見つかりません: ' + id);
+    // 版数は「本文が変わったとき」だけ上げる。並べ替えや公開切替では上げない。
+    var contentChanged = String(found.row['タイトル'] || '') !== v.title
+      || String(found.row['本文'] || '') !== v.body
+      || String(found.row['外部リンクURL'] || '') !== v.linkUrl
+      || String(found.row['外部リンク文言'] || '') !== v.linkLabel;
+    var nextVersion = Number(found.row['版数'] || 1) + (contentChanged ? 1 : 0);
+    txUpdateSettingsRow_(tx, table, found, {
+      '区分コード': v.kind, 'タイトル': v.title, '本文': v.body, '外部リンクURL': v.linkUrl, '外部リンク文言': v.linkLabel,
+      '対象会員種別': v.target, '版数': nextVersion, '施行日': effectiveDate, '表示順': sortOrder, '公開フラグ': published,
+      '更新者メール': email, '更新日時': now,
+    });
+    result.push({ id: id, op: 'update', version: nextVersion, versionBumped: contentChanged });
+  }
+  return result;
+}
+
+function runRegulationChanges_(payload, actionName, recorded, changes, operatorEmail) {
+  // 入力の形は鍵を取る前に確かめる（会員種別の確かめは計画の中）
+  return runSettingsWrite_(payload, actionName, recorded, function(tx, ss) {
+    if (!ss.getSheetByName('T_規程')) throw new Error('T_規程 が初期化されていません。');
+    var table = readSettingsTableForTx_(tx, 'T_規程');
+    assertSettingsColumns_(ss, table, REGULATION_WRITE_COLUMNS_);
+    return { items: planRegulationChanges_(tx, ss, table, changes, String(operatorEmail || ''), getActiveMemberTypeCodes_(ss)) };
+  });
+}
+
 // 新規追加 / 既存更新。本文・タイトル・リンクが変わったときだけ版数を +1 する
 // （Phase 2 の同意記録が「どの版に同意したか」を指せるようにするため）。
+// 2026-12-20 docs/340 §14: 新規（行を足す）は操作ID 必須、更新は 1 行の上書きで対象外。1 回の一括書き込み（データ・IF §15.11）。
+// 対象会員種別は M_会員種別 の有効なコードで確かめる（計画の中）
 function saveRegulation_(payload, operatorEmail) {
-  var ss = getOrCreateDatabase_();
-  initializeSchemaIfNeeded_(ss);
-  var v = validateRegulationPayload_(payload, getActiveMemberTypeCodes_(ss));
-  var sheet = ss.getSheetByName('T_規程');
-  if (!sheet) throw new Error('T_規程 が初期化されていません。');
-  var now = new Date().toISOString();
   var id = String((payload && payload.id) || '').trim();
-  var sortOrder = Number((payload && payload.sortOrder) || 0);
-  if (!isFinite(sortOrder) || sortOrder < 0 || sortOrder > 999) sortOrder = 0;
-  var published = payload && payload.published != null ? !!payload.published : true;
-  var effectiveDate = String((payload && payload.effectiveDate) || '').trim();
-
-  if (!id) {
-    var existing = getRowsAsObjects_(ss, 'T_規程');
-    var maxSeq = 0;
-    for (var i = 0; i < existing.length; i += 1) {
-      var m = /^REG-(\d+)$/.exec(String(existing[i]['規程ID'] || ''));
-      if (m) maxSeq = Math.max(maxSeq, parseInt(m[1], 10) || 0);
-    }
-    var newId = 'REG-' + ('000' + (maxSeq + 1)).slice(-3);
-    appendRowsByHeaders_(ss, 'T_規程', [{
-      '規程ID': newId,
-      '区分コード': v.kind,
-      'タイトル': v.title,
-      '本文': v.body,
-      '外部リンクURL': v.linkUrl,
-      '外部リンク文言': v.linkLabel,
-      '対象会員種別': v.target,
-      '版数': 1,
-      '施行日': effectiveDate,
-      '表示順': sortOrder,
-      '公開フラグ': published,
-      '更新者メール': String(operatorEmail || ''),
-      '削除フラグ': false,
-      '作成日時': now,
-      '更新日時': now
-    }]);
-    return { id: newId, version: 1, created: true };
-  }
-
-  var cols = buildColumnIndex_(sheet);
-  requireColumns_(cols, ['規程ID', 'タイトル', '本文', '版数', '更新日時']);
-  var values = sheet.getRange(2, 1, Math.max(0, sheet.getLastRow() - 1), sheet.getLastColumn()).getValues();
-  for (var r = 0; r < values.length; r += 1) {
-    if (String(values[r][cols['規程ID']] || '') !== id) continue;
-    var contentChanged = String(values[r][cols['タイトル']] || '') !== v.title
-      || String(values[r][cols['本文']] || '') !== v.body
-      || String(values[r][cols['外部リンクURL']] || '') !== v.linkUrl
-      || String(values[r][cols['外部リンク文言']] || '') !== v.linkLabel;
-    var nextVersion = Number(values[r][cols['版数']] || 1) + (contentChanged ? 1 : 0);
-    values[r][cols['区分コード']] = v.kind;
-    values[r][cols['タイトル']] = v.title;
-    values[r][cols['本文']] = v.body;
-    values[r][cols['外部リンクURL']] = v.linkUrl;
-    values[r][cols['外部リンク文言']] = v.linkLabel;
-    values[r][cols['対象会員種別']] = v.target;
-    values[r][cols['版数']] = nextVersion;
-    values[r][cols['施行日']] = effectiveDate;
-    values[r][cols['表示順']] = sortOrder;
-    values[r][cols['公開フラグ']] = published;
-    values[r][cols['更新者メール']] = String(operatorEmail || '');
-    values[r][cols['更新日時']] = now;
-    sheet.getRange(2, 1, values.length, sheet.getLastColumn()).setValues(values);
-    return { id: id, version: nextVersion, created: false, versionBumped: contentChanged };
-  }
-  throw new Error('対象の規程が見つかりません: ' + id);
+  var outcome = runRegulationChanges_(payload, 'saveRegulation', !id, [{ op: 'upsert', item: payload || {} }], operatorEmail);
+  var item = outcome.result.items[0];
+  var answer = item.op === 'create'
+    ? { id: item.id, version: 1, created: true }
+    : { id: item.id, version: item.version, created: false, versionBumped: item.versionBumped };
+  return settingsWriteAnswer_({ result: answer, alreadyApplied: outcome.alreadyApplied, operationId: outcome.operationId });
 }
 
 // v376.86: 規程の一括保存。設定画面の「一括保存」でまとめて反映するための入口。
@@ -20173,135 +20878,37 @@ function saveRegulation_(payload, operatorEmail) {
 // GAS は 1 呼び出しあたり 1.8〜5 秒の固定オーバーヘッドがある（TRD 第1部 §6）ので、
 // 往復回数を減らすことがそのまま体感速度になる。
 //
-// changes: [{ op: 'upsert' | 'delete', item: {...} }] を順に適用し、シート書き込みは 1 回にまとめる。
+// changes: [{ op: 'upsert' | 'delete', item: {...} }] を順に確かめて計画にし、1 回の一括書き込みで書く。
+// 2026-12-20 docs/340 §14: 行を足す・削除を含むので操作ID 必須（データ・IF §15.11）。以前は既存の全行の setValues と追加の行を
+// 別々に書き、追加で失敗すると変更だけが残った
 function saveRegulationsBatch_(payload, operatorEmail) {
   var changes = payload && Array.isArray(payload.changes) ? payload.changes : [];
   if (changes.length === 0) return { applied: 0, items: [] };
   if (changes.length > 100) throw new Error('一度に保存できるのは 100 件までです。');
-
-  var ss = getOrCreateDatabase_();
-  initializeSchemaIfNeeded_(ss);
-  var lock = LockService.getScriptLock();
-  lock.waitLock(15000);
-  try {
-    var sheet = ss.getSheetByName('T_規程');
-    if (!sheet) throw new Error('T_規程 が初期化されていません。');
-    var cols = buildColumnIndex_(sheet);
-    requireColumns_(cols, ['規程ID', '区分コード', 'タイトル', '本文', '対象会員種別', '版数', '表示順', '公開フラグ', '削除フラグ', '更新日時']);
-    var lastRow = sheet.getLastRow();
-    var values = lastRow >= 2 ? sheet.getRange(2, 1, lastRow - 1, sheet.getLastColumn()).getValues() : [];
-    var now = new Date().toISOString();
-    var email = String(operatorEmail || '');
-    var memberTypeCodes = getActiveMemberTypeCodes_(ss);
-
-    // 新規採番の起点（既存の最大連番）
-    var maxSeq = 0;
-    for (var i = 0; i < values.length; i += 1) {
-      var m = /^REG-(\d+)$/.exec(String(values[i][cols['規程ID']] || ''));
-      if (m) maxSeq = Math.max(maxSeq, parseInt(m[1], 10) || 0);
-    }
-
-    var appended = [];
-    var result = [];
-    for (var c = 0; c < changes.length; c += 1) {
-      var ch = changes[c] || {};
-      var op = String(ch.op || 'upsert');
-      var item = ch.item || {};
-      var id = String(item.id || '').trim();
-
-      if (op === 'delete') {
-        if (!id) throw new Error('削除には規程IDが必要です。');
-        var deleted = false;
-        for (var d = 0; d < values.length; d += 1) {
-          if (String(values[d][cols['規程ID']] || '') !== id) continue;
-          values[d][cols['削除フラグ']] = true;
-          values[d][cols['公開フラグ']] = false;
-          values[d][cols['更新者メール']] = email;
-          values[d][cols['更新日時']] = now;
-          deleted = true;
-          break;
-        }
-        if (!deleted) throw new Error('削除対象の規程が見つかりません: ' + id);
-        result.push({ id: id, op: 'delete' });
-        continue;
-      }
-
-      var v = validateRegulationPayload_(item, memberTypeCodes);
-      var sortOrder = Number(item.sortOrder || 0);
-      if (!isFinite(sortOrder) || sortOrder < 0 || sortOrder > 999) sortOrder = 0;
-      var published = item.published != null ? !!item.published : true;
-      var effectiveDate = String(item.effectiveDate || '').trim();
-
-      if (!id) {
-        maxSeq += 1;
-        var newId = 'REG-' + ('000' + maxSeq).slice(-3);
-        appended.push({
-          '規程ID': newId, '区分コード': v.kind, 'タイトル': v.title, '本文': v.body,
-          '外部リンクURL': v.linkUrl, '外部リンク文言': v.linkLabel, '対象会員種別': v.target,
-          '版数': 1, '施行日': effectiveDate, '表示順': sortOrder, '公開フラグ': published,
-          '更新者メール': email, '削除フラグ': false, '作成日時': now, '更新日時': now
-        });
-        result.push({ id: newId, op: 'create', version: 1 });
-        continue;
-      }
-
-      var found = false;
-      for (var u = 0; u < values.length; u += 1) {
-        if (String(values[u][cols['規程ID']] || '') !== id) continue;
-        // 版数は「本文が変わったとき」だけ上げる。並べ替えや公開切替では上げない。
-        var contentChanged = String(values[u][cols['タイトル']] || '') !== v.title
-          || String(values[u][cols['本文']] || '') !== v.body
-          || String(values[u][cols['外部リンクURL']] || '') !== v.linkUrl
-          || String(values[u][cols['外部リンク文言']] || '') !== v.linkLabel;
-        var nextVersion = Number(values[u][cols['版数']] || 1) + (contentChanged ? 1 : 0);
-        values[u][cols['区分コード']] = v.kind;
-        values[u][cols['タイトル']] = v.title;
-        values[u][cols['本文']] = v.body;
-        values[u][cols['外部リンクURL']] = v.linkUrl;
-        values[u][cols['外部リンク文言']] = v.linkLabel;
-        values[u][cols['対象会員種別']] = v.target;
-        values[u][cols['版数']] = nextVersion;
-        values[u][cols['施行日']] = effectiveDate;
-        values[u][cols['表示順']] = sortOrder;
-        values[u][cols['公開フラグ']] = published;
-        values[u][cols['更新者メール']] = email;
-        values[u][cols['更新日時']] = now;
-        result.push({ id: id, op: 'update', version: nextVersion, versionBumped: contentChanged });
-        found = true;
-        break;
-      }
-      if (!found) throw new Error('対象の規程が見つかりません: ' + id);
-    }
-
-    if (values.length > 0) sheet.getRange(2, 1, values.length, sheet.getLastColumn()).setValues(values);
-    if (appended.length > 0) appendRowsByHeaders_(ss, 'T_規程', appended);
-    SpreadsheetApp.flush();
-    clearAllDataCache_();
-    return { applied: result.length, items: result };
-  } finally {
-    lock.releaseLock();
-  }
+  var outcome = runRegulationChanges_(payload, 'saveRegulationsBatch', true, changes, operatorEmail);
+  var answer = { applied: outcome.result.items.length, items: outcome.result.items };
+  if (!outcome.alreadyApplied) clearAllDataCache_(); // 書けた後・鍵の外
+  return settingsWriteAnswer_({ result: answer, alreadyApplied: outcome.alreadyApplied, operationId: outcome.operationId });
 }
 
 // soft delete（削除フラグ）。会員に紐づかないため cascade アーカイブの対象外。
+// 2026-12-20 docs/340 §14: 削除は状態を進めるので操作ID 必須。1 回の一括書き込み（以前は表の全行を書き戻していた）
 function deleteRegulation_(payload, operatorEmail) {
   var id = String((payload && payload.id) || '').trim();
   if (!id) throw new Error('規程IDが空です。');
-  var ss = getOrCreateDatabase_();
-  var sheet = ss.getSheetByName('T_規程');
-  if (!sheet) throw new Error('T_規程 が初期化されていません。');
-  var cols = buildColumnIndex_(sheet);
-  requireColumns_(cols, ['規程ID', '削除フラグ', '更新日時']);
-  var values = sheet.getRange(2, 1, Math.max(0, sheet.getLastRow() - 1), sheet.getLastColumn()).getValues();
-  for (var r = 0; r < values.length; r += 1) {
-    if (String(values[r][cols['規程ID']] || '') !== id) continue;
-    values[r][cols['削除フラグ']] = true;
-    values[r][cols['更新者メール']] = String(operatorEmail || '');
-    values[r][cols['更新日時']] = new Date().toISOString();
-    sheet.getRange(2, 1, values.length, sheet.getLastColumn()).setValues(values);
+  var outcome = runSettingsWrite_(payload, 'deleteRegulation', true, function(tx, ss) {
+    if (!ss.getSheetByName('T_規程')) throw new Error('T_規程 が初期化されていません。');
+    var table = readSettingsTableForTx_(tx, 'T_規程');
+    assertSettingsColumns_(ss, table, ['規程ID', '削除フラグ', '更新者メール', '更新日時']);
+    var found = null;
+    for (var f = 0; f < table.rows.length; f += 1) {
+      if (String(table.rows[f].row['規程ID'] || '') === id) { found = table.rows[f]; break; }
+    }
+    if (!found) throw new Error('対象の規程が見つかりません: ' + id);
+    txUpdateSettingsRow_(tx, table, found, { '削除フラグ': true, '更新者メール': String(operatorEmail || ''), '更新日時': new Date().toISOString() });
     return { id: id, deleted: true };
-  }
-  throw new Error('対象の規程が見つかりません: ' + id);
+  });
+  return settingsWriteAnswer_(outcome);
 }
 
 
@@ -20414,7 +21021,7 @@ function csvEscapeCell_(value) {
   return v;
 }
 
-// 出力の事実を T_監査ログ へ残す（列構成は既存の appendRoleAuditLog_ と同一）。
+// 出力の事実を T_監査ログ へ残す（列構成はロールの監査ログと同一）。
 // 中身は残さず、テーブル名・行数・条件のみ記録する（持ち出し記録が目的）。
 function appendExportAuditLog_(adminEmail, tableName, rowCount, includeDeleted, truncated) {
   try {
@@ -20546,6 +21153,80 @@ function getOfficerMasterDataForRequest_(payload) {
   };
 }
 
+// ---------- マスタの書き込み（2026-12-20・TRD §3.3 W1〜W8・データ・IF §15.9・docs/340 §12）----------
+// 保存は操作ID の対象外（データ・IF §15.1 のマスタ）。鍵の中でコードの行を探し、無ければ行を足し、あれば変わったセルだけを書く。
+// 鍵の中で探すので、2 回届いても 2 回目は同じ値の上書きになり、行は 1 つ。1 回の一括書き込み（記録なし）。
+// 削除は操作ID 必須（状態を進める・D4）。使われていないかの確認と削除フラグを、鍵の中・1 回の一括書き込みで。
+// マスタのキャッシュの消去は書けた後・鍵の外（W5）。
+var OFFICER_MASTER_ANOMALY_LABEL_ = '役員のマスタ';
+
+// コードの行（削除済みも含む）。同じコードが 2 行あればデータの異常で止める（W6）
+function findOfficerMasterRow_(ss, tableName, keyColumn, code) {
+  var rows = getRowsAsObjects_(ss, tableName);
+  var found = null;
+  for (var i = 0; i < rows.length; i += 1) {
+    if (String(rows[i][keyColumn] || '').trim() !== code) continue;
+    if (found) failOfficerMoneyAnomaly_(ss, '表「' + tableName + '」に同じ' + keyColumn + '（' + code + '）の行が 2 行あります。', OFFICER_MASTER_ANOMALY_LABEL_);
+    found = { index: i, row: rows[i] };
+  }
+  return found;
+}
+
+// 保存（記録なし）。checkFn(ss) は鍵の中で参照先（組織）を確かめる。戻り値は「行を足したか」
+function saveOfficerMasterRow_(tableName, keyColumn, code, updateValues, createValues, checkFn) {
+  var ss = getOrCreateDatabase_();
+  initializeSchemaIfNeeded_(ss);
+  var created = false;
+  var lock = LockService.getScriptLock();
+  lock.waitLock(LOCK_WAIT_TIMEOUT_MS);
+  try {
+    if (checkFn) checkFn(ss);
+    var tx = createSheetWriteTx_(ss);
+    var headers = txHeaders_(tx, tableName);
+    assertOfficerMoneyColumns_(ss, tableName, headers, [keyColumn, '有効フラグ', '削除フラグ', '更新日時'], OFFICER_MASTER_ANOMALY_LABEL_);
+    var found = findOfficerMasterRow_(ss, tableName, keyColumn, code);
+    if (found && toBoolean_(found.row['削除フラグ'])) {
+      throw new Error('このコードは削除済みのため使えません。別のコードを指定してください。');
+    }
+    var nowIso = new Date().toISOString();
+    if (found) {
+      txUpdateOfficerMoneyRow_(tx, tableName, found, Object.assign({}, updateValues, { '更新日時': nowIso }));
+    } else {
+      var row = Object.assign({}, createValues, { '有効フラグ': true, '削除フラグ': false, '作成日時': nowIso, '更新日時': nowIso });
+      row[keyColumn] = code;
+      txAppend_(tx, tableName, row);
+      created = true;
+    }
+    commitUnrecordedWrite_(tx);
+  } finally {
+    lock.releaseLock();
+  }
+  invalidateMasterOptionsCache_();
+  return created;
+}
+
+// 削除（記録つき）。checkFn(ss) は鍵の中で使われていないかを確かめる
+function deleteOfficerMasterRow_(payload, actionName, tableName, keyColumn, code, resultKey, notFoundMessage, checkFn) {
+  var outcome = runOfficerMoneyWrite_(payload, actionName, function(tx, ss) {
+    if (checkFn) checkFn(ss);
+    assertOfficerMoneyColumns_(ss, tableName, txHeaders_(tx, tableName), [keyColumn, '有効フラグ', '削除フラグ', '更新日時'], OFFICER_MASTER_ANOMALY_LABEL_);
+    var found = findOfficerMasterRow_(ss, tableName, keyColumn, code);
+    if (!found || toBoolean_(found.row['削除フラグ'])) throw new Error(notFoundMessage);
+    txUpdateOfficerMoneyRow_(tx, tableName, found, { '有効フラグ': false, '削除フラグ': true, '更新日時': new Date().toISOString() });
+    var summary = { deleted: true };
+    summary[resultKey] = code;
+    return summary;
+  });
+  if (!outcome.alreadyApplied) invalidateMasterOptionsCache_();
+  return officerMoneyAnswer_(outcome);
+}
+
+// 参照先の組織（削除されていないもの）があるか
+function assertOfficerMasterOrganization_(ss, orgCode) {
+  var org = findRowByColumnValue_(ss.getSheetByName('M_組織マスタ'), '組織コード', orgCode);
+  if (!org || toBoolean_(org.row[org.columns['削除フラグ']])) throw new Error('指定された組織が見つかりません。');
+}
+
 // ---------- M_組織マスタ CRUD ----------
 
 function saveOrganization_(payload) {
@@ -20556,61 +21237,26 @@ function saveOrganization_(payload) {
   var allOfficerVisible = toBoolean_(payload.allOfficerVisible);
   if (!id)   throw new Error('組織コードは必須です。');
   if (!name) throw new Error('組織名は必須です。');
-
-  var ss     = getOrCreateDatabase_();
-  initializeSchemaIfNeeded_(ss);
-  var sheet  = ss.getSheetByName('M_組織マスタ');
-  if (!sheet) throw new Error('M_組織マスタ が見つかりません。');
-  var found  = findRowByColumnValue_(sheet, '組織コード', id);
-  var nowIso = new Date().toISOString();
-
-  if (found) {
-    var row = found.row.slice();
-    row[found.columns['組織名']]    = name;
-    row[found.columns['組織種別']]  = type;
-    row[found.columns['表示順']]    = displayOrder;
-    if (found.columns['全役員表示フラグ'] != null) row[found.columns['全役員表示フラグ']] = allOfficerVisible;
-    row[found.columns['有効フラグ']] = toBoolean_(payload.enabled !== false);
-    row[found.columns['更新日時']]  = nowIso;
-    sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
-  } else {
-    appendRowsByHeaders_(ss, 'M_組織マスタ', [{
-      '組織コード': id, '組織名': name, '組織種別': type,
-      '表示順': displayOrder, '全役員表示フラグ': allOfficerVisible, '有効フラグ': true,
-      '削除フラグ': false, '作成日時': nowIso, '更新日時': nowIso,
-    }]);
-  }
-  invalidateMasterOptionsCache_();
-  return { organizationCode: id };
+  var values = { '組織名': name, '組織種別': type, '表示順': displayOrder, '全役員表示フラグ': allOfficerVisible };
+  var created = saveOfficerMasterRow_('M_組織マスタ', '組織コード', id,
+    Object.assign({}, values, { '有効フラグ': toBoolean_(payload.enabled !== false) }), values, null);
+  return { organizationCode: id, created: created };
 }
 
 function deleteOrganization_(payload) {
   var id = String(payload.organizationCode || '').trim();
   if (!id) throw new Error('組織コードは必須です。');
-
-  var ss = getOrCreateDatabase_();
-  initializeSchemaIfNeeded_(ss);
-
-  var roles = getRowsAsObjects_(ss, 'M_役職マスタ').filter(function(r) {
-    return !toBoolean_(r['削除フラグ']) && String(r['組織コード'] || '') === id;
-  });
-  if (roles.length > 0) throw new Error('この組織に役職が登録されています。先に役職を削除してください。');
-  var workCategories = getRowsAsObjects_(ss, 'M_業務分類').filter(function(r) {
-    return !toBoolean_(r['削除フラグ']) && String(r['組織コード'] || '') === id;
-  });
-  if (workCategories.length > 0) throw new Error('この組織に業務分類が登録されています。先に業務分類を削除してください。');
-
-  var sheet = ss.getSheetByName('M_組織マスタ');
-  var found = findRowByColumnValue_(sheet, '組織コード', id);
-  if (!found) throw new Error('削除対象の組織が見つかりません。');
-
-  var row = found.row.slice();
-  row[found.columns['有効フラグ']] = false;
-  row[found.columns['削除フラグ']] = true;
-  row[found.columns['更新日時']]   = new Date().toISOString();
-  sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
-  invalidateMasterOptionsCache_();
-  return { deleted: true, organizationCode: id };
+  return deleteOfficerMasterRow_(payload, 'deleteOrganization', 'M_組織マスタ', '組織コード', id, 'organizationCode',
+    '削除対象の組織が見つかりません。', function(ss) {
+      var roles = getRowsAsObjects_(ss, 'M_役職マスタ').filter(function(r) {
+        return !toBoolean_(r['削除フラグ']) && String(r['組織コード'] || '') === id;
+      });
+      if (roles.length > 0) throw new Error('この組織に役職が登録されています。先に役職を削除してください。');
+      var workCategories = getRowsAsObjects_(ss, 'M_業務分類').filter(function(r) {
+        return !toBoolean_(r['削除フラグ']) && String(r['組織コード'] || '') === id;
+      });
+      if (workCategories.length > 0) throw new Error('この組織に業務分類が登録されています。先に業務分類を削除してください。');
+    });
 }
 
 // ---------- M_役職マスタ CRUD ----------
@@ -20624,61 +21270,23 @@ function saveOfficerRole_(payload) {
   if (!id)      throw new Error('役職コードは必須です。');
   if (!name)    throw new Error('役職名は必須です。');
   if (!orgCode) throw new Error('組織コードは必須です。');
-
-  var ss = getOrCreateDatabase_();
-  initializeSchemaIfNeeded_(ss);
-
-  var org = findRowByColumnValue_(ss.getSheetByName('M_組織マスタ'), '組織コード', orgCode);
-  if (!org || toBoolean_(org.row[org.columns['削除フラグ']])) throw new Error('指定された組織が見つかりません。');
-
-  var sheet  = ss.getSheetByName('M_役職マスタ');
-  if (!sheet) throw new Error('M_役職マスタ が見つかりません。');
-  var found  = findRowByColumnValue_(sheet, '役職コード', id);
-  var nowIso = new Date().toISOString();
-
-  if (found) {
-    var row = found.row.slice();
-    row[found.columns['役職名']]     = name;
-    row[found.columns['組織コード']] = orgCode;
-    row[found.columns['委員長フラグ']] = isChair;
-    row[found.columns['表示順']]     = displayOrder;
-    row[found.columns['有効フラグ']] = toBoolean_(payload.enabled !== false);
-    row[found.columns['更新日時']]   = nowIso;
-    sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
-  } else {
-    appendRowsByHeaders_(ss, 'M_役職マスタ', [{
-      '役職コード': id, '役職名': name, '組織コード': orgCode,
-      '委員長フラグ': isChair, '表示順': displayOrder, '有効フラグ': true,
-      '削除フラグ': false, '作成日時': nowIso, '更新日時': nowIso,
-    }]);
-  }
-  invalidateMasterOptionsCache_();
-  return { roleCode: id };
+  var values = { '役職名': name, '組織コード': orgCode, '委員長フラグ': isChair, '表示順': displayOrder };
+  var created = saveOfficerMasterRow_('M_役職マスタ', '役職コード', id,
+    Object.assign({}, values, { '有効フラグ': toBoolean_(payload.enabled !== false) }), values,
+    function(ss) { assertOfficerMasterOrganization_(ss, orgCode); });
+  return { roleCode: id, created: created };
 }
 
 function deleteOfficerRole_(payload) {
   var id = String(payload.roleCode || '').trim();
   if (!id) throw new Error('役職コードは必須です。');
-
-  var ss = getOrCreateDatabase_();
-  initializeSchemaIfNeeded_(ss);
-
-  var officers = getRowsAsObjects_(ss, 'T_役員').filter(function(r) {
-    return !toBoolean_(r['削除フラグ']) && String(r['役職コード'] || '') === id;
-  });
-  if (officers.length > 0) throw new Error('この役職に役員が登録されています。先に役員割当てを解除してください。');
-
-  var sheet = ss.getSheetByName('M_役職マスタ');
-  var found = findRowByColumnValue_(sheet, '役職コード', id);
-  if (!found) throw new Error('削除対象の役職が見つかりません。');
-
-  var row = found.row.slice();
-  row[found.columns['有効フラグ']] = false;
-  row[found.columns['削除フラグ']] = true;
-  row[found.columns['更新日時']]   = new Date().toISOString();
-  sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
-  invalidateMasterOptionsCache_();
-  return { deleted: true, roleCode: id };
+  return deleteOfficerMasterRow_(payload, 'deleteOfficerRole', 'M_役職マスタ', '役職コード', id, 'roleCode',
+    '削除対象の役職が見つかりません。', function(ss) {
+      var officers = getRowsAsObjects_(ss, 'T_役員').filter(function(r) {
+        return !toBoolean_(r['削除フラグ']) && String(r['役職コード'] || '') === id;
+      });
+      if (officers.length > 0) throw new Error('この役職に役員が登録されています。先に役員割当てを解除してください。');
+    });
 }
 
 // ---------- M_支払い種別マスタ CRUD ----------
@@ -20690,55 +21298,21 @@ function savePaymentType_(payload) {
   var displayOrder = Number(payload.displayOrder || 0);
   if (!id)   throw new Error('種別コードは必須です。');
   if (!name) throw new Error('種別名は必須です。');
-
-  var ss     = getOrCreateDatabase_();
-  initializeSchemaIfNeeded_(ss);
-  var sheet  = ss.getSheetByName('M_支払い種別マスタ');
-  if (!sheet) throw new Error('M_支払い種別マスタ が見つかりません。');
-  var found  = findRowByColumnValue_(sheet, '種別コード', id);
-  var nowIso = new Date().toISOString();
-
-  if (found) {
-    var row = found.row.slice();
-    row[found.columns['種別名']]    = name;
-    row[found.columns['対象区分']]  = scope;
-    row[found.columns['表示順']]    = displayOrder;
-    row[found.columns['有効フラグ']] = toBoolean_(payload.enabled !== false);
-    row[found.columns['更新日時']]  = nowIso;
-    sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
-  } else {
-    appendRowsByHeaders_(ss, 'M_支払い種別マスタ', [{
-      '種別コード': id, '種別名': name, '対象区分': scope,
-      '表示順': displayOrder, '有効フラグ': true,
-      '削除フラグ': false, '作成日時': nowIso, '更新日時': nowIso,
-    }]);
-  }
-  invalidateMasterOptionsCache_();
-  return { typeCode: id };
+  var values = { '種別名': name, '対象区分': scope, '表示順': displayOrder };
+  var created = saveOfficerMasterRow_('M_支払い種別マスタ', '種別コード', id,
+    Object.assign({}, values, { '有効フラグ': toBoolean_(payload.enabled !== false) }), values, null);
+  return { typeCode: id, created: created };
 }
 
 function deletePaymentType_(payload) {
   var id = String(payload.typeCode || '').trim();
   if (!id) throw new Error('種別コードは必須です。');
-
-  var ss = getOrCreateDatabase_();
-  initializeSchemaIfNeeded_(ss);
-
-  var lines  = getRowsAsObjects_(ss, 'T_支払い明細').filter(function(r) { return !toBoolean_(r['削除フラグ']) && String(r['種別コード'] || '') === id; });
-  var claims = getRowsAsObjects_(ss, 'T_請求').filter(function(r) { return !toBoolean_(r['削除フラグ']) && String(r['種別コード'] || '') === id; });
-  if (lines.length > 0 || claims.length > 0) throw new Error('この種別は使用中のため削除できません。');
-
-  var sheet = ss.getSheetByName('M_支払い種別マスタ');
-  var found = findRowByColumnValue_(sheet, '種別コード', id);
-  if (!found) throw new Error('削除対象の支払い種別が見つかりません。');
-
-  var row = found.row.slice();
-  row[found.columns['有効フラグ']] = false;
-  row[found.columns['削除フラグ']] = true;
-  row[found.columns['更新日時']]   = new Date().toISOString();
-  sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
-  invalidateMasterOptionsCache_();
-  return { deleted: true, typeCode: id };
+  return deleteOfficerMasterRow_(payload, 'deletePaymentType', 'M_支払い種別マスタ', '種別コード', id, 'typeCode',
+    '削除対象の支払い種別が見つかりません。', function(ss) {
+      var lines  = getRowsAsObjects_(ss, 'T_支払い明細').filter(function(r) { return !toBoolean_(r['削除フラグ']) && String(r['種別コード'] || '') === id; });
+      var claims = getRowsAsObjects_(ss, 'T_請求').filter(function(r) { return !toBoolean_(r['削除フラグ']) && String(r['種別コード'] || '') === id; });
+      if (lines.length > 0 || claims.length > 0) throw new Error('この種別は使用中のため削除できません。');
+    });
 }
 
 // ---------- M_業務分類 CRUD ----------
@@ -20753,66 +21327,23 @@ function saveWorkCategory_(payload) {
   if (!name)    throw new Error('業務分類名は必須です。');
   if (!orgCode) throw new Error('組織は必須です。');
   if (unitPrice < 0 || !isFinite(unitPrice)) throw new Error('単価は0円以上の数値で入力してください。');
-
-  var ss = getOrCreateDatabase_();
-  initializeSchemaIfNeeded_(ss);
-  var org = findRowByColumnValue_(ss.getSheetByName('M_組織マスタ'), '組織コード', orgCode);
-  if (!org || toBoolean_(org.row[org.columns['削除フラグ']])) throw new Error('指定された組織が見つかりません。');
-
-  var sheet = ss.getSheetByName('M_業務分類');
-  if (!sheet) throw new Error('M_業務分類 が見つかりません。');
-  var found = findRowByColumnValue_(sheet, '業務分類コード', id);
-  var nowIso = new Date().toISOString();
-
-  if (found) {
-    var row = found.row.slice();
-    row[found.columns['業務分類名']] = name;
-    row[found.columns['組織コード']] = orgCode;
-    row[found.columns['単価']] = unitPrice;
-    row[found.columns['表示順']] = displayOrder;
-    row[found.columns['有効フラグ']] = toBoolean_(payload.enabled !== false);
-    row[found.columns['更新日時']] = nowIso;
-    sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
-  } else {
-    appendRowsByHeaders_(ss, 'M_業務分類', [{
-      '業務分類コード': id,
-      '業務分類名': name,
-      '組織コード': orgCode,
-      '単価': unitPrice,
-      '表示順': displayOrder,
-      '有効フラグ': true,
-      '削除フラグ': false,
-      '作成日時': nowIso,
-      '更新日時': nowIso,
-    }]);
-  }
-  invalidateMasterOptionsCache_();
-  return { categoryCode: id };
+  var values = { '業務分類名': name, '組織コード': orgCode, '単価': unitPrice, '表示順': displayOrder };
+  var created = saveOfficerMasterRow_('M_業務分類', '業務分類コード', id,
+    Object.assign({}, values, { '有効フラグ': toBoolean_(payload.enabled !== false) }), values,
+    function(ss) { assertOfficerMasterOrganization_(ss, orgCode); });
+  return { categoryCode: id, created: created };
 }
 
 function deleteWorkCategory_(payload) {
   var id = String(payload.categoryCode || '').trim();
   if (!id) throw new Error('業務分類コードは必須です。');
-
-  var ss = getOrCreateDatabase_();
-  initializeSchemaIfNeeded_(ss);
-
-  var claims = getRowsAsObjects_(ss, 'T_請求').filter(function(r) {
-    return !toBoolean_(r['削除フラグ']) && String(r['業務分類コード'] || '') === id;
-  });
-  if (claims.length > 0) throw new Error('この業務分類は請求で使用中のため削除できません。');
-
-  var sheet = ss.getSheetByName('M_業務分類');
-  var found = findRowByColumnValue_(sheet, '業務分類コード', id);
-  if (!found) throw new Error('削除対象の業務分類が見つかりません。');
-
-  var row = found.row.slice();
-  row[found.columns['有効フラグ']] = false;
-  row[found.columns['削除フラグ']] = true;
-  row[found.columns['更新日時']] = new Date().toISOString();
-  sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
-  invalidateMasterOptionsCache_();
-  return { deleted: true, categoryCode: id };
+  return deleteOfficerMasterRow_(payload, 'deleteWorkCategory', 'M_業務分類', '業務分類コード', id, 'categoryCode',
+    '削除対象の業務分類が見つかりません。', function(ss) {
+      var claims = getRowsAsObjects_(ss, 'T_請求').filter(function(r) {
+        return !toBoolean_(r['削除フラグ']) && String(r['業務分類コード'] || '') === id;
+      });
+      if (claims.length > 0) throw new Error('この業務分類は請求で使用中のため削除できません。');
+    });
 }
 
 // ---------- 役員ステータス確認ヘルパー ----------
@@ -20840,13 +21371,6 @@ function officerPersonKey_(memberId, staffId) {
 function rowBelongsToOfficerPerson_(row, memberId, staffId) {
   var key = officerPersonKey_(memberId, staffId);
   return !!key && officerPersonKey_(row['会員ID'], row['職員ID']) === key;
-}
-
-// シートの見出しでの列の位置（無ければ -1）
-function getSheetHeaderIndex_(ss, tableName, header) {
-  var sheet = ss.getSheetByName(tableName);
-  if (!sheet || sheet.getLastColumn() < 1) return -1;
-  return sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0].indexOf(header);
 }
 
 // 人物の表示名と所属（会員・職員の行から引く）
@@ -20951,6 +21475,22 @@ function getOfficerManagementData_() {
   return { organizations: orgs, roles: roles, officers: enriched, candidates: candidates };
 }
 
+// 役員の書き込み（2026-12-20・docs/340 §12）。割当て・退任は操作ID 必須、役員情報の編集は対象外（1 行の上書き）。
+// どれも鍵の中で、読む → 確かめる → 1 回の一括書き込み。キャッシュの消去は書けた後・鍵の外。
+var OFFICER_ANOMALY_LABEL_ = '役員';
+
+// 役員ID の行（削除されていないもの）。同じ役員ID が 2 行あればデータの異常で止める
+function findOfficerRowForWrite_(ss, officerId, officerRows) {
+  var found = null;
+  for (var i = 0; i < officerRows.length; i += 1) {
+    if (String(officerRows[i]['役員ID'] || '') !== officerId) continue;
+    if (found) failOfficerMoneyAnomaly_(ss, '表「T_役員」に同じ役員IDの行が 2 行あります。', OFFICER_ANOMALY_LABEL_);
+    found = { index: i, row: officerRows[i] };
+  }
+  if (!found || toBoolean_(found.row['削除フラグ'])) throw new Error('役員レコードが見つかりません。');
+  return found;
+}
+
 function assignOfficer_(payload) {
   var memberId      = String(payload.memberId      || '').trim();
   var staffId       = String(payload.staffId       || '').trim();
@@ -20963,62 +21503,61 @@ function assignOfficer_(payload) {
   if (memberId && staffId)   throw new Error('会員IDと職員IDは同時に指定できません。');
   if (!roleCode) throw new Error('役職コードは必須です。');
 
-  var ss = getOrCreateDatabase_();
-  initializeSchemaIfNeeded_(ss);
+  var outcome = runOfficerMoneyWrite_(payload, 'assignOfficer', function(tx, ss) {
+    // 存在確認
+    if (memberId) {
+      var member = findRowByColumnValue_(ss.getSheetByName('T_会員'), '会員ID', memberId);
+      if (!member || toBoolean_(member.row[member.columns['削除フラグ']])) throw new Error('対象会員が見つかりません。');
+    } else {
+      var staffRec = findRowByColumnValue_(ss.getSheetByName('T_事業所職員'), '職員ID', staffId);
+      if (!staffRec || toBoolean_(staffRec.row[staffRec.columns['削除フラグ']])) throw new Error('対象職員が見つかりません。');
+      if (String(staffRec.row[staffRec.columns['職員状態コード']] || '') === 'LEFT') throw new Error('退職済みの職員は役員に就任できません。');
+    }
+    var role = findRowByColumnValue_(ss.getSheetByName('M_役職マスタ'), '役職コード', roleCode);
+    if (!role || toBoolean_(role.row[role.columns['削除フラグ']])) throw new Error('役職が見つかりません。');
+    var orgCode = String(role.row[role.columns['組織コード']] || '');
 
-  // 存在確認
-  if (memberId) {
-    var member = findRowByColumnValue_(ss.getSheetByName('T_会員'), '会員ID', memberId);
-    if (!member || toBoolean_(member.row[member.columns['削除フラグ']])) throw new Error('対象会員が見つかりません。');
-  } else {
-    var staffRec = findRowByColumnValue_(ss.getSheetByName('T_事業所職員'), '職員ID', staffId);
-    if (!staffRec || toBoolean_(staffRec.row[staffRec.columns['削除フラグ']])) throw new Error('対象職員が見つかりません。');
-    if (String(staffRec.row[staffRec.columns['職員状態コード']] || '') === 'LEFT') throw new Error('退職済みの職員は役員に就任できません。');
-  }
+    // 現職二重就任チェック（鍵の中なので、確かめてから書くまでに別の割当ては入らない）
+    var dup = getRowsAsObjects_(ss, 'T_役員').filter(function(r) {
+      if (toBoolean_(r['削除フラグ'])) return false;
+      if (r['退任日'] && String(r['退任日'] || '') !== '') return false;
+      if (String(r['役職コード'] || '') !== roleCode) return false;
+      return rowBelongsToOfficerPerson_(r, memberId, staffId);
+    });
+    if (dup.length > 0) throw new Error('すでに同じ役職に就任中です。');
 
-  var roleSheet = ss.getSheetByName('M_役職マスタ');
-  var role = findRowByColumnValue_(roleSheet, '役職コード', roleCode);
-  if (!role || toBoolean_(role.row[role.columns['削除フラグ']])) throw new Error('役職が見つかりません。');
-  var orgCode = String(role.row[role.columns['組織コード']] || '');
-
-  // 現職二重就任チェック
-  var dup = getRowsAsObjects_(ss, 'T_役員').filter(function(r) {
-    if (toBoolean_(r['削除フラグ'])) return false;
-    if (r['退任日'] && String(r['退任日'] || '') !== '') return false;
-    if (String(r['役職コード'] || '') !== roleCode) return false;
-    return rowBelongsToOfficerPerson_(r, memberId, staffId);
+    var nowIso = new Date().toISOString();
+    var officerId = Utilities.getUuid();
+    txAppend_(tx, 'T_役員', {
+      '役員ID': officerId, '会員ID': memberId, '職員ID': staffId,
+      '役職コード': roleCode, '組織コード': orgCode,
+      '就任日': appointedDate, '退任日': '', '備考': note,
+      '削除フラグ': false, '作成日時': nowIso, '更新日時': nowIso,
+    });
+    return { officerId: officerId };
   });
-  if (dup.length > 0) throw new Error('すでに同じ役職に就任中です。');
-
-  var nowIso = new Date().toISOString();
-  var officerId = Utilities.getUuid();
-  appendRowsByHeaders_(ss, 'T_役員', [{
-    '役員ID': officerId, '会員ID': memberId, '職員ID': staffId,
-    '役職コード': roleCode, '組織コード': orgCode,
-    '就任日': appointedDate, '退任日': '', '備考': note,
-    '削除フラグ': false, '作成日時': nowIso, '更新日時': nowIso,
-  }]);
-  clearAllDataCache_();
-  return { officerId: officerId };
+  if (!outcome.alreadyApplied) clearAllDataCache_();
+  return officerMoneyAnswer_(outcome);
 }
 
 function resignOfficer_(payload) {
   var officerId       = String(payload.officerId       || '').trim();
   var resignationDate = String(payload.resignationDate || '').trim();
   if (!officerId) throw new Error('役員IDは必須です。');
+  if (resignationDate && !isPlainDateString_(resignationDate)) throw new Error('退任日は YYYY-MM-DD 形式で指定してください。');
+  // 省いたときは日本時間の今日（以前は UTC の日付で、日本時間の 0〜9 時は前日になった）
+  if (!resignationDate) resignationDate = Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyyy-MM-dd');
 
-  var ss    = getOrCreateDatabase_();
-  initializeSchemaIfNeeded_(ss);
-  var sheet = ss.getSheetByName('T_役員');
-  var found = findRowByColumnValue_(sheet, '役員ID', officerId);
-  if (!found || toBoolean_(found.row[found.columns['削除フラグ']])) throw new Error('役員レコードが見つかりません。');
-
-  var row = found.row.slice();
-  row[found.columns['退任日']]  = resignationDate || new Date().toISOString().substring(0, 10);
-  row[found.columns['更新日時']] = new Date().toISOString();
-  sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
-  clearAllDataCache_();
-  return { resigned: true, officerId: officerId };
+  var outcome = runOfficerMoneyWrite_(payload, 'resignOfficer', function(tx, ss) {
+    assertOfficerMoneyColumns_(ss, 'T_役員', txHeaders_(tx, 'T_役員'), ['役員ID', '退任日', '削除フラグ', '更新日時'], OFFICER_ANOMALY_LABEL_);
+    var found = findOfficerRowForWrite_(ss, officerId, getRowsAsObjects_(ss, 'T_役員'));
+    // 退任日を直すのは役員情報の編集で行う（以前は退任済みの退任日を上書きして成功を返した）
+    if (String(found.row['退任日'] || '')) throw new Error('この役員はすでに退任しています。');
+    txUpdateOfficerMoneyRow_(tx, 'T_役員', found, { '退任日': resignationDate, '更新日時': new Date().toISOString() });
+    return { resigned: true, officerId: officerId, resignationDate: resignationDate };
+  });
+  if (!outcome.alreadyApplied) clearAllDataCache_();
+  return officerMoneyAnswer_(outcome);
 }
 
 function updateOfficerRecord_(payload) {
@@ -21035,7 +21574,7 @@ function updateOfficerRecord_(payload) {
       if (allowBlank) return;
       throw new Error(label + 'は必須です。');
     }
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(value) || isNaN(new Date(value + 'T00:00:00+09:00').getTime())) {
+    if (!isPlainDateString_(value) || isNaN(new Date(value + 'T00:00:00+09:00').getTime())) {
       throw new Error(label + 'は YYYY-MM-DD 形式で指定してください。');
     }
   }
@@ -21048,36 +21587,44 @@ function updateOfficerRecord_(payload) {
 
   var ss = getOrCreateDatabase_();
   initializeSchemaIfNeeded_(ss);
-  var sheet = ss.getSheetByName('T_役員');
-  var found = findRowByColumnValue_(sheet, '役員ID', officerId);
-  if (!found || toBoolean_(found.row[found.columns['削除フラグ']])) throw new Error('役員レコードが見つかりません。');
-
-  var row = found.row.slice();
-  if (roleCode) {
-    var roleSheet = ss.getSheetByName('M_役職マスタ');
-    var role = findRowByColumnValue_(roleSheet, '役職コード', roleCode);
-    if (!role || toBoolean_(role.row[role.columns['削除フラグ']])) throw new Error('役職が見つかりません。');
-    row[found.columns['役職コード']] = roleCode;
-    row[found.columns['組織コード']] = String(role.row[role.columns['組織コード']] || '');
+  // 操作ID の対象外（編集フォームの値で 1 行を上書きし、2 回書いても結果が同じ・データ・IF §15.1）。
+  // 重複の確認と書き込みを鍵の中で、変わったセルだけを 1 回の一括書き込みで（記録なし）
+  var lock = LockService.getScriptLock();
+  lock.waitLock(LOCK_WAIT_TIMEOUT_MS);
+  try {
+    var tx = createSheetWriteTx_(ss);
+    assertOfficerMoneyColumns_(ss, 'T_役員', txHeaders_(tx, 'T_役員'), ['役員ID', '役職コード', '組織コード', '削除フラグ', '更新日時'], OFFICER_ANOMALY_LABEL_);
+    var officerRows = getRowsAsObjects_(ss, 'T_役員');
+    var found = findOfficerRowForWrite_(ss, officerId, officerRows);
+    var changes = {};
+    if (roleCode) {
+      var role = findRowByColumnValue_(ss.getSheetByName('M_役職マスタ'), '役職コード', roleCode);
+      if (!role || toBoolean_(role.row[role.columns['削除フラグ']])) throw new Error('役職が見つかりません。');
+      changes['役職コード'] = roleCode;
+      changes['組織コード'] = String(role.row[role.columns['組織コード']] || '');
+    }
+    var nextRoleCode = roleCode || String(found.row['役職コード'] || '');
+    var nextMemberId = String(found.row['会員ID'] || '');
+    var nextStaffId = String(found.row['職員ID'] || '');
+    if (!resignationDate) {
+      var activeDup = officerRows.filter(function(r) {
+        if (toBoolean_(r['削除フラグ'])) return false;
+        if (String(r['役員ID'] || '') === officerId) return false;
+        if (String(r['役職コード'] || '') !== nextRoleCode) return false;
+        if (String(r['退任日'] || '')) return false;
+        return rowBelongsToOfficerPerson_(r, nextMemberId, nextStaffId);
+      });
+      if (activeDup.length > 0) throw new Error('同じ担当者が同じ役職で現職になっているレコードが既にあります。');
+    }
+    changes['就任日'] = appointedDate;
+    changes['退任日'] = resignationDate;
+    changes['備考'] = note;
+    changes['更新日時'] = new Date().toISOString();
+    txUpdateOfficerMoneyRow_(tx, 'T_役員', found, changes);
+    commitUnrecordedWrite_(tx);
+  } finally {
+    lock.releaseLock();
   }
-  var nextRoleCode = String(row[found.columns['役職コード']] || '');
-  var nextMemberId = String(row[found.columns['会員ID']] || '');
-  var nextStaffId = String(row[found.columns['職員ID']] || '');
-  if (!resignationDate) {
-    var activeDup = getRowsAsObjects_(ss, 'T_役員').filter(function(r) {
-      if (toBoolean_(r['削除フラグ'])) return false;
-      if (String(r['役員ID'] || '') === officerId) return false;
-      if (String(r['役職コード'] || '') !== nextRoleCode) return false;
-      if (String(r['退任日'] || '')) return false;
-      return rowBelongsToOfficerPerson_(r, nextMemberId, nextStaffId);
-    });
-    if (activeDup.length > 0) throw new Error('同じ担当者が同じ役職で現職になっているレコードが既にあります。');
-  }
-  if (found.columns['就任日'] != null) row[found.columns['就任日']] = appointedDate;
-  if (found.columns['退任日'] != null) row[found.columns['退任日']] = resignationDate;
-  if (found.columns['備考'] != null) row[found.columns['備考']] = note;
-  row[found.columns['更新日時']] = new Date().toISOString();
-  sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
   clearAllDataCache_();
   return { updated: true, officerId: officerId };
 }
@@ -21135,18 +21682,19 @@ function officerMoneyAnswer_(outcome, extra) {
 }
 
 // データの異常（列の欠け・ID の重複）は要確認通知に出してから止める（W6）。通常の入力の誤りは通知しない
-function failOfficerMoneyAnomaly_(ss, message) {
+// label（任意）: 要確認通知の「手続種別」（年会費・役員・マスタでも使う）
+function failOfficerMoneyAnomaly_(ss, message, label) {
   notifyMembershipChatSafely_(ss, 'ANOMALY', {
-    '手続種別': '役員の振込口座・請求',
+    '手続種別': label || '役員の振込口座・請求',
     '異常内容': message + ' 管理者がデータ構造を確認してください。',
   });
   throw new Error(message + ' 管理者に連絡してください（データは変わっていません）。');
 }
 
-function assertOfficerMoneyColumns_(ss, tableName, headers, names) {
+function assertOfficerMoneyColumns_(ss, tableName, headers, names, label) {
   var missing = [];
   for (var i = 0; i < names.length; i += 1) if (headers.indexOf(names[i]) < 0) missing.push(names[i]);
-  if (missing.length) failOfficerMoneyAnomaly_(ss, '表「' + tableName + '」に列「' + missing.join('」「') + '」がありません。');
+  if (missing.length) failOfficerMoneyAnomaly_(ss, '表「' + tableName + '」に列「' + missing.join('」「') + '」がありません。', label);
 }
 
 // 読んだ行（found: { index, row }。行の位置 index はシートの index + 2 行目）の列を変える計画を積む（差分セルだけ）。
@@ -21304,6 +21852,24 @@ function getPaymentHistory_(payload) {
   });
 }
 
+// 支払いの書き込み（2026-12-20・docs/340 §12・データ・IF §15.9）。登録・削除とも操作ID 必須。
+// 鍵の中で、読む → 確かめる → 支払い・明細・請求の状態・操作記録を 1 回の一括書き込み。
+// 結果の要約に金額・口座・備考を入れない。キャッシュの消去は書けた後・鍵の外。
+var PAYMENT_TABLE_ = 'T_支払い';
+var PAYMENT_LINE_TABLE_ = 'T_支払い明細';
+var PAYMENT_ANOMALY_LABEL_ = '役員への支払い';
+
+// 請求ID の行（削除されていないもの）。同じ請求ID が 2 行あればデータの異常で止める
+function findLiveClaimRowForPayment_(ss, claimRows, claimId) {
+  var found = null;
+  for (var i = 0; i < claimRows.length; i += 1) {
+    if (String(claimRows[i]['請求ID'] || '') !== claimId || toBoolean_(claimRows[i]['削除フラグ'])) continue;
+    if (found) failOfficerMoneyAnomaly_(ss, '表「' + CLAIM_TABLE_ + '」に同じ請求IDの行が 2 行あります（請求ID ' + claimId + '）。', PAYMENT_ANOMALY_LABEL_);
+    found = { index: i, row: claimRows[i] };
+  }
+  return found;
+}
+
 function savePayment_(payload) {
   // 2026-10-25: 受取人は役員本人（operator 決定）。事業所職員の役員は職員ID で受け取る。
   // 以前は会員ID しか持てず、職員の役員（本番の現役役員の多く）に支払いを記録できなかった（docs/307 F31）。
@@ -21313,42 +21879,63 @@ function savePayment_(payload) {
   var lines = payload.lines || [];
   if (!lines.length) throw new Error('支払い明細は1件以上必要です。');
 
-  var ss = getOrCreateDatabase_();
-  initializeSchemaIfNeeded_(ss);
-
-  if (payee.staffId) {
-    var staffRec = findRowByColumnValue_(ss.getSheetByName('T_事業所職員'), '職員ID', payee.staffId);
-    if (!staffRec || toBoolean_(staffRec.row[staffRec.columns['削除フラグ']])) throw new Error('対象職員が見つかりません。');
-  } else {
-    var member = findRowByColumnValue_(ss.getSheetByName('T_会員'), '会員ID', payee.memberId);
-    if (!member || toBoolean_(member.row[member.columns['削除フラグ']])) throw new Error('対象会員が見つかりません。');
-  }
-  // 職員ID を持たない古い表へ書くと、職員ID が黙って落ちて受取人の無い支払いになる
-  if (payee.staffId && getSheetHeaderIndex_(ss, 'T_支払い', '職員ID') < 0) {
-    throw new Error('T_支払い に「職員ID」の列がありません。スキーマ整備の完了後に登録してください。');
-  }
-
   var lineTotal = lines.reduce(function(sum, l) { return sum + Number(l.amount || 0); }, 0);
   if (Number(payload.totalAmount || 0) !== lineTotal) {
     throw new Error('合計金額（' + payload.totalAmount + '）と明細合計（' + lineTotal + '）が一致しません。');
   }
-
-  var bankAccount  = getBankAccount_(payee);
-  var bankSnapshot = bankAccount ? JSON.stringify({
-    金融機関名: bankAccount['金融機関名'], 金融機関コード: bankAccount['金融機関コード'],
-    支店名: bankAccount['支店名'], 支店コード: bankAccount['支店コード'],
-    口座種別: bankAccount['口座種別'], 口座番号: bankAccount['口座番号'],
-    口座名義カナ: bankAccount['口座名義カナ'],
-  }) : '';
-
-  var nowIso     = new Date().toISOString();
-  var paymentId  = Utilities.getUuid();
+  var claimIds = [];
+  var seenClaim = {};
+  lines.forEach(function(l) {
+    var claimId = String(l.claimId || '').trim();
+    if (!claimId) return;
+    if (seenClaim[claimId]) throw new Error('同じ請求が 2 回含まれています（請求ID ' + claimId + '）。');
+    seenClaim[claimId] = true;
+    claimIds.push(claimId);
+  });
   var actorEmail = String(Session.getActiveUser().getEmail() || '').toLowerCase();
 
-  var lock = LockService.getScriptLock();
-  lock.waitLock(5000);
-  try {
-    appendRowsByHeaders_(ss, 'T_支払い', [{
+  var outcome = runOfficerMoneyWrite_(payload, 'savePayment', function(tx, ss) {
+    if (payee.staffId) {
+      var staffRec = findRowByColumnValue_(ss.getSheetByName('T_事業所職員'), '職員ID', payee.staffId);
+      if (!staffRec || toBoolean_(staffRec.row[staffRec.columns['削除フラグ']])) throw new Error('対象職員が見つかりません。');
+    } else {
+      var member = findRowByColumnValue_(ss.getSheetByName('T_会員'), '会員ID', payee.memberId);
+      if (!member || toBoolean_(member.row[member.columns['削除フラグ']])) throw new Error('対象会員が見つかりません。');
+    }
+    // 職員ID を持たない古い表へ書くと、職員ID が黙って落ちて受取人の無い支払いになる
+    if (payee.staffId && txHeaders_(tx, PAYMENT_TABLE_).indexOf('職員ID') < 0) {
+      throw new Error('T_支払い に「職員ID」の列がありません。スキーマ整備の完了後に登録してください。');
+    }
+    // 明細の請求は、1 行だけあり・削除されておらず・承認済みで・受取人と同じ役員のものに限る
+    // （以前は黙って明細を作り、支払い済み・未承認・別の役員の請求にも支払えた）
+    var claimTargets = [];
+    if (claimIds.length) {
+      assertOfficerMoneyColumns_(ss, CLAIM_TABLE_, txHeaders_(tx, CLAIM_TABLE_), CLAIM_BASE_COLUMNS_, PAYMENT_ANOMALY_LABEL_);
+      var claimRows = getRowsAsObjects_(ss, CLAIM_TABLE_);
+      claimIds.forEach(function(claimId) {
+        var cf = findLiveClaimRowForPayment_(ss, claimRows, claimId);
+        if (!cf) throw new Error('明細の請求が見つかりません（請求ID ' + claimId + '）。');
+        if (String(cf.row['請求状態'] || '') !== '承認済み') {
+          throw new Error('支払いにできるのは承認済みの請求だけです（請求ID ' + claimId + '・今の状態: ' + String(cf.row['請求状態'] || '') + '）。');
+        }
+        if (!rowBelongsToOfficerPerson_(cf.row, payee.memberId, payee.staffId)) {
+          throw new Error('明細の請求が、支払いの受取人の請求ではありません（請求ID ' + claimId + '）。');
+        }
+        claimTargets.push(cf);
+      });
+    }
+
+    var bankAccount  = getBankAccount_(payee);
+    var bankSnapshot = bankAccount ? JSON.stringify({
+      金融機関名: bankAccount['金融機関名'], 金融機関コード: bankAccount['金融機関コード'],
+      支店名: bankAccount['支店名'], 支店コード: bankAccount['支店コード'],
+      口座種別: bankAccount['口座種別'], 口座番号: bankAccount['口座番号'],
+      口座名義カナ: bankAccount['口座名義カナ'],
+    }) : '';
+
+    var nowIso    = new Date().toISOString();
+    var paymentId = Utilities.getUuid();
+    txAppend_(tx, PAYMENT_TABLE_, {
       '支払いID': paymentId, '会員ID': payee.memberId, '職員ID': payee.staffId,
       '支払い日':   String(payload.paymentDate   || '').trim(),
       '支払い方法': String(payload.paymentMethod || '振込').trim(),
@@ -21357,13 +21944,10 @@ function savePayment_(payload) {
       '登録者メール': actorEmail,
       '備考': String(payload.note || '').trim(),
       '削除フラグ': false, '作成日時': nowIso, '更新日時': nowIso,
-    }]);
-
-    var claimsToUpdate = [];
+    });
     lines.forEach(function(l) {
-      var claimId = String(l.claimId || '').trim();
-      appendRowsByHeaders_(ss, 'T_支払い明細', [{
-        '明細ID': Utilities.getUuid(), '支払いID': paymentId, '請求ID': claimId,
+      txAppend_(tx, PAYMENT_LINE_TABLE_, {
+        '明細ID': Utilities.getUuid(), '支払いID': paymentId, '請求ID': String(l.claimId || '').trim(),
         '役職コード':   String(l.roleCode         || '').trim(),
         '組織コード':   String(l.organizationCode  || '').trim(),
         '種別コード':   String(l.typeCode          || '').trim(),
@@ -21372,78 +21956,59 @@ function savePayment_(payload) {
         '対象期間TO':   String(l.periodTo          || '').trim(),
         '摘要':         String(l.note             || '').trim(),
         '削除フラグ': false, '作成日時': nowIso, '更新日時': nowIso,
-      }]);
-      if (claimId) claimsToUpdate.push(claimId);
+      });
     });
-
-    if (claimsToUpdate.length > 0) {
-      var claimSheet = ss.getSheetByName('T_請求');
-      if (claimSheet) {
-        claimsToUpdate.forEach(function(claimId) {
-          var cf = findRowByColumnValue_(claimSheet, '請求ID', claimId);
-          if (cf && !toBoolean_(cf.row[cf.columns['削除フラグ']])) {
-            var cr = cf.row.slice();
-            cr[cf.columns['請求状態']] = '支払い済み';
-            cr[cf.columns['更新日時']] = nowIso;
-            claimSheet.getRange(cf.rowNumber, 1, 1, cr.length).setValues([cr]);
-          }
-        });
-      }
-    }
-
-    clearAllDataCache_();
-    return { paymentId: paymentId, totalAmount: lineTotal };
-  } finally {
-    lock.releaseLock();
-  }
+    claimTargets.forEach(function(cf) {
+      txUpdateOfficerMoneyRow_(tx, CLAIM_TABLE_, cf, { '請求状態': '支払い済み', '更新日時': nowIso });
+    });
+    return { paymentId: paymentId, lineCount: lines.length, paidClaimCount: claimTargets.length };
+  });
+  if (outcome.alreadyApplied) return officerMoneyAnswer_(outcome);
+  clearAllDataCache_();
+  return officerMoneyAnswer_(outcome, { totalAmount: lineTotal });
 }
 
 function deletePayment_(payload) {
   var paymentId = String(payload.paymentId || '').trim();
   if (!paymentId) throw new Error('支払いIDは必須です。');
 
-  var ss     = getOrCreateDatabase_();
-  initializeSchemaIfNeeded_(ss);
-  var nowIso = new Date().toISOString();
+  var outcome = runOfficerMoneyWrite_(payload, 'deletePayment', function(tx, ss) {
+    var nowIso = new Date().toISOString();
+    assertOfficerMoneyColumns_(ss, PAYMENT_TABLE_, txHeaders_(tx, PAYMENT_TABLE_), ['支払いID', '削除フラグ', '更新日時'], PAYMENT_ANOMALY_LABEL_);
+    var payments = getRowsAsObjects_(ss, PAYMENT_TABLE_);
+    var pFound = null;
+    for (var i = 0; i < payments.length; i += 1) {
+      if (String(payments[i]['支払いID'] || '') !== paymentId) continue;
+      if (pFound) failOfficerMoneyAnomaly_(ss, '表「' + PAYMENT_TABLE_ + '」に同じ支払いIDの行が 2 行あります。', PAYMENT_ANOMALY_LABEL_);
+      pFound = { index: i, row: payments[i] };
+    }
+    if (!pFound || toBoolean_(pFound.row['削除フラグ'])) throw new Error('支払いレコードが見つかりません。');
+    txUpdateOfficerMoneyRow_(tx, PAYMENT_TABLE_, pFound, { '削除フラグ': true, '更新日時': nowIso });
 
-  var paymentSheet = ss.getSheetByName('T_支払い');
-  var pFound = findRowByColumnValue_(paymentSheet, '支払いID', paymentId);
-  if (!pFound || toBoolean_(pFound.row[pFound.columns['削除フラグ']])) throw new Error('支払いレコードが見つかりません。');
-
-  var pRow = pFound.row.slice();
-  pRow[pFound.columns['削除フラグ']] = true;
-  pRow[pFound.columns['更新日時']]   = nowIso;
-  paymentSheet.getRange(pFound.rowNumber, 1, 1, pRow.length).setValues([pRow]);
-
-  var lineSheet  = ss.getSheetByName('T_支払い明細');
-  var claimSheet = ss.getSheetByName('T_請求');
-  if (lineSheet) {
-    var lines = getRowsAsObjects_(ss, 'T_支払い明細').filter(function(r) {
-      return !toBoolean_(r['削除フラグ']) && String(r['支払いID'] || '') === paymentId;
-    });
-    lines.forEach(function(l) {
-      var lf = findRowByColumnValue_(lineSheet, '明細ID', l['明細ID']);
-      if (lf) {
-        var lr = lf.row.slice();
-        lr[lf.columns['削除フラグ']] = true;
-        lr[lf.columns['更新日時']]   = nowIso;
-        lineSheet.getRange(lf.rowNumber, 1, 1, lr.length).setValues([lr]);
-      }
-      var claimId = String(l['請求ID'] || '');
-      if (claimId && claimSheet) {
-        var cf = findRowByColumnValue_(claimSheet, '請求ID', claimId);
-        if (cf && !toBoolean_(cf.row[cf.columns['削除フラグ']])) {
-          var cr = cf.row.slice();
-          cr[cf.columns['請求状態']] = '承認済み';
-          cr[cf.columns['更新日時']] = nowIso;
-          claimSheet.getRange(cf.rowNumber, 1, 1, cr.length).setValues([cr]);
-        }
-      }
-    });
-  }
-
-  clearAllDataCache_();
-  return { deleted: true, paymentId: paymentId };
+    var claimIds = [];
+    if (ss.getSheetByName(PAYMENT_LINE_TABLE_)) {
+      getRowsAsObjects_(ss, PAYMENT_LINE_TABLE_).forEach(function(l, index) {
+        if (toBoolean_(l['削除フラグ']) || String(l['支払いID'] || '') !== paymentId) return;
+        txUpdateOfficerMoneyRow_(tx, PAYMENT_LINE_TABLE_, { index: index, row: l }, { '削除フラグ': true, '更新日時': nowIso });
+        var claimId = String(l['請求ID'] || '');
+        if (claimId && claimIds.indexOf(claimId) < 0) claimIds.push(claimId);
+      });
+    }
+    // 請求を承認済みに戻すのは、今「支払い済み」のものだけ（以前は状態を見ずに承認済みにしていた）
+    var reverted = 0;
+    if (claimIds.length && ss.getSheetByName(CLAIM_TABLE_)) {
+      var claimRows = getRowsAsObjects_(ss, CLAIM_TABLE_);
+      claimIds.forEach(function(claimId) {
+        var cf = findLiveClaimRowForPayment_(ss, claimRows, claimId);
+        if (!cf || String(cf.row['請求状態'] || '') !== '支払い済み') return;
+        txUpdateOfficerMoneyRow_(tx, CLAIM_TABLE_, cf, { '請求状態': '承認済み', '更新日時': nowIso });
+        reverted += 1;
+      });
+    }
+    return { deleted: true, paymentId: paymentId, revertedClaimCount: reverted };
+  });
+  if (!outcome.alreadyApplied) clearAllDataCache_();
+  return officerMoneyAnswer_(outcome);
 }
 
 // ============================================================
@@ -21582,61 +22147,62 @@ function updateOfficerLinkage_(payload) {
   if (!newMemberId && !newStaffId)   throw new Error('新しい会員IDまたは職員IDが必要です。');
   if (newMemberId && newStaffId)     throw new Error('会員IDと職員IDは同時に指定できません。');
 
-  var ss = getOrCreateDatabase_();
-  initializeSchemaIfNeeded_(ss);
+  // 2026-12-20（docs/340 §12）: 操作ID 必須。確かめてから、4 表の付け替えと操作記録を鍵の中・1 回の一括書き込みで
+  // （以前は表ごとにその場で書き、途中で止まると「役職は新しい人・口座は古い人」が残った）
+  var outcome = runOfficerMoneyWrite_(payload, 'updateOfficerLinkage', function(tx, ss) {
+    var allOfficerRows = getRowsAsObjects_(ss, 'T_役員');
+    var oFound = findOfficerRowForWrite_(ss, officerId, allOfficerRows);
 
-  var officerSheet = ss.getSheetByName('T_役員');
-  var oFound = findRowByColumnValue_(officerSheet, '役員ID', officerId);
-  if (!oFound || toBoolean_(oFound.row[oFound.columns['削除フラグ']])) throw new Error('役員レコードが見つかりません。');
+    // 新しい人物の存在確認
+    if (newMemberId) {
+      var memCheck = findRowByColumnValue_(ss.getSheetByName('T_会員'), '会員ID', newMemberId);
+      if (!memCheck || toBoolean_(memCheck.row[memCheck.columns['削除フラグ']])) throw new Error('指定した会員が見つかりません。');
+    } else {
+      var stfCheck = findRowByColumnValue_(ss.getSheetByName('T_事業所職員'), '職員ID', newStaffId);
+      if (!stfCheck || toBoolean_(stfCheck.row[stfCheck.columns['削除フラグ']])) throw new Error('指定した職員が見つかりません。');
+      if (String(stfCheck.row[stfCheck.columns['職員状態コード']] || '') === 'LEFT') throw new Error('退職済みの職員には紐づけ変更できません。');
+    }
 
-  // 新しい人物の存在確認
-  if (newMemberId) {
-    var memCheck = findRowByColumnValue_(ss.getSheetByName('T_会員'), '会員ID', newMemberId);
-    if (!memCheck || toBoolean_(memCheck.row[memCheck.columns['削除フラグ']])) throw new Error('指定した会員が見つかりません。');
-  } else {
-    var stfCheck = findRowByColumnValue_(ss.getSheetByName('T_事業所職員'), '職員ID', newStaffId);
-    if (!stfCheck || toBoolean_(stfCheck.row[stfCheck.columns['削除フラグ']])) throw new Error('指定した職員が見つかりません。');
-    if (String(stfCheck.row[stfCheck.columns['職員状態コード']] || '') === 'LEFT') throw new Error('退職済みの職員には紐づけ変更できません。');
-  }
+    // 2026-10-25: 紐づけ変更は「人」の付け替え。以前はこの役職の 1 行だけを変え、同じ人の他の役職は古い ID のまま、
+    // 振込口座だけ新しい ID へ移っていた（役職を 2 つ持つ人で食い違う）。役員まわり 4 表のこの人の行をまとめて付け替える。
+    var oldPerson = officerPersonRef_(oFound.row['会員ID'], oFound.row['職員ID']);
+    var newPerson = officerPersonRef_(newMemberId, newStaffId);
+    if (officerPersonKey_(oldPerson.memberId, oldPerson.staffId) === officerPersonKey_(newPerson.memberId, newPerson.staffId)) {
+      throw new Error('今と同じ人物です。');
+    }
 
-  // 2026-10-25: 紐づけ変更は「人」の付け替え。以前はこの役職の 1 行だけを変え、同じ人の他の役職は古い ID のまま、
-  // 振込口座だけ新しい ID へ移っていた（役職を 2 つ持つ人で食い違う）。役員まわり 4 表のこの人の行をまとめて付け替える。
-  var oldPerson = officerPersonRef_(oFound.row[oFound.columns['会員ID']], oFound.columns['職員ID'] != null ? oFound.row[oFound.columns['職員ID']] : '');
-  var newPerson = officerPersonRef_(newMemberId, newStaffId);
-  if (officerPersonKey_(oldPerson.memberId, oldPerson.staffId) === officerPersonKey_(newPerson.memberId, newPerson.staffId)) {
-    throw new Error('今と同じ人物です。');
-  }
+    // 書き込む前に止める: 付け替えると同じ人が同じ役職で 2 つ現職になる・口座が 2 つになる
+    var officerRows = allOfficerRows.filter(function(r) { return !toBoolean_(r['削除フラグ']); });
+    var isCurrent = function(r) { return !String(r['退任日'] || ''); };
+    var newPersonRoles = {};
+    officerRows.forEach(function(r) {
+      if (isCurrent(r) && rowBelongsToOfficerPerson_(r, newPerson.memberId, newPerson.staffId)) newPersonRoles[String(r['役職コード'] || '')] = true;
+    });
+    var clash = officerRows.filter(function(r) {
+      return isCurrent(r) && rowBelongsToOfficerPerson_(r, oldPerson.memberId, oldPerson.staffId) && newPersonRoles[String(r['役職コード'] || '')];
+    });
+    if (clash.length > 0) throw new Error('付け替え先の人物は、同じ役職にすでに就任しています。先にどちらかを退任にしてください。');
+    if (getBankAccount_(oldPerson) && getBankAccount_(newPerson)) {
+      throw new Error('付け替え先の人物にも振込口座が登録されています。先にどちらかの口座を削除してください。');
+    }
 
-  // 書き込む前に止める: 付け替えると同じ人が同じ役職で 2 つ現職になる・口座が 2 つになる
-  var officerRows = getRowsAsObjects_(ss, 'T_役員').filter(function(r) { return !toBoolean_(r['削除フラグ']); });
-  var isCurrent = function(r) { return !String(r['退任日'] || ''); };
-  var newPersonRoles = {};
-  officerRows.forEach(function(r) {
-    if (isCurrent(r) && rowBelongsToOfficerPerson_(r, newPerson.memberId, newPerson.staffId)) newPersonRoles[String(r['役職コード'] || '')] = true;
+    var nowIso = new Date().toISOString();
+    var counts = {};
+    OFFICER_PERSON_TABLES_.forEach(function(tableName) {
+      counts[tableName] = rebindPersonReferenceTable_(ss, tableName, oldPerson.memberId, oldPerson.staffId, newPerson.memberId, newPerson.staffId, nowIso, tx);
+    });
+    return { updated: true, officerId: officerId, counts: counts };
   });
-  var clash = officerRows.filter(function(r) {
-    return isCurrent(r) && rowBelongsToOfficerPerson_(r, oldPerson.memberId, oldPerson.staffId) && newPersonRoles[String(r['役職コード'] || '')];
-  });
-  if (clash.length > 0) throw new Error('付け替え先の人物は、同じ役職にすでに就任しています。先にどちらかを退任にしてください。');
-  if (getBankAccount_(oldPerson) && getBankAccount_(newPerson)) {
-    throw new Error('付け替え先の人物にも振込口座が登録されています。先にどちらかの口座を削除してください。');
-  }
-
-  var nowIso = new Date().toISOString();
-  var counts = {};
-  OFFICER_PERSON_TABLES_.forEach(function(tableName) {
-    counts[tableName] = rebindPersonReferenceTable_(ss, tableName, oldPerson.memberId, oldPerson.staffId, newPerson.memberId, newPerson.staffId, nowIso);
-  });
-
-  clearAllDataCache_();
-  return { updated: true, officerId: officerId, counts: counts };
+  if (!outcome.alreadyApplied) clearAllDataCache_();
+  return officerMoneyAnswer_(outcome);
 }
 
 /**
  * 職員が退職（LEFT）になった時に現職の役員レコードを自動退任させる。
  * updateStaff_ から呼び出される。
  */
-function autoRetireOfficerByStaffId_(ss, staffId, nowIso) {
+// 2026-12-20（docs/340 §11）: planTx（書き込み計画）を渡すと、その場で書かずに差分セルを計画に積む（管理画面の職員の保存が 1 回の一括書き込みで書く）
+function autoRetireOfficerByStaffId_(ss, staffId, nowIso, planTx) {
   var officerSheet = ss.getSheetByName('T_役員');
   if (!officerSheet) return;
   var activeOfficers = getRowsAsObjects_(ss, 'T_役員').filter(function(r) {
@@ -21650,7 +22216,8 @@ function autoRetireOfficerByStaffId_(ss, staffId, nowIso) {
       var row = found.row.slice();
       row[found.columns['退任日']]  = nowIso.substring(0, 10);
       row[found.columns['更新日時']] = nowIso;
-      officerSheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
+      if (planTx) txUpdateRow_(planTx, 'T_役員', found.rowNumber, found.row, row);
+      else officerSheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
     }
   });
 }

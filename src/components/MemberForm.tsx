@@ -2180,13 +2180,15 @@ const WithdrawalSection: React.FC<WithdrawalSectionProps> = (props) => {
     }
   });
 
-  const handleCancelWithdrawal = async () => {
+  // 2026-12-20（docs/340 §11・データ・IF §15.8）: 退会の取消も同じ印で 2 回目の押下を止める。操作ID は api.cancelWithdrawalSelf がつける
+  const cancelWithdrawalGuardRef = React.useRef<ReturnType<typeof createSubmitGuard> | null>(null);
+  if (!cancelWithdrawalGuardRef.current) cancelWithdrawalGuardRef.current = createSubmitGuard(setCancelWithdrawalSubmitting);
+  const handleCancelWithdrawal = () => cancelWithdrawalGuardRef.current!.run(async () => {
     if (!cancelWithdrawalPassword) {
       setCancelWithdrawalError('パスワードを入力してください。');
       return;
     }
     try {
-      setCancelWithdrawalSubmitting(true);
       setCancelWithdrawalError(null);
       await api.cancelWithdrawalSelf(loginId, cancelWithdrawalPassword, member.id);
       setCancelWithdrawalPassword('');
@@ -2197,10 +2199,8 @@ const WithdrawalSection: React.FC<WithdrawalSectionProps> = (props) => {
       });
     } catch (e) {
       setCancelWithdrawalError(e instanceof Error ? e.message : '取り消しに失敗しました。');
-    } finally {
-      setCancelWithdrawalSubmitting(false);
     }
-  };
+  });
 
   if (isScheduled) {
     return (

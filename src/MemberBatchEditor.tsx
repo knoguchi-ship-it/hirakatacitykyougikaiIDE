@@ -2,6 +2,7 @@ import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from 'r
 import { useRevealOnChange } from './shared/useRevealOnChange';
 import { useMemberTypeMaster, memberTypeMasterLabel } from './shared/memberTypeMaster';
 import { api } from './services/api';
+import { useSubmitGuard } from './shared/useSubmitGuard';
 import { masterLabel, useMasterOptions } from './shared/masterOptions';
 import MasterOptionList from './components/MasterOptionList';
 import { AdminPersonRow, AdminPersonType, MailDestination, MailingPreference } from './types';
@@ -152,6 +153,8 @@ const MemberBatchEditor: React.FC<MemberBatchEditorProps> = ({ onOpenDetail }) =
   // v376.69: 連絡先・住所は列数が多いため既定は折りたたみ。必要なときだけ展開する。
   const [showExtended, setShowExtended] = useState(false);
   const [savingKey, setSavingKey] = useState<string | null>(null);
+  // 2026-12-20（UI/UX §7・TRD §3.3 W4・docs/340 §11）: 送信中の 2 回目の押下を同期の印で弾く（busy は isBusy に足して入力欄も止める）
+  const { busy: submitting, run: runGuarded } = useSubmitGuard();
   const [batchSaving, setBatchSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
@@ -269,7 +272,7 @@ const MemberBatchEditor: React.FC<MemberBatchEditorProps> = ({ onOpenDetail }) =
     return base;
   };
 
-  const handleSaveOne = async (person: AdminPersonRow) => {
+  const handleSaveOne = (person: AdminPersonRow) => runGuarded(async () => {
     const draft = editableRows[person.personKey];
     if (!draft || !isDirty(person, draft)) return;
     setSavingKey(person.personKey);
@@ -284,9 +287,10 @@ const MemberBatchEditor: React.FC<MemberBatchEditorProps> = ({ onOpenDetail }) =
     } finally {
       setSavingKey(null);
     }
-  };
+  });
 
-  const handleSaveBatch = async () => {
+  // 全員分を 1 回で書く（1 人でも止まれば誰も保存しない・データ・IF §15.8）
+  const handleSaveBatch = () => runGuarded(async () => {
     if (dirtyPersons.length === 0) return;
     setBatchSaving(true);
     setError(null);
@@ -301,9 +305,9 @@ const MemberBatchEditor: React.FC<MemberBatchEditorProps> = ({ onOpenDetail }) =
     } finally {
       setBatchSaving(false);
     }
-  };
+  });
 
-  const isBusy = loading || batchSaving || savingKey !== null;
+  const isBusy = loading || batchSaving || savingKey !== null || submitting;
   const visibleStart = filteredPersons.length === 0 ? 0 : (currentPage - 1) * pageSize + 1;
   const visibleEnd = Math.min(currentPage * pageSize, filteredPersons.length);
 

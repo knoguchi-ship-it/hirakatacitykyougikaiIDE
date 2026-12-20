@@ -166,7 +166,7 @@ export interface ApiClient {
   getAdminDashboardData(): Promise<AdminDashboardData>;
   getAdminInitData(): Promise<AdminInitData>;
   getTrainingManagementData(): Promise<Training[]>;
-  updateMember(member: Member): Promise<void>;
+  updateMember(member: Member): Promise<{ updated: boolean; memberId: string; auditLogFailed?: boolean } & RecordedWriteOutput>;
   updateMemberSelf(member: Member, loginId: string): Promise<void>;
   changePassword(loginId: string, currentPassword: string, newPassword: string): Promise<void>;
   getMemberAuthAccounts(memberId: string): Promise<Array<{ issued: boolean; authId: string; loginId: string; method: string; active: boolean; locked: boolean; unit: 'MEMBER' | 'STAFF'; memberId: string; staffId: string; personName: string }>>;
@@ -243,20 +243,20 @@ export interface ApiClient {
   cancelRosterEntry(payload: { applyId: string; reason?: string }): Promise<{ ok: boolean; error?: string }>;
   updateRosterEntry(payload: { applyId: string; adminMemo?: string }): Promise<{ ok: boolean; error?: string }>;
   getTrainingStats(trainingId: string): Promise<TrainingStats>;
-  withdrawMember(memberId: string, withdrawnDate?: string, midYearWithdrawal?: boolean): Promise<{ withdrawn: boolean; memberId: string; withdrawnDate: string }>;
+  withdrawMember(memberId: string, withdrawnDate?: string, midYearWithdrawal?: boolean): Promise<{ withdrawn: boolean; memberId: string; withdrawnDate: string } & RecordedWriteOutput>;
   withdrawSelf(loginId: string, password: string, memberId: string): Promise<{ scheduled: boolean; memberId: string; withdrawnDate: string }>;
-  cancelWithdrawalSelf(loginId: string, password: string, memberId: string): Promise<{ canceled: boolean; memberId: string }>;
+  cancelWithdrawalSelf(loginId: string, password: string, memberId: string): Promise<{ canceled: boolean; memberId: string } & RecordedWriteOutput>;
   submitMemberApplication(payload: any): Promise<any>;
   // v125: 除籍・フラット人物リスト・種別変更
-  removeStaffFromOffice(memberId: string, staffId: string): Promise<{ removed: boolean; staffId: string }>;
+  removeStaffFromOffice(memberId: string, staffId: string): Promise<{ removed: boolean; staffId: string; memberId?: string; withdrawnDate?: string } & RecordedWriteOutput>;
   getAdminPersonList(): Promise<{ persons: AdminPersonRow[] }>;
-  updatePersonsBatch(records: Array<Record<string, any>>): Promise<Array<Record<string, any>>>;
+  updatePersonsBatch(records: Array<Record<string, any>>): Promise<{ updatedCount: number; auditLogFailed?: boolean } & RecordedWriteOutput>;
   convertMemberType(payload: ConvertMemberTypePayload): Promise<ConvertMemberTypeResult>;
   getMemberConversionResult(operationId: string): Promise<{ found: boolean; result?: ConvertMemberTypeResult }>;
   // v126: 予約退会・キャンセル・職員個別更新
-  scheduleWithdrawMember(memberId: string): Promise<{ scheduled: boolean; memberId: string; withdrawnDate: string }>;
-  cancelScheduledWithdraw(memberId: string): Promise<{ cancelled: boolean; memberId: string }>;
-  updateStaff(payload: { staffId: string; memberId: string; lastName?: string; firstName?: string; lastKana?: string; firstKana?: string; name?: string; kana?: string; email?: string; careManagerNumber?: string; role?: string; status?: string; joinedDate?: string; withdrawnDate?: string; mailingPreference?: string }): Promise<{ updated: boolean; staffId: string; memberId: string; status?: string; role?: string }>;
+  scheduleWithdrawMember(memberId: string): Promise<{ scheduled: boolean; memberId: string; withdrawnDate: string } & RecordedWriteOutput>;
+  cancelScheduledWithdraw(memberId: string): Promise<{ cancelled: boolean; memberId: string } & RecordedWriteOutput>;
+  updateStaff(payload: { staffId: string; memberId: string; lastName?: string; firstName?: string; lastKana?: string; firstKana?: string; name?: string; kana?: string; email?: string; careManagerNumber?: string; role?: string; status?: string; joinedDate?: string; withdrawnDate?: string; mailingPreference?: string }): Promise<{ updated: boolean; staffId: string; memberId: string; status?: string; role?: string } & RecordedWriteOutput>;
   // v188: AI案内メール生成（GASサーバー側でGemini APIを呼ぶ）
   generateTrainingEmail(payload: { training: Training; recipientName?: string }): Promise<{ ok: boolean; text: string }>;
   // v194: 会員一括メール送信
@@ -579,6 +579,10 @@ class GasApiClient implements ApiClient {
   private readonly adminWriteOps = createOperationIdsByAction();
   private readonly mailSendOps = createOperationIdKeeper();
 
+  // 2026-12-20（データ・IF §15.8・docs/340 §11）: 会員・職員の管理の書き込みと会員本人の退会の取消の操作ID。
+  // action と送る内容ごとに 1 つ持ち、受け付けられたら捨てる（失敗・結果不明なら同じ内容の送り直しで同じ ID）
+  private readonly memberAdminOps = createOperationIdsByAction();
+
   setMemberSessionToken(token: string | null): void {
     this.memberSessionToken = token;
   }
@@ -716,8 +720,8 @@ class GasApiClient implements ApiClient {
     });
   }
 
-  async updateMember(member: Member): Promise<void> {
-    return this.callAction('updateMember', member);
+  async updateMember(member: Member): Promise<{ updated: boolean; memberId: string; auditLogFailed?: boolean } & RecordedWriteOutput> {
+    return this.submitMemberAdminWrite('updateMember', member);
   }
 
   async updateMemberSelf(member: Member, loginId: string): Promise<void> {
@@ -1176,6 +1180,16 @@ class GasApiClient implements ApiClient {
     keeper.reset();
     return result;
   }
+
+  // 会員・職員の管理の書き込み（データ・IF §15.8）: 同じ内容の送り直しには同じ操作ID をつけ（submitWithOutcomeCheck で通信が途切れたら照会）、
+  // 受け付けられたら操作ID を捨てる。key は操作ID を分ける鍵（既定は送る内容。パスワードを入れない操作は呼ぶ側が渡す）
+  private async submitMemberAdminWrite<P extends object, R extends object>(action: string, payload: P, withMemberSession = false, key: string = JSON.stringify(payload)): Promise<R & RecordedWriteOutput> {
+    const opKey = `${action}|${key}`;
+    const operationId = this.memberAdminOps.idFor(opKey);
+    const result = await this.submitRecordedWrite<P & RecordedWriteInput, R & RecordedWriteOutput>(action, { ...payload, operationId }, withMemberSession);
+    this.memberAdminOps.done(opKey);
+    return result;
+  }
   addRosterEntry(payload: { trainingId: string; memberId?: string; staffId?: string; memo?: string }) {
     return this.submitRosterWrite<typeof payload, { ok: boolean; applyId?: string; error?: string; capacityExceeded?: boolean; capacity?: number; applicants?: number }>('addRosterEntry', payload);
   }
@@ -1201,8 +1215,8 @@ class GasApiClient implements ApiClient {
     return result;
   }
 
-  async withdrawMember(memberId: string, withdrawnDate?: string, midYearWithdrawal?: boolean): Promise<{ withdrawn: boolean; memberId: string; withdrawnDate: string }> {
-    return this.callAction('withdrawMember', { memberId, withdrawnDate, midYearWithdrawal });
+  async withdrawMember(memberId: string, withdrawnDate?: string, midYearWithdrawal?: boolean): Promise<{ withdrawn: boolean; memberId: string; withdrawnDate: string } & RecordedWriteOutput> {
+    return this.submitMemberAdminWrite('withdrawMember', { memberId, withdrawnDate, midYearWithdrawal });
   }
 
   async withdrawSelf(loginId: string, password: string, memberId: string): Promise<{ scheduled: boolean; memberId: string; withdrawnDate: string }> {
@@ -1217,13 +1231,14 @@ class GasApiClient implements ApiClient {
     return result;
   }
 
-  async cancelWithdrawalSelf(loginId: string, password: string, memberId: string): Promise<{ canceled: boolean; memberId: string }> {
-    return this.callAction('cancelWithdrawalSelf', { loginId, password, memberId, ...this.memberSessionPayload() });
+  async cancelWithdrawalSelf(loginId: string, password: string, memberId: string): Promise<{ canceled: boolean; memberId: string } & RecordedWriteOutput> {
+    // 退会の取消は内容が 1 つなので、パスワードを操作ID の鍵に入れない（同じ会員の送り直しは同じ操作ID）
+    return this.submitMemberAdminWrite('cancelWithdrawalSelf', { loginId, password, memberId }, true, `${loginId}|${memberId}`);
   }
 
   // v125: 事業所職員の除籍
-  async removeStaffFromOffice(memberId: string, staffId: string): Promise<{ removed: boolean; staffId: string }> {
-    return this.callAction('removeStaffFromOffice', { memberId, staffId });
+  async removeStaffFromOffice(memberId: string, staffId: string): Promise<{ removed: boolean; staffId: string; memberId?: string; withdrawnDate?: string } & RecordedWriteOutput> {
+    return this.submitMemberAdminWrite('removeStaffFromOffice', { memberId, staffId });
   }
 
   // v125: フラット人物リスト取得
@@ -1232,8 +1247,9 @@ class GasApiClient implements ApiClient {
   }
 
   // v125: フラット人物一括更新
-  async updatePersonsBatch(records: Array<Record<string, any>>): Promise<Array<Record<string, any>>> {
-    return this.callAction('updatePersonsBatch', { records });
+  // 2026-12-20（データ・IF §15.8）: 全員分を 1 回で書く（1 人でも止まれば誰も保存しない）。応答は { updatedCount }
+  async updatePersonsBatch(records: Array<Record<string, any>>): Promise<{ updatedCount: number; auditLogFailed?: boolean } & RecordedWriteOutput> {
+    return this.submitMemberAdminWrite('updatePersonsBatch', { records });
   }
 
   // v125: 会員種別変更
@@ -1250,18 +1266,18 @@ class GasApiClient implements ApiClient {
   }
 
   // v126: 事業所会員の予約退会
-  async scheduleWithdrawMember(memberId: string): Promise<{ scheduled: boolean; memberId: string; withdrawnDate: string }> {
-    return this.callAction('scheduleWithdrawMember', { memberId });
+  async scheduleWithdrawMember(memberId: string): Promise<{ scheduled: boolean; memberId: string; withdrawnDate: string } & RecordedWriteOutput> {
+    return this.submitMemberAdminWrite('scheduleWithdrawMember', { memberId });
   }
 
   // v126: 予約退会キャンセル
-  async cancelScheduledWithdraw(memberId: string): Promise<{ cancelled: boolean; memberId: string }> {
-    return this.callAction('cancelScheduledWithdraw', { memberId });
+  async cancelScheduledWithdraw(memberId: string): Promise<{ cancelled: boolean; memberId: string } & RecordedWriteOutput> {
+    return this.submitMemberAdminWrite('cancelScheduledWithdraw', { memberId });
   }
 
   // v127: 職員個別更新（status 対応追加）/ v133: mailingPreference 追加
-  async updateStaff(payload: { staffId: string; memberId: string; lastName?: string; firstName?: string; lastKana?: string; firstKana?: string; name?: string; kana?: string; email?: string; careManagerNumber?: string; role?: string; status?: string; joinedDate?: string; withdrawnDate?: string; mailingPreference?: string }): Promise<{ updated: boolean; staffId: string; memberId: string; status?: string; role?: string }> {
-    return this.callAction('updateStaff', payload);
+  async updateStaff(payload: { staffId: string; memberId: string; lastName?: string; firstName?: string; lastKana?: string; firstKana?: string; name?: string; kana?: string; email?: string; careManagerNumber?: string; role?: string; status?: string; joinedDate?: string; withdrawnDate?: string; mailingPreference?: string }): Promise<{ updated: boolean; staffId: string; memberId: string; status?: string; role?: string } & RecordedWriteOutput> {
+    return this.submitMemberAdminWrite('updateStaff', payload);
   }
 
   // v188: AI案内メール生成（GASサーバー側でGemini APIを呼ぶ）

@@ -2,6 +2,8 @@ import React, { useState, useCallback } from 'react';
 import { memberTypeMasterLabel } from '../shared/memberTypeMaster';
 import { masterLabel } from '../shared/masterOptions';
 import { api, MemberDeleteSearchResult, MemberDeletePreview, DeleteLogEntry } from '../services/api';
+import { isGasTransportError } from '../shared/operationOutcome';
+import { useSubmitGuard } from '../shared/useSubmitGuard';
 
 type Step = 'search' | 'preview' | 'confirm' | 'done';
 
@@ -73,6 +75,9 @@ const MemberDeleteConsole: React.FC = () => {
 
   const [confirmText, setConfirmText] = useState('');
   const [executing, setExecuting] = useState(false);
+  // 2026-12-20（UI/UX §7・TRD §3.3 W4・docs/340 §11.3）: 実行中の 2 回目の押下を同期の印で弾く。
+  // 削除は操作ID を当てない（元に戻せない操作で、結果は削除ログが正本）。通信が途切れたら送り直さず、削除ログを確かめるよう示す
+  const { busy: submitting, run: runGuarded } = useSubmitGuard();
   const [execError, setExecError] = useState<string | null>(null);
   const [execResult, setExecResult] = useState<{ logId: string; count: number } | null>(null);
 
@@ -135,7 +140,7 @@ const MemberDeleteConsole: React.FC = () => {
     }
   };
 
-  const handleExecute = async () => {
+  const handleExecute = () => runGuarded(async () => {
     if (confirmText !== '論理削除' || !preview) return;
     setExecuting(true);
     setExecError(null);
@@ -144,11 +149,15 @@ const MemberDeleteConsole: React.FC = () => {
       setExecResult({ logId: result.logId, count: result.archivedTargetKeys.length });
       setStep('done');
     } catch (e: any) {
-      setExecError(e.message || '論理削除に失敗しました');
+      if (isGasTransportError(e)) {
+        setExecError('通信が途切れたため、削除できたかを確認できませんでした。もう一度実行する前に、下の「削除ログ」を更新して、この会員の記録があるかを確かめてください。');
+      } else {
+        setExecError(e.message || '論理削除に失敗しました');
+      }
     } finally {
       setExecuting(false);
     }
-  };
+  });
 
   const handleReset = () => {
     setStep('search');
@@ -500,7 +509,7 @@ const MemberDeleteConsole: React.FC = () => {
             <button
               type="button"
               onClick={() => setStep('preview')}
-              disabled={executing}
+              disabled={executing || submitting}
               className="px-4 py-2.5 border border-slate-300 text-slate-700 text-sm rounded-xl hover:bg-slate-50 disabled:opacity-50"
             >
               戻る
@@ -508,7 +517,7 @@ const MemberDeleteConsole: React.FC = () => {
             <button
               type="button"
               onClick={handleExecute}
-              disabled={confirmText !== '論理削除' || executing}
+              disabled={confirmText !== '論理削除' || executing || submitting}
               className="px-4 py-2.5 bg-red-700 text-white text-sm rounded-xl hover:bg-red-800 disabled:opacity-40 disabled:cursor-not-allowed font-semibold"
             >
               {executing ? '実行中...' : '論理削除を実行する'}

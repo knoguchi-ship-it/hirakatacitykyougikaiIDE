@@ -735,22 +735,11 @@ function adminUnlockMemberAccount_(payload) {
     var nowIso = new Date().toISOString();
 
     // ロック状態・失敗回数・解除予定日時をまとめて戻す。ログイン成功時と同じ処理を通す。
+    // （2 回しても結果が同じ上書きなので操作ID は当てない・docs/340 §11.4）
     clearLoginLockout_(authSheet, authRowInfo.rowNumber, columns);
     authSheet.getRange(authRowInfo.rowNumber, columns['更新日時'] + 1).setValue(nowIso);
     SpreadsheetApp.flush();
-
-    // 監査ログ（ログインIDは記録するが、パスワード等の秘密値は扱わない）
-    try {
-      appendAuditLogEntries_([{ operatorEmail: adminSession.loginId, operation: 'ACCOUNT_UNLOCK',
-        tableName: 'T_認証アカウント', recordId: authIdInput, fieldName: 'ログインロックの解除',
-        oldValue: 'ロック状態=' + wasLocked + ' / 失敗回数=' + failedBefore,
-        newValue: 'ロック状態=false / 失敗回数=0（パスワードは変更していない）' }]);
-    } catch (auditErr) {
-      try { Logger.log('[adminUnlockMemberAccount_] audit log failed: ' + auditErr.message); } catch (e) {}
-    }
-
-    clearAllDataCache_();
-    return {
+    var unlocked = {
       authId: authIdInput,
       loginId: String(row[columns['ログインID']] || ''),
       wasLocked: wasLocked,
@@ -760,8 +749,25 @@ function adminUnlockMemberAccount_(payload) {
   } finally {
     lock.releaseLock();
   }
+
+  // 2026-12-20（docs/340 §11.4・TRD §3.3 W5）: 監査ログとキャッシュの消去は鍵を手放してから（別のスプレッドシートを鍵の中で待たない）
+  // 監査ログ（ログインIDは記録するが、パスワード等の秘密値は扱わない）
+  try {
+    appendAuditLogEntries_([{ operatorEmail: adminSession.loginId, operation: 'ACCOUNT_UNLOCK',
+      tableName: 'T_認証アカウント', recordId: authIdInput, fieldName: 'ログインロックの解除',
+      oldValue: 'ロック状態=' + unlocked.wasLocked + ' / 失敗回数=' + unlocked.failedCountBefore,
+      newValue: 'ロック状態=false / 失敗回数=0（パスワードは変更していない）' }]);
+  } catch (auditErr) {
+    try { Logger.log('[adminUnlockMemberAccount_] audit log failed: ' + auditErr.message); } catch (e) {}
+  }
+  clearAllDataCache_();
+  return unlocked;
 }
 
+// 2026-12-20（docs/340 §11.4・TRD §3.3 W2・W5）: 鍵の中で読んで確かめ、ソルト・ハッシュ・更新日時・失敗回数・ロック状態を
+// 1 回の一括書き込みで書く（以前は鍵なしで 6 セルを 1 つずつ書き、途中で止まるとソルトとハッシュが食い違ってログインできなくなり得た）。
+// 操作ID は当てない: 記録すると照会で新しいパスワードを引き出せる形になるため、結果（パスワード）は残さない。
+// 2 回目は別の新しいパスワードで上書きするだけで、最後に表示したものが有効になる。監査ログは鍵を手放してから（値は記録しない）
 function adminResetMemberPassword_(payload) {
   var adminSession = checkAdminBySession_();
   if (!adminSession) {
@@ -773,51 +779,72 @@ function adminResetMemberPassword_(payload) {
   }
 
   var ss = getOrCreateDatabase_();
-  var authSheet = ss.getSheetByName('T_認証アカウント');
-  if (!authSheet) {
-    throw new Error('認証アカウントテーブルが見つかりません。');
+  var authId;
+  var targetLoginId;
+  var newPassword;
+  var nowIso;
+  var lock = LockService.getScriptLock();
+  lock.waitLock(LOCK_WAIT_TIMEOUT_MS);
+  try {
+    var authSheet = ss.getSheetByName('T_認証アカウント');
+    if (!authSheet) {
+      throw new Error('認証アカウントテーブルが見つかりません。');
+    }
+
+    var authRowInfo = findRowByColumnValue_(authSheet, '認証ID', authIdInput);
+    if (!authRowInfo) {
+      throw new Error('指定された認証IDのアカウントが見つかりません。');
+    }
+    var columns = authRowInfo.columns;
+    requireColumns_(columns, [
+      '認証ID',
+      'ログインID',
+      '認証方式',
+      'パスワードハッシュ',
+      'パスワードソルト',
+      'パスワード更新日時',
+      'ログイン失敗回数',
+      'ロック状態',
+      '更新日時',
+      '削除フラグ',
+    ]);
+    var row = authRowInfo.row;
+    if (toBoolean_(row[columns['削除フラグ']])) {
+      throw new Error('削除済みの認証アカウントはリセットできません。');
+    }
+    if (String(row[columns['認証方式']] || '') !== 'PASSWORD') {
+      throw new Error('パスワード認証以外のアカウントはリセットできません。');
+    }
+    authId = row[columns['認証ID']];
+    targetLoginId = String(row[columns['ログインID']] || '');
+
+    newPassword = generateCredentialTempPassword_();
+    var newSalt = generateSalt_();
+    var newHash = hashPasswordCurrent_(newPassword, newSalt);
+    nowIso = new Date().toISOString();
+
+    var nextRow = row.slice();
+    nextRow[columns['パスワードソルト']] = newSalt;
+    nextRow[columns['パスワードハッシュ']] = newHash;
+    nextRow[columns['パスワード更新日時']] = nowIso;
+    nextRow[columns['ログイン失敗回数']] = 0;
+    nextRow[columns['ロック状態']] = false;
+    nextRow[columns['更新日時']] = nowIso;
+    var tx = createSheetWriteTx_(ss);
+    txUpdateRow_(tx, 'T_認証アカウント', authRowInfo.rowNumber, row, nextRow);
+    var commit = txCommit_(tx);
+    if (commit.status === 'NOT_APPLIED') {
+      throw new Error('反映できませんでした。パスワードは変わっていません。時間をおいて、もう一度お試しください。');
+    }
+    if (commit.status !== 'APPLIED') {
+      // 新しいパスワードが有効になったか分からないので、表示しない。再発行し直せば最後に表示したものが有効になる
+      throw new Error('パスワードを変えられたかを確認できませんでした。新しいパスワードはお知らせできません。もう一度パスワードを再発行してください。');
+    }
+  } finally {
+    lock.releaseLock();
   }
 
-  var authRowInfo = findRowByColumnValue_(authSheet, '認証ID', authIdInput);
-  if (!authRowInfo) {
-    throw new Error('指定された認証IDのアカウントが見つかりません。');
-  }
-  var columns = authRowInfo.columns;
-  requireColumns_(columns, [
-    '認証ID',
-    'ログインID',
-    '認証方式',
-    'パスワードハッシュ',
-    'パスワードソルト',
-    'パスワード更新日時',
-    'ログイン失敗回数',
-    'ロック状態',
-    '更新日時',
-    '削除フラグ',
-  ]);
-  var row = authRowInfo.row;
-  if (toBoolean_(row[columns['削除フラグ']])) {
-    throw new Error('削除済みの認証アカウントはリセットできません。');
-  }
-  if (String(row[columns['認証方式']] || '') !== 'PASSWORD') {
-    throw new Error('パスワード認証以外のアカウントはリセットできません。');
-  }
-  var authId = row[columns['認証ID']];
-  var targetLoginId = String(row[columns['ログインID']] || '');
-
-  var newPassword = generateCredentialTempPassword_();
-  var newSalt = generateSalt_();
-  var newHash = hashPasswordCurrent_(newPassword, newSalt);
-  var nowIso = new Date().toISOString();
-
-  authSheet.getRange(authRowInfo.rowNumber, columns['パスワードソルト'] + 1).setValue(newSalt);
-  authSheet.getRange(authRowInfo.rowNumber, columns['パスワードハッシュ'] + 1).setValue(newHash);
-  authSheet.getRange(authRowInfo.rowNumber, columns['パスワード更新日時'] + 1).setValue(nowIso);
-  authSheet.getRange(authRowInfo.rowNumber, columns['ログイン失敗回数'] + 1).setValue(0);
-  authSheet.getRange(authRowInfo.rowNumber, columns['ロック状態'] + 1).setValue(false);
-  authSheet.getRange(authRowInfo.rowNumber, columns['更新日時'] + 1).setValue(nowIso);
-
-  // 監査ログ（T_監査ログ）— 平文・ハッシュとも記録しない（AGENTS §0）
+  // 監査ログ（T_監査ログ）— 平文・ハッシュとも記録しない（AGENTS §0）。鍵を手放してから書く
   try {
     // 実行者は loginId（adminSession に email は無い。以前は空欄で記録されていた）
     appendAuditLogEntries_([{ operatorEmail: adminSession.loginId, operation: 'PASSWORD_RESET',
@@ -1001,21 +1028,11 @@ function adminIssueMemberCredential_(payload) {
     var newPassword = generateCredentialTempPassword_();
     var authId = Utilities.getUuid();
     var nowIso = new Date().toISOString();
+    // 1 行の追加。2 回目は上の重複の確認で断る（操作ID は当てない・docs/340 §11.4）
     appendRowsByHeaders_(ss, 'T_認証アカウント', [
       createPasswordAuthRow_(authId, loginId, roleCode, memberId, staffId || '', newPassword, nowIso),
     ]);
-
-    // 監査ログ（値は記録しない）
-    try {
-      // 実行者は loginId（adminSession に email は無い。以前は空欄で記録されていた）
-      appendAuditLogEntries_([{ operatorEmail: adminSession.loginId, operation: 'CREDENTIAL_ISSUE',
-        tableName: 'T_認証アカウント', recordId: authId, fieldName: '認証アカウント発行',
-        oldValue: '(なし)', newValue: '(ログインID発番・新パスワード発行・値は非記録)' }]);
-    } catch (auditErr) {
-      try { Logger.log('[adminIssueMemberCredential_] audit log failed: ' + auditErr.message); } catch (e) {}
-    }
-
-    return {
+    var issued = {
       authId: authId,
       loginId: loginId,
       newPassword: newPassword,
@@ -1025,6 +1042,17 @@ function adminIssueMemberCredential_(payload) {
   } finally {
     lock.releaseLock();
   }
+
+  // 2026-12-20（docs/340 §11.4・TRD §3.3 W5）: 監査ログは鍵を手放してから（値は記録しない）
+  try {
+    // 実行者は loginId（adminSession に email は無い。以前は空欄で記録されていた）
+    appendAuditLogEntries_([{ operatorEmail: adminSession.loginId, operation: 'CREDENTIAL_ISSUE',
+      tableName: 'T_認証アカウント', recordId: issued.authId, fieldName: '認証アカウント発行',
+      oldValue: '(なし)', newValue: '(ログインID発番・新パスワード発行・値は非記録)' }]);
+  } catch (auditErr) {
+    try { Logger.log('[adminIssueMemberCredential_] audit log failed: ' + auditErr.message); } catch (e) {}
+  }
+  return issued;
 }
 
 var PASSWORD_RESET_CODE_TTL_SECONDS = 30 * 60;

@@ -57,16 +57,16 @@ operator の指摘（2026-12-19）: **ここまで改修した機能と未改修
 |---|---|---|
 | 会員種別の移行 | `convertMemberType` | **済**（W1〜W3。W4・W5 は未調査） |
 | 研修（申込・取消・名簿） | 公開 `applyTrainingExternal`・`cancelTrainingExternal` ／ 会員 `applyTraining`・`cancelTraining` ／ 管理 `addRosterEntry`・`addGuestRosterEntry`・`cancelRosterEntry`・`updateRosterEntry`・`saveAttendance`・`saveAttendanceBatch` | **済（段 2・2026-12-19〜20・ステージングへ出した・本番は未リリース）**: 申込・取消・名簿・出欠の一括。D2（定員の数え直し・補償方式）も済。出欠 1 件と事務局メモは対象外（§15.1）。詳しくは §5 の段 2 |
-| 研修（登録・ファイル・メール） | `saveTraining`・`softDeleteTraining`・`restoreTraining`・`uploadTrainingFile`・`regenerateThumbnailForTraining`・`setupTrainingFileFolder`・`sendTrainingReminder`・`sendTrainingMail`・`generateTrainingEmail` | 未 |
+| 研修（登録・ファイル・メール） | `saveTraining`・`softDeleteTraining`・`restoreTraining`・`uploadTrainingFile`・`regenerateThumbnailForTraining`・`setupTrainingFileFolder`・`sendTrainingReminder`・`sendTrainingMail`・`generateTrainingEmail` | **済（段 5・2026-12-20・ローカル・未リリース・§13）**。ファイルのアップロード・フォルダの準備・本文の生成は DB に書かないので対象外 |
 | 公式 LINE | `saveLinePostRequest`・`uploadLinePostAttachment`・`transitionLinePostRequest`・`deleteLinePostRequest`・`setupLinePostAssetsFolder` | **済（段 3・2026-12-19・ローカル・未リリース）**。action ごとの判断は §8 |
 | 入会・変更申請 | 公開 `submitMemberApplication`・`submitPublicChangeRequest`・`sendPublicOtp`・`verifyPublicOtp`・`verifyMemberIdentityForPublic` ／ 管理 `approveAdminChangeRequest`・`rejectAdminChangeRequest` | **済（段 4・2026-12-19〜20・ローカル・未リリース）**: 承認・却下・公開の受付 2 本。OTP・本人確認の 3 本はシートに書かない（§9.1） |
-| 会員本人の操作 | 会員 `memberLogin`・`requestPasswordReset`・`completePasswordReset`・`changePassword`・`updateMemberSelf`・`withdrawSelf`・`cancelWithdrawalSelf`・`saveMyBankAccount`・`submitClaim`・`deleteMyClaim`・`uploadClaimAttachment`・`removeClaimAttachment` | 一部済（段 4 の 6 回目・2026-12-20・ローカル・未リリース）: `updateMemberSelf`・`withdrawSelf`、振込口座・請求・添付の 5 本（§10）。ログイン・パスワードの 4 本は対象外（§9.2）。残りは未 |
-| 会員・職員の管理 | `updateMember`・`updateStaff`・`updatePersonsBatch`・`removeStaffFromOffice`・`withdrawMember`・`scheduleWithdrawMember`・`cancelScheduledWithdraw`・`executeDeleteMember`・`adminResetMemberPassword`・`adminUnlockMemberAccount`・`adminIssueMemberCredential` | 未 |
-| 年会費・請求・支払い | `saveAnnualFeeRecord`・`saveAnnualFeeRecordsBatch`・`savePayment`・`deletePayment`・`approveClaim`・`rejectClaim`・`adminDeleteClaim`・`saveAdminBankAccount`・`deleteAdminBankAccount` | 請求の承認・却下・削除と口座の保存・削除の 5 本は**済（2026-12-20・ローカル・未リリース・§10）**。年会費・支払いは未 |
-| 役員・組織 | `assignOfficer`・`resignOfficer`・`updateOfficerLinkage`・`updateOfficerRecord`・`saveOrganization`・`deleteOrganization`・`saveOfficerRole`・`deleteOfficerRole` | 未 |
-| メール | `sendBulkMemberMail`・`saveMailTemplate`・`deleteMailTemplate`・`saveBulkMailTemplate`・`deleteBulkMailTemplate`・`saveCredentialEmailTemplate`・`deleteCredentialEmailTemplate` | 未 |
-| 設定・権限・マスタ | `updateSystemSettings`・`saveScreenTextTemplate`・`deleteScreenTextTemplate`・`saveAdminPermission`・`deleteAdminPermission`・`saveRole`・`deleteRole`・`duplicateRole`・`savePaymentType`・`deletePaymentType`・`saveWorkCategory`・`deleteWorkCategory`・`saveRegulation`・`saveRegulationsBatch`・`deleteRegulation`・`saveSharedMemo` | 未 |
-| 名簿の書式・出力 | `saveRosterTemplateV2`・`deleteRosterTemplateV2`・`duplicateRosterTemplateV2`・`exportTableCsv`・`generateMailingListExcel` | 未（出力は読み取りのみの可能性・未調査） |
+| 会員本人の操作 | 会員 `memberLogin`・`requestPasswordReset`・`completePasswordReset`・`changePassword`・`updateMemberSelf`・`withdrawSelf`・`cancelWithdrawalSelf`・`saveMyBankAccount`・`submitClaim`・`deleteMyClaim`・`uploadClaimAttachment`・`removeClaimAttachment` | **済**（2026-12-20・ローカル・未リリース）: 本人の情報変更・退会申請・退会の取消（§11）・振込口座・請求・添付（§10）。ログイン・パスワードの 4 本は対象外（§9.2） |
+| 会員・職員の管理 | `updateMember`・`updateStaff`・`updatePersonsBatch`・`removeStaffFromOffice`・`withdrawMember`・`scheduleWithdrawMember`・`cancelScheduledWithdraw`・`executeDeleteMember`・`adminResetMemberPassword`・`adminUnlockMemberAccount`・`adminIssueMemberCredential` | **済（段 5・2026-12-20・ローカル・未リリース・§11）**: 8 本に操作ID。物理削除と認証の 3 本は対象外（§11.3・§11.4） |
+| 年会費・請求・支払い | `saveAnnualFeeRecord`・`saveAnnualFeeRecordsBatch`・`savePayment`・`deletePayment`・`approveClaim`・`rejectClaim`・`adminDeleteClaim`・`saveAdminBankAccount`・`deleteAdminBankAccount` | **済（2026-12-20・ローカル・未リリース）**: 請求と口座は §10、年会費・支払いは §12 |
+| 役員・組織 | `assignOfficer`・`resignOfficer`・`updateOfficerLinkage`・`updateOfficerRecord`・`saveOrganization`・`deleteOrganization`・`saveOfficerRole`・`deleteOfficerRole` | **済（段 5・2026-12-20・ローカル・未リリース・§12）** |
+| メール | `sendBulkMemberMail`・`saveMailTemplate`・`deleteMailTemplate`・`saveBulkMailTemplate`・`deleteBulkMailTemplate`・`saveCredentialEmailTemplate`・`deleteCredentialEmailTemplate` | **済（段 5・2026-12-20・ローカル・未リリース・§13）** |
+| 設定・権限・マスタ | `updateSystemSettings`・`saveScreenTextTemplate`・`deleteScreenTextTemplate`・`saveAdminPermission`・`deleteAdminPermission`・`saveRole`・`deleteRole`・`duplicateRole`・`savePaymentType`・`deletePaymentType`・`saveWorkCategory`・`deleteWorkCategory`・`saveRegulation`・`saveRegulationsBatch`・`deleteRegulation`・`saveSharedMemo` | **済（段 5・6・2026-12-20・ローカル・未リリース・§12・§14）** |
+| 名簿の書式・出力 | `saveRosterTemplateV2`・`deleteRosterTemplateV2`・`duplicateRosterTemplateV2`・`exportTableCsv`・`generateMailingListExcel` | **済（段 6・2026-12-20・ローカル・未リリース・§14）**: 出力 2 本は読み取りだけで対象外 |
 | 保守・移行 | `repairDuplicateStaffRecords`・`repairTrainingApplicationApplicantIds`・`repairMemberCareManagerDuplicates`・`backupMigrationTargets`・`seedDemoData` | 対象外の候補（D5） |
 | 公開の表示 | `refreshPublicBoot` | 完成品の書き込みだけ（`docs/332` §14）。W2・W3 の対象外の候補 |
 
@@ -81,8 +81,8 @@ operator の指摘（2026-12-19）: **ここまで改修した機能と未改修
 | 2 | 研修の申込・取消・名簿（定員が絡む書き込み） | 1 本目の募集（`docs/338`）の前に要る。D2 の決定が前提。**公開の申込・取消は済（2026-12-19・ローカル・未リリース）**: 読むのは 1 回（`getRowsAsObjectsBatch_`）、外部申込者・申込・申込者数・操作記録を 1 回の一括書き込み、受付メールとキャッシュの消去は鍵の外、毎回の区分の補正をやめた、同じ人の 2 件目を受け付ける（BR-23 v2.8）、取消はメールの大文字小文字を問わず取消日時も残す、画面は `useSubmitGuard`（送信・「戻る」・入力欄を止める）と `submitWithOutcomeCheck`。所要時間の内訳を実行ログに出す（`[applyTrainingExternal] ms`）。検査 `test:training-apply-external`。**会員の申込・取消も済（同日）**: `runMemberTrainingWrite_`（操作ID・本人はセッションから・読むのは 1 回・1 回の一括書き込み）。会員の経路は同じ人の重複を今まで通り作らない。画面は `api.applyTraining`／`cancelTraining` が `submitWithOutcomeCheck`、`TrainingApply.tsx` が `useSubmitGuard`（送信中は「閉じる」「戻る」も止める）。**名簿も済（同日）**: 会員の追加・ゲストの追加・取消は `runRosterWrite_`（鍵・操作ID・読むのは 1 回・1 回の一括書き込み。断るときの `{ error }` は以前と同じ）。取消は申込中だけ（以前は取消済みでも取消日時と備考を書き足していた）。ゲストの外部申込者の解決は公開の申込と同じ `txResolveExternalApplicant_`。出欠の一括は 1 回読んで 1 回の一括書き込み（以前は 1 件ごとに全行を読み直し、途中の失敗で一部だけ保存された）。出欠 1 件と事務局メモは 1 行の上書きなので対象外（§15.1）。画面は `TrainingRoster.tsx` の 3 画面が `useSubmitGuard`。**職員の画面も済（同日）**: `StaffTrainingView`（申込・取消。送信中は閉じない）・`MemberForm`（研修の申込）も `useSubmitGuard`。**D2 も済（2026-12-20・補償方式・TRD §3.3 W7）**。**残り**: ステージングでの画面の確認 |
 | 3 | 公式 LINE | operator 指定（2026-12-19）。**済（2026-12-19・ローカル・未リリース）**。判断は §8 |
 | 4 | 入会・変更申請・会員本人の操作（公開・会員の書き込み） | 外から届く書き込み。二重送信が起きやすい。設計と決定は §9（E1〜E4 決定済み）。**1 回目〜6 回目は済（2026-12-19〜20・ローカル・未リリース）**: §9.5。残りは会員本人の退会の取消・振込口座・立替の請求 |
-| 5 | 会員・職員の管理・年会費・請求・役員 | 複数表に書くものから |
-| 6 | 設定・権限・マスタ・メールの書式 | 1 行の上書き保存が多く、W3 の対象外になるものが多い見込み |
+| 5 | 会員・職員の管理・年会費・請求・役員 | **済（2026-12-20・ローカル・未リリース）**: 会員・職員の管理（§11）・年会費・支払い・役員・組織（§12）・研修の登録とメール（§13）。worktree の 4 並行で作り、main へ合流した |
+| 6 | 設定・権限・マスタ・メールの書式 | **済（2026-12-20・ローカル・未リリース・§14）** |
 
 段ごとに「仕様書 → 検査（直す前に落ちる）→ 実装 → ステージングで再テスト」。
 
@@ -387,6 +387,86 @@ operator の指摘（2026-12-19）: **ここまで改修した機能と未改修
 - 口座・請求の変更は直す前も監査ログを書いていない。足すかは段 5 で決める
 - ステージング・本番では未確認
 
+## 11. 会員・職員の管理の書き込み（段 5）（2026-12-20・ローカル・未リリース）
+
+対象は管理の `updateMember`・`updateStaff`・`updatePersonsBatch`・`removeStaffFromOffice`・`withdrawMember`・`scheduleWithdrawMember`・`cancelScheduledWithdraw`・`executeDeleteMember`・`adminResetMemberPassword`・`adminUnlockMemberAccount`・`adminIssueMemberCredential` と、会員の `cancelWithdrawalSelf`（§9.2 の残り）。
+コードは `gas-src/30_members.gs`・`gas-src/20_auth.gs`・`gas-src/80_data_lifecycle.gs`、画面は `MemberDetailAdmin.tsx`・`StaffDetailAdmin.tsx`・`MemberBatchEditor.tsx`・`MemberDeleteConsole.tsx`・`MemberForm.tsx`（退会の取消）・`App.tsx`（職員の一覧の保存）。
+
+### 11.1 直す前の事実（コードを読んで確かめた）
+
+| action | 実体 | 今の書き込み |
+|---|---|---|
+| `updateMember` | `updateMember_` → `saveMemberCore_`（計画なし） | 鍵なし・操作ID なし。会員の行全体を `setValues`、事業所会員で職員を送ると職員の行を 1 行ずつその場で書く（新しい職員は行を足す）。途中で止まると会員だけ・一部の職員だけが残る。監査ログ（会員状態・日付・メモ）と Chat は入口が書いた後に同じ流れで出す |
+| `updateStaff` | `updateStaff_`（計画なし） | 鍵なし。代表者にすると先に旧代表者の行を書き、次に本人の行、状態を変えたら認証アカウント（停止・復旧）と役員の自動退任（`T_役員`）をそれぞれその場で書く。旧代表者を降格した後で「在籍職員が自分のみ」の確認に落ちると、旧代表者だけが降格されたまま残る |
+| `updatePersonsBatch` | `updatePersonsBatch_` | 鍵あり・操作ID なし。1 人ずつ会員の行（`updateMember_`）・職員の行・認証の停止をその場で書く。途中で止まると「それより前の N 件は保存済み」。監査ログは 1 人ずつ書く途中で出す |
+| `removeStaffFromOffice` | `removeStaffFromOffice_`（計画なし） | 鍵なし。職員の行と認証アカウントの停止を別々に書く |
+| `withdrawMember` | `withdrawMember_` | 鍵なし。会員の行全体と認証アカウントの停止を別々に書く。2 回届くと 2 回目は「既に退会済み」 |
+| `scheduleWithdrawMember`・`cancelScheduledWithdraw` | 同名の関数 | 鍵なし。会員の行全体を書く。2 回届くと 2 回目は「既に退会予定」「退会予定ではありません」 |
+| `cancelWithdrawalSelf`（会員） | `cancelWithdrawalSelf_` | 鍵なし・操作ID なし。パスワードの再確認の後、会員の行全体を書く |
+| `executeDeleteMember` | `executeDeleteMember_` | 鍵なし。削除ログ（`T_削除ログ`）を 1 行足し、会員系 13 表の行を各 `_archive` へ移して元の表から行を消し（`takeRowsByMatch_`）、ログ用のスプレッドシートのログイン履歴を物理削除する。表ごとに別の書き込み。同じ対象をもう一度送ると、対象がもう無いので「対象会員が見つかりません」で止まる（書く前） |
+| `adminResetMemberPassword` | `adminResetMemberPassword_` | **鍵なしで 6 セルを 1 つずつ `setValue`**（ソルト・ハッシュ・更新日時など）。2 回押しが重なると、片方のソルトともう片方のハッシュが残ってログインできなくなりうる。新しいパスワードの平文は応答で 1 回だけ返す（記録しない） |
+| `adminUnlockMemberAccount` | `adminUnlockMemberAccount_` | 鍵あり。ロック状態・失敗回数・解除予定日時・更新日時の上書き。監査ログとキャッシュの消去は鍵の中 |
+| `adminIssueMemberCredential` | `adminIssueMemberCredential_` | 鍵あり。対象（会員本人か職員）に PASSWORD の認証アカウントが無いことを鍵の中で確かめてから 1 行足す。2 回目は「既に認証アカウントがあります。パスワードリセットを使用してください」で断る。初期パスワードの平文は応答で 1 回だけ返す。監査ログは鍵の中 |
+
+画面: どれも送信中の判定が `useState`（再描画頼み）。会員詳細の「会員一覧に戻る」は送信中も押せる。
+
+### 11.2 方針（action ごと）
+
+| action | 操作ID（W3） | 一括書き込み（W2） | 外への作用（W5） | 画面（W4） |
+|---|---|---|---|---|
+| `updateMember` | **必須**（複数の表・職員の行を足しうる・D4） | 会員の行（`saveMemberCore_` に計画を渡す。§9.5 の 2 回目と同じ検証・同じ値の差分セル）・職員の同期（新しい職員は行の追加・§9.5 の 6 回目と同じ）・操作記録を 1 回で | 書けた後・鍵の外・新しく書いたときだけ: キャッシュの消去 → 監査ログ（E2。書けなければ Chat の要確認と `auditLogFailed: true`）→ Chat の確定通知 | 保存・入力・戻るを止める |
+| `updateStaff` | **必須**（状態・権限を変えると複数の表。画面は常に状態・権限を送るので、変わらないときも同じ経路で記録する。§10 の口座の上書きと同じ） | 本人の行・旧代表者の降格（代表者にしたとき）・認証アカウントの停止／復旧（状態を変えたとき）・役員の自動退任（退職にしたとき・`T_役員`）・操作記録を 1 回で | 書けた後・鍵の外: キャッシュの消去 → Chat の確定通知 | 保存・状態と権限の選択・戻るを止める |
+| `updatePersonsBatch` | **必須**（複数の行・表） | 全員分の会員の行・職員の行・認証の停止（退会・退職にしたとき）・操作記録を 1 回で。**全部か無しか**（以前は途中まで保存された） | 書けた後: キャッシュの消去 → 監査ログ（会員ごと。失敗は `auditLogFailed`） | 保存・入力を止める |
+| `removeStaffFromOffice` | **必須**（状態を進める・複数の表） | 職員の行と認証アカウントの停止（§9.5 の 3 回目の計画をそのまま）・操作記録を 1 回で | 書けた後: キャッシュの消去 → Chat の確定通知 | 会員詳細の操作を止める |
+| `withdrawMember` | **必須**（状態を進める・複数の表） | 会員の行の差分セル（会員状態・退会日・削除フラグ・更新日時。値は以前と同じ）と認証アカウントの停止・操作記録を 1 回で | 書けた後: キャッシュの消去 → Chat の確定通知 | 会員詳細の退会を止める（`App.tsx` の `handleWithdrawMember` はどこからも呼ばれていないので触っていない） |
+| `scheduleWithdrawMember`・`cancelScheduledWithdraw` | **必須**（状態を進める） | 会員の行の差分セル（会員状態・退会日・更新日時）と操作記録を 1 回で | 書けた後: キャッシュの消去 | 会員詳細の操作を止める |
+| `cancelWithdrawalSelf`（会員） | **必須**（§9.2。状態を戻す操作） | パスワードの再確認は鍵の前。会員の行の差分セル（会員状態 `ACTIVE`・退会日・更新日時）と操作記録を 1 回で（`withdrawSelf` と同じ形） | 書けた後: キャッシュの消去（Chat は以前も出していない） | `createSubmitGuard`（退会申請と同じ）。入力欄も止める |
+| `executeDeleteMember` | **当てない**（11.3） | 対象外（今のまま） | 今のまま | 実行・戻るを止める。通信が途切れたら「削除できたかを確認できませんでした。削除ログで確かめる」と示す |
+| `adminResetMemberPassword` | **当てない**（11.4） | 鍵の中で、認証アカウントの行の差分セル（ソルト・ハッシュ・パスワード更新日時・失敗回数・ロック状態・更新日時）を 1 回の一括書き込みで（記録なし）。結果が不明なら「もう一度リセットしてください」と示して止める | 監査ログ（値は記録しない）は鍵の外 | 押した行の操作を止める |
+| `adminUnlockMemberAccount` | **当てない**（上書き・2 回でも同じ） | 今のまま（`clearLoginLockout_` をログインと共有） | 監査ログとキャッシュの消去を鍵の外へ移した | 同上 |
+| `adminIssueMemberCredential` | **当てない**（11.4） | 今のまま（鍵の中で確かめて 1 行足す） | 監査ログを鍵の外へ移した | 同上 |
+
+共通（W1・W6・W7・W8）:
+- 鍵（スクリプトの鍵・`LOCK_WAIT_TIMEOUT_MS`）の中で、操作記録を確かめる → 読む → 確かめる → 計画 → 1 回の一括書き込み（`runRecordedOperation_`）。部品は `runMemberRecordedWrite_`（この節の 8 本で共有）。キャッシュの消去・監査ログ・Chat は鍵を手放してから、新しく書いたときだけ
+- 同じ操作ID の 2 回目は書かず、前の結果を返す（`alreadyApplied: true`）。退会予定・退会済みでも「既に〜」と断らずに最初の結果を返す。別の操作ID で 2 回目を送ると今までどおり断る
+- 状態の確認（退会済みか・退会予定か・代表者か）は計画の中（同じ操作ID の 2 回目は確かめずに前の結果を返すため）。断るときの文面は変えない。表・列が無いときは 1 セルも書かずに止める
+- 実行者は管理者のログインID（`A:`）、会員の取消は職員ID か会員ID（`S:`・`M:`）。照会（`getOperationResult`）は同じ人にだけ答える
+- 一括編集で同じ人が 2 回入った保存は、何も書かずに断る（同じ行を 2 回変える計画にしない）
+
+### 11.3 `executeDeleteMember` に操作ID を当てない理由（判断の記録）
+
+- D4 では「削除」は当てる側だが、**本体を 1 回の一括書き込みにできない**: 行の物理的な移動（13 表の行を消して `_archive` に足す）と、別のスプレッドシートのログイン履歴の削除を含む。一括書き込みの部品（`createSheetWriteTx_`）は行の削除を扱わない。操作記録を本体と別の書き込みにすると W3 の約束（記録と本体は全部か無しか）が崩れる
+- **二重の実行は起きない**: 2 回目は対象がもう無いので、書く前に「対象会員が見つかりません」で止まる（直す前から同じ）
+- 途中で止まったときの戻し方は、今の削除バッチID（削除ログのログID）での復元（`restoreArchiveBatch_`・保守ツール）で、記録を足しても変わらない
+- `AGENTS.md` L0.3 の物理削除の約束（テストデータの物理削除は AI が実行するとき毎回 operator の承認・印の無いデータを ID 指定で物理削除しない）は保守ツール `executeTestDataPurge_APPLY` と AI の実行についてのもので、この画面（MASTER が確認の文字を入れて実行・アーカイブへ移すので復元できる）とは別。今回は挙動を変えていないので、約束とは食い違わない
+- 画面だけ直した: 送信中は実行・戻るを止める。通信が途切れたら、送り直さずに削除ログを確かめるよう示す
+
+### 11.4 認証の 3 本に操作ID を当てない理由（§9.2 の「ログイン・パスワードの 4 本」と同じ考え方）
+
+- **パスワードの再発行**: 結果（新しいパスワード）は記録に残せない（平文を表に書かない）。記録してもパスワードの無い結果しか返せず、照会で戻っても事務局は使えない。2 回目のリセットは新しいパスワードを出すだけで、害はない（最後に見えたものが有効）。危ないのは 2 回押しが**重なる**ことと、6 セルを別々に書くことだったので、鍵と 1 回の一括書き込みで塞いだ
+- **資格の発行**: 鍵の中で「その人に PASSWORD の認証アカウントが無い」を確かめてから 1 行足すので、2 行にはならない（2 回目は今どおり断り、パスワードリセットへ案内する）。記録に残せるのはログインID（介護支援専門員番号から作る・本人を特定できる）か何も無いかで、照会で認証情報を引き出す口を作るだけになる
+- **ロックの解除**: 同じ値の上書きで 2 回でも結果が同じ（D4 の対象外）
+- 3 本とも、パスワード・ハッシュ・ソルトは今どおり記録・ログ・監査ログに出さない。新しいパスワードは応答で 1 回だけ返す
+
+### 11.5 したこと（検査 `npm run test:members-admin-write`）
+
+- 11.2 の表のとおり。`updateStaff_` は書き込み計画に積むとき、呼ぶ側が許したとき（管理画面の職員の保存）だけ権限・状態の変更を受け付ける（変更申請の承認は今どおり受け付けない・§9.5 の 5 回目）。旧代表者の降格・認証の停止と復旧・役員の自動退任も同じ計画に積む（`enableAuthAccountsByStaffId_`・`autoRetireOfficerByStaffId_` に計画を渡せるようにした。後者は `gas-src/70_officers_claims.gs` の最小の変更）
+- 計画を渡さない `updateStaff_`・`removeStaffFromOffice_` は残した（承認の検査が使う。本番の画面からはもう呼ばない）
+- 画面: `api.ts` の 8 本は `submitWithOutcomeCheck`（通信が失敗したときだけ `getOperationResult` で照会）と、送り直しに同じ操作ID を使う入れ物（`createOperationIdsByAction` を action と送る内容で引く。同じ内容の送り直しは同じ操作ID、受け付けられたら捨てる。退会の取消はパスワードを鍵に入れない）。ボタンは `useSubmitGuard`／`createSubmitGuard` で止める（会員詳細・職員詳細・一括編集・削除・退会の取消・職員の一覧の保存）。パスワードの再発行の結果が不明なときは「新しいパスワードはお知らせできません。もう一度再発行してください」と示す
+- 応答の形: 8 本とも以前の `data` に `operationId`・`alreadyApplied` を足した（`updatePersonsBatch` だけは配列から `{ updatedCount }` に変えた。画面は戻り値を読んでいない）。データ・IF §15.8
+
+### 11.6 残したこと・未確認・operator の判断待ち
+
+- **operator の判断待ち（推奨どおりに実装した＝何も足していない）**: 職員の更新・除籍、管理画面の退会・退会予約・その取消、一括編集の職員に監査ログを足すか。推奨は「今回は足さない」（直す前も書いていない。足すと監査ログの量と項目の決め直しが要る。会員の状態・日付の変更は今どおり `updateMember`・`updatePersonsBatch` の監査ログに残る）
+- **operator の判断待ち（実装は止めた）**: `executeDeleteMember` にスクリプトの鍵をかけるか。行を移す `takeRowsByMatch_` は「表を読む → 消す → 残す行を書き戻す」なので、その間に同じ表へ別の書き込み（同じ管理プロジェクトの、鍵を取る書き込みを含む）が入ると、その書き込みが消えうる。推奨は「鍵を取る」（管理プロジェクトの鍵を取る書き込みとは並ぶ。会員・公開のプロジェクトとは並ばない）。不可逆な操作の挙動を変えるので、承認を待つ
+- 職員の除籍（`removeStaffFromOffice`）で役員を自動退任させるか（§9.5 の 3 回目から持ち越し・今どおり退任させない）
+- 一括編集（`updatePersonsBatch`）は、会員 1 人ごとに `saveMemberCore_` が `T_会員` と `T_認証アカウント` を読む（W8 に合っていない。直す前と同じ。最大 100 件）
+- 職員の一覧の保存（`App.tsx` の `saveBusinessStaffDrafts`）は、変えた職員ごとに `updateStaff` を 1 本ずつ送る（1 人ごとに操作ID と 1 回の一括書き込み）。途中で止まると前の人は保存済みで、画面は今どおり保存できた件数を示す（全員を 1 回にするなら一括編集と同じ形の action が要る）
+- 書けた後の Chat は `T_会員` を読み直して会員名を作る（一括書き込みの後なので古い内容が見えうる・TRD §3.3 W2・§9.5 と同じ）
+- `adminUnlockMemberAccount` は今も 3〜4 セルを別々に書く（上書きなので途中で止まっても押し直せば同じ結果）
+- 計画なしの `updateMembersBatch_` はどの action からも呼ばれていない（消すかは別に決める）
+- ステージング・本番では未確認
+
 ## 12. 年会費・支払い・役員・組織の書き込み（段 5・2026-12-20・ローカル・未リリース）
 
 対象は 16 本: 年会費 `saveAnnualFeeRecord`・`saveAnnualFeeRecordsBatch`（`gas-src/31_annual_fee.gs`）、支払い `savePayment`・`deletePayment`、役員 `assignOfficer`・`resignOfficer`・`updateOfficerLinkage`・`updateOfficerRecord`、マスタ `saveOrganization`・`deleteOrganization`・`saveOfficerRole`・`deleteOfficerRole`・`savePaymentType`・`deletePaymentType`・`saveWorkCategory`・`deleteWorkCategory`（`gas-src/70_officers_claims.gs`）。
@@ -455,76 +535,6 @@ operator の指摘（2026-12-19）: **ここまで改修した機能と未改修
 - マスタの保存で、新規のフォームに既にある（削除されていない）コードを入れると、その行を上書きする（直す前と同じ。画面で新規と編集を分けて送るようにすれば断れるが、送り直しで「すでにある」と断られる形になるので、その場合は操作ID を当てる）
 - 監査ログ: 年会費の一括の退会以外は、直す前も監査ログを書いていない。年会費は `T_年会費更新履歴` が更新の記録を持つ
 - 役員の割当て・紐づけの変更の後、職員の退職による自動退任（`autoRetireOfficerByStaffId_`）は会員・職員の管理の側（段 5 の別担当）のまま
-
-## 14. 設定・権限・マスタ・名簿の書式の書き込み（段 6）（2026-12-20・ローカル・未リリース）
-
-対象は管理の 17 本: `updateSystemSettings`・`saveScreenTextTemplate`・`deleteScreenTextTemplate`・`saveAdminPermission`・`deleteAdminPermission`・`saveRole`・`deleteRole`・`duplicateRole`・`saveRegulation`・`saveRegulationsBatch`・`deleteRegulation`・`saveSharedMemo`・`saveRosterTemplateV2`・`deleteRosterTemplateV2`・`duplicateRosterTemplateV2`・`exportTableCsv`・`generateMailingListExcel`。
-コードは `gas-src/04_core_settings.gs`（設定と共通の部品）・`21_admin_permissions.gs`・`50_public_portal.gs`（定型文の 2 本だけ）・`62_roster_designer.gs`・`63_admin_misc.gs`。画面は `App.tsx`（システム設定・管理者権限）・`RoleManagementPanel.tsx`・`ScreenTextTemplatePicker.tsx`・`RosterDesigner.tsx`・`SharedMemoPanel.tsx`。
-§4 の表の「設定・権限・マスタ」と「名簿の書式・出力」の行のうち、`savePaymentType`・`deletePaymentType`・`saveWorkCategory`・`deleteWorkCategory` はこの段の担当に含めていない（未）。
-
-### 14.1 直す前の事実（コードを読んで確かめた）
-
-| action | 鍵 | 書き方 | 読む回数・そのほか |
-|---|---|---|---|
-| `updateSystemSettings` | あり（書く部分だけ） | 年会費（`M_会員種別` の全行の `setValues`）→ 設定（`T_システム設定` の全行の `setValues`）→ 無いキーを 1 行ずつ `appendRowsByHeaders_` → Script Properties、と**別々に書く**。途中で失敗すると年会費だけ・一部の設定だけが変わる | `T_システム設定` を 3 回全件読む（確かめる前・書く前・応答）。定型文の表は用途ごとに読む |
-| `saveScreenTextTemplate`・`deleteScreenTextTemplate` | あり | 1 行（追加は `appendRowsByHeaders_`、更新・削除は行全体の `setValues`）。書いた後に**同じ実行で一覧を読み直して返す** | 定型文の表を 2〜3 回読む |
-| `saveAdminPermission` | **なし** | 1 行（追加・更新）。新規は ID をサーバーが採番する | ホワイトリストを 2 回全件読む。**同じメールの確かめと追加の間に鍵が無い**ので、2 回届くと同じメールの行が 2 つできうる |
-| `deleteAdminPermission` | **なし** | 削除フラグの行全体を `setValues` | 「最後のマスター」の確かめと書き込みの間に鍵が無く、**2 人が別のマスターを同時に消すとマスターが 0 人になりうる** |
-| `saveRole`・`deleteRole`・`duplicateRole` | **なし** | 1 行。監査ログ（`T_監査ログ`）を**変わった項目ごとに 1 回ずつ**書き、失敗は黙って捨てる。複製は作成を呼んでから別に複製の監査ログを書く | ロールの表を 2 回全件読む。応答が届かず押し直すと、複製は同じ名前なら「同名」で止まり、名前を変えれば 2 つできる |
-| `saveRegulation`・`deleteRegulation` | **なし** | 表の**全行**を `setValues`（更新・削除）、または 1 行追加 | 画面からは使っていない（一括保存だけ）。正規表現のリテラルを関数の中で使っていた |
-| `saveRegulationsBatch` | あり | 全行の `setValues` と追加の行を**別々に書く**（追加で失敗すると変更だけ残る） | — |
-| `saveSharedMemo` | **なし** | 1 行。版（バージョン）の確かめと書き込みの間に鍵が無く、**2 人が同じ版から保存すると後の保存が前の保存を黙って消す** | 毎回見出しを書き直しうる（`writeSheetHeaders_`） |
-| `saveRosterTemplateV2`・`deleteRosterTemplateV2`・`duplicateRosterTemplateV2` | **なし** | 書式の一覧は `T_システム設定` の 1 セル（JSON）。読んで変えて全体を書く。**2 人が別の書式を同時に保存すると後の保存が前の書式を一覧から消す**。複製は ID をサーバーが作るので 2 回届くと 2 つできる | `T_システム設定` を 2 回全件読む |
-| `exportTableCsv` | — | **DB に書かない**。監査ログ（別のスプレッドシート）に 1 行 | 読み取り |
-| `generateMailingListExcel` | — | **DB に書かない**。Drive に一時のスプレッドシートを作り、Excel にして返し、`finally` でゴミ箱へ移す | 読み取り（`gas-src/60_mail.gs`・担当外のファイル） |
-
-画面: 送信中の判定はすべて `useState`（再描画頼み）。管理者権限の追加・保存・削除とシステム設定の保存は二重押しを同期で止めていなかった。ロールの削除・複製、書式の複製・削除は送信中も押せた。
-
-監査ログ: **ロールの作成・更新・削除・複製と CSV の出力だけ**が監査ログを書く。**管理者権限（ホワイトリスト）の追加・変更・削除、システム設定、定型文、規程、共有メモ、名簿の書式は書いていない**。宛名リストの出力（個人の住所の持ち出し）も書いていない。
-
-### 14.2 方針（D4・D5 に当てはめた）
-
-| action | 操作ID（W3） | 一括書き込み（W2） | 外への作用（W5） | 画面（W4） |
-|---|---|---|---|---|
-| `updateSystemSettings` | **当てない**。キーごとの上書きで、無いキーは足すが 2 回目は同じ行を同じ値にする（D4 の対象外） | 年会費と設定（更新と追加）を 1 回で | キャッシュの消去・Script Properties は書けた後・鍵の外 | 保存ボタンを同期の印で止める |
-| `saveScreenTextTemplate` | 新規（ID なし・サーバーが採番）は**必須**。編集は当てない（1 行の上書き） | 1 回 | 設定のキャッシュの消去は書けた後・鍵の外 | 定型文の欄（選択・入力・保存・削除）を止める |
-| `deleteScreenTextTemplate` | **必須**（削除） | 1 回 | 同上 | 同上 |
-| `saveAdminPermission` | 新規（ID なし）は**必須**。ID を指定した保存は当てない（2 回届いても同じ行を同じ内容にする。保守ツールの ID 指定の作成もこちら） | 1 回 | 権限のキャッシュの消去は書けた後・鍵の外 | 追加・保存・削除を止める |
-| `deleteAdminPermission` | **必須** | 1 回。最後のマスターの確かめと同じ鍵の中 | 同上 | 同上 |
-| `saveRole` | 新規は**必須**。更新は当てない | 1 回 | 監査ログは書けた後・鍵の外で **1 回にまとめて**。書けなければ要確認通知・応答に `auditLogFailed: true`（業務の書き込みは取り消さない・E2） | 編集の欄全体（閉じる・キャンセル・入力）と一覧の編集・複製・削除を止める |
-| `deleteRole`・`duplicateRole` | **必須** | 1 回（複製は作成と同じ計画を使い、行 1 つと記録） | 同上 | 同上 |
-| `saveRegulation`・`deleteRegulation` | 新規・削除は**必須**。更新は当てない（同じ内容なら版数も上がらない） | 1 回 | — | 画面からは使っていない |
-| `saveRegulationsBatch` | **必須**（追加・削除を含む） | 変更・追加・削除をまとめて 1 回 | 全データのキャッシュの消去は書けた後・鍵の外（今どおり） | 設定の保存と一緒に止める。同じ内容の送り直しは同じ操作ID |
-| `saveSharedMemo` | **当てない**。1 行の上書きで、同じ内容の送り直しは版の確かめで「競合」として止まり 2 回書かない | 版の確かめと書き込みを鍵の中の 1 回で | — | 保存・上書き保存を止める |
-| `saveRosterTemplateV2` | **当てない**。書式の ID は画面が作る（新しい書式も）ので、2 回届いても同じ書式を同じ内容にする | 一覧の読みと書き込みを鍵の中の 1 回で | 設定のキャッシュの消去は書けた後・鍵の外 | 保存・新規・複製・削除・選択を止める |
-| `deleteRosterTemplateV2` | **当てない**。一覧から外すだけで、2 回目は何もしない（結果が同じ） | 同上 | 同上 | 同上 |
-| `duplicateRosterTemplateV2` | **必須**（サーバーが ID を作って足す） | 同上 | 同上 | 同上 |
-| `exportTableCsv` | 当てない（**読み取り**。2 回押せば 2 回の出力として記録するのが正しい） | — | 監査ログ（持ち出しの記録）は今どおり | 今どおり |
-| `generateMailingListExcel` | 当てない（**読み取り**。Drive の一時ファイルは同じ実行の中で作って消す・DB に書かない） | — | — | 今どおり |
-
-共通（W1・W6・W7・W8）:
-- 部品は `runSettingsWrite_`（`gas-src/04_core_settings.gs`）。鍵（`LockService.getScriptLock`）の中で、表を 1 回だけ読む（`readSettingsTableForTx_`）→ 確かめる → 書く計画（差分セルだけ `txUpdateSettingsRow_`、行の追加 `txAppendSettingsRow_`）→ 1 回の一括書き込み。記録つきは `runRecordedOperation_`、記録なしは `commitUnrecordedWrite_`
-- 書く列が表に無い・同じ ID が 2 行ある（管理者権限・規程）ときは 1 セルも書かずに止める。列の欠けは要確認通知（`ANOMALY`）に出す
-- 応答に入れる一覧（定型文・書式）と設定は、**書く計画に使った表から作る**（一括書き込みの後の SpreadsheetApp は古い内容を返す・TRD §3.3 W2）。設定の保存は、書いた後の設定を `primeSystemSettingsMemo_` で同じ実行の読みへ渡し、表を読み直さない
-- 同じ操作ID の 2 回目は書かず、キャッシュの消去・監査ログもしない。一覧を返す action（定型文・書式の複製）は、2 回目はこの実行で書いていないので一覧を読んで返す
-- 鍵はプロジェクトごとだが、この 17 本はすべて管理のプロジェクトなので、確かめと書き込みが同じ鍵で並ぶ（最後のマスター・同じメール・共有メモの版・書式の一覧の取りこぼしが起きない）
-
-### 14.3 したこと
-
-- サーバー: 上の表のとおり。`saveRegulation`・`saveRegulationsBatch`・`deleteRegulation` は 1 つの計画（`planRegulationChanges_`）を共有し、規程ID の採番の正規表現リテラルをやめた（`regulationSeqOf_`）。ロールの作成と複製は 1 つの計画（`planRoleSave_`）を共有する
-- 画面: `api.ts` は、記録つきの action を `submitRecordedWrite`（`submitWithOutcomeCheck`）で送る。新規だけ記録つきの 3 本（管理者権限・ロール・定型文）は、ID ありの保存を今の送り方のまま。照会で戻った（`recovered`）とき一覧が無いもの（定型文・書式の複製）は一覧を読み直して返す。各画面は `useSubmitGuard` と `useRetainedOperationIds`（操作ごとに送り直しで同じ操作ID）。規程の一括保存は内容ごとに同じ操作ID（`createOperationIdKeeper`）
-- 監査ログ: ロールの 3 本は、書けた後・鍵の外で 1 回にまとめて書き、失敗したら要確認通知と `auditLogFailed: true`（以前は黙って捨てた）
-- 検査: `npm run test:settings-masters-write`（28 本。直す前の gas-src で動かすと 22 本が落ちる。通る 6 本は、直す前から守れていた確かめ（同じメール・定型文の確かめ・規程の途中の誤り・設定の確かめ）・出力が DB に書かないこと・画面の配線（画面は直した後のもので読む。画面を直す前は落ちることを確かめた））。`test:screen-text-templates` の書き込みの 5 本（定型文の保存・削除の確かめ、設定の保存の順番）は、偽の表が一括書き込みに対応しないので、本物の書き込みの部品で動かすこの検査へ移した。`test:regulations` は計画の関数（`planRegulationChanges_`・`runRegulationChanges_`）を見るように直した
-
-### 14.4 残したこと・未確認
-
-- **operator の判断待ち: 管理者権限（ホワイトリスト）の追加・変更・削除に監査ログを足すか**。権限の付け外しは特権の変更で、ロールの変更は記録しているのに、誰に権限を与えたかは記録していない。**推奨: 足す**（ロールと同じく書けた後・鍵の外で 1 回、失敗は要確認通知）。**実装はしていない**（記録する範囲・項目を operator が決めてから）
-- operator の判断待ち: 宛名リストの出力（`generateMailingListExcel`・個人の住所の持ち出し）に、CSV の出力と同じ持ち出しの記録を残すか。推奨: 残す。実装はしていない（`gas-src/60_mail.gs` は担当外）
-- システム設定の保存は、`T_システム設定` を 2 回全件読む（鍵の外の確かめ用と、鍵の中の書く計画用。鍵の中で読み直さないと、確かめた後の他の保存の行の位置を見誤る）。定型文の選択の確かめ（`validateScreenTextTemplateSelection_`・`50_public_portal.gs` の担当外の部分）は用途ごとに定型文の表を読むまま（W8 の残り）
-- システム設定の画面は保存ボタンだけを止め、入力欄は止めていない（設定の画面は 1 つの大きな画面で、入力欄を囲む範囲が広い）。保存中に入力欄を変えても、送った内容には入らない
-- 管理者権限の画面は追加・保存・削除のボタンを止め、入力欄は止めていない
-- `savePaymentType`・`deletePaymentType`・`saveWorkCategory`・`deleteWorkCategory`（§4 の同じ行）はこの段の担当外で、まだ見ていない
-- ステージング・本番では未確認
 
 ## 13. 研修の登録・ファイル・メールの書き込み（段 5）（2026-12-20・ローカル・未リリース）
 
@@ -640,3 +650,73 @@ operator の指摘（2026-12-19）: **ここまで改修した機能と未改修
 
 - ステージング・本番では動かしていない。日時・時刻のセルの書式（`DATE_TIME`・`TIME`）が `setValues` と同じ表示になるか、`getTrainings` などの読み込みが今どおりの文字列を返すかは、実機で確かめる
 - 研修のメールの `SENDING` の表示と「送れなかった宛先だけを選ぶ」は、メールの配信が止まっているステージングでは抑止（`suppressed`）として数えられる。時間の上限は実機で確かめていない（検査の偽の時計だけ）
+
+## 14. 設定・権限・マスタ・名簿の書式の書き込み（段 6）（2026-12-20・ローカル・未リリース）
+
+対象は管理の 17 本: `updateSystemSettings`・`saveScreenTextTemplate`・`deleteScreenTextTemplate`・`saveAdminPermission`・`deleteAdminPermission`・`saveRole`・`deleteRole`・`duplicateRole`・`saveRegulation`・`saveRegulationsBatch`・`deleteRegulation`・`saveSharedMemo`・`saveRosterTemplateV2`・`deleteRosterTemplateV2`・`duplicateRosterTemplateV2`・`exportTableCsv`・`generateMailingListExcel`。
+コードは `gas-src/04_core_settings.gs`（設定と共通の部品）・`21_admin_permissions.gs`・`50_public_portal.gs`（定型文の 2 本だけ）・`62_roster_designer.gs`・`63_admin_misc.gs`。画面は `App.tsx`（システム設定・管理者権限）・`RoleManagementPanel.tsx`・`ScreenTextTemplatePicker.tsx`・`RosterDesigner.tsx`・`SharedMemoPanel.tsx`。
+§4 の表の「設定・権限・マスタ」と「名簿の書式・出力」の行のうち、`savePaymentType`・`deletePaymentType`・`saveWorkCategory`・`deleteWorkCategory` はこの段の担当に含めていない（未）。
+
+### 14.1 直す前の事実（コードを読んで確かめた）
+
+| action | 鍵 | 書き方 | 読む回数・そのほか |
+|---|---|---|---|
+| `updateSystemSettings` | あり（書く部分だけ） | 年会費（`M_会員種別` の全行の `setValues`）→ 設定（`T_システム設定` の全行の `setValues`）→ 無いキーを 1 行ずつ `appendRowsByHeaders_` → Script Properties、と**別々に書く**。途中で失敗すると年会費だけ・一部の設定だけが変わる | `T_システム設定` を 3 回全件読む（確かめる前・書く前・応答）。定型文の表は用途ごとに読む |
+| `saveScreenTextTemplate`・`deleteScreenTextTemplate` | あり | 1 行（追加は `appendRowsByHeaders_`、更新・削除は行全体の `setValues`）。書いた後に**同じ実行で一覧を読み直して返す** | 定型文の表を 2〜3 回読む |
+| `saveAdminPermission` | **なし** | 1 行（追加・更新）。新規は ID をサーバーが採番する | ホワイトリストを 2 回全件読む。**同じメールの確かめと追加の間に鍵が無い**ので、2 回届くと同じメールの行が 2 つできうる |
+| `deleteAdminPermission` | **なし** | 削除フラグの行全体を `setValues` | 「最後のマスター」の確かめと書き込みの間に鍵が無く、**2 人が別のマスターを同時に消すとマスターが 0 人になりうる** |
+| `saveRole`・`deleteRole`・`duplicateRole` | **なし** | 1 行。監査ログ（`T_監査ログ`）を**変わった項目ごとに 1 回ずつ**書き、失敗は黙って捨てる。複製は作成を呼んでから別に複製の監査ログを書く | ロールの表を 2 回全件読む。応答が届かず押し直すと、複製は同じ名前なら「同名」で止まり、名前を変えれば 2 つできる |
+| `saveRegulation`・`deleteRegulation` | **なし** | 表の**全行**を `setValues`（更新・削除）、または 1 行追加 | 画面からは使っていない（一括保存だけ）。正規表現のリテラルを関数の中で使っていた |
+| `saveRegulationsBatch` | あり | 全行の `setValues` と追加の行を**別々に書く**（追加で失敗すると変更だけ残る） | — |
+| `saveSharedMemo` | **なし** | 1 行。版（バージョン）の確かめと書き込みの間に鍵が無く、**2 人が同じ版から保存すると後の保存が前の保存を黙って消す** | 毎回見出しを書き直しうる（`writeSheetHeaders_`） |
+| `saveRosterTemplateV2`・`deleteRosterTemplateV2`・`duplicateRosterTemplateV2` | **なし** | 書式の一覧は `T_システム設定` の 1 セル（JSON）。読んで変えて全体を書く。**2 人が別の書式を同時に保存すると後の保存が前の書式を一覧から消す**。複製は ID をサーバーが作るので 2 回届くと 2 つできる | `T_システム設定` を 2 回全件読む |
+| `exportTableCsv` | — | **DB に書かない**。監査ログ（別のスプレッドシート）に 1 行 | 読み取り |
+| `generateMailingListExcel` | — | **DB に書かない**。Drive に一時のスプレッドシートを作り、Excel にして返し、`finally` でゴミ箱へ移す | 読み取り（`gas-src/60_mail.gs`・担当外のファイル） |
+
+画面: 送信中の判定はすべて `useState`（再描画頼み）。管理者権限の追加・保存・削除とシステム設定の保存は二重押しを同期で止めていなかった。ロールの削除・複製、書式の複製・削除は送信中も押せた。
+
+監査ログ: **ロールの作成・更新・削除・複製と CSV の出力だけ**が監査ログを書く。**管理者権限（ホワイトリスト）の追加・変更・削除、システム設定、定型文、規程、共有メモ、名簿の書式は書いていない**。宛名リストの出力（個人の住所の持ち出し）も書いていない。
+
+### 14.2 方針（D4・D5 に当てはめた）
+
+| action | 操作ID（W3） | 一括書き込み（W2） | 外への作用（W5） | 画面（W4） |
+|---|---|---|---|---|
+| `updateSystemSettings` | **当てない**。キーごとの上書きで、無いキーは足すが 2 回目は同じ行を同じ値にする（D4 の対象外） | 年会費と設定（更新と追加）を 1 回で | キャッシュの消去・Script Properties は書けた後・鍵の外 | 保存ボタンを同期の印で止める |
+| `saveScreenTextTemplate` | 新規（ID なし・サーバーが採番）は**必須**。編集は当てない（1 行の上書き） | 1 回 | 設定のキャッシュの消去は書けた後・鍵の外 | 定型文の欄（選択・入力・保存・削除）を止める |
+| `deleteScreenTextTemplate` | **必須**（削除） | 1 回 | 同上 | 同上 |
+| `saveAdminPermission` | 新規（ID なし）は**必須**。ID を指定した保存は当てない（2 回届いても同じ行を同じ内容にする。保守ツールの ID 指定の作成もこちら） | 1 回 | 権限のキャッシュの消去は書けた後・鍵の外 | 追加・保存・削除を止める |
+| `deleteAdminPermission` | **必須** | 1 回。最後のマスターの確かめと同じ鍵の中 | 同上 | 同上 |
+| `saveRole` | 新規は**必須**。更新は当てない | 1 回 | 監査ログは書けた後・鍵の外で **1 回にまとめて**。書けなければ要確認通知・応答に `auditLogFailed: true`（業務の書き込みは取り消さない・E2） | 編集の欄全体（閉じる・キャンセル・入力）と一覧の編集・複製・削除を止める |
+| `deleteRole`・`duplicateRole` | **必須** | 1 回（複製は作成と同じ計画を使い、行 1 つと記録） | 同上 | 同上 |
+| `saveRegulation`・`deleteRegulation` | 新規・削除は**必須**。更新は当てない（同じ内容なら版数も上がらない） | 1 回 | — | 画面からは使っていない |
+| `saveRegulationsBatch` | **必須**（追加・削除を含む） | 変更・追加・削除をまとめて 1 回 | 全データのキャッシュの消去は書けた後・鍵の外（今どおり） | 設定の保存と一緒に止める。同じ内容の送り直しは同じ操作ID |
+| `saveSharedMemo` | **当てない**。1 行の上書きで、同じ内容の送り直しは版の確かめで「競合」として止まり 2 回書かない | 版の確かめと書き込みを鍵の中の 1 回で | — | 保存・上書き保存を止める |
+| `saveRosterTemplateV2` | **当てない**。書式の ID は画面が作る（新しい書式も）ので、2 回届いても同じ書式を同じ内容にする | 一覧の読みと書き込みを鍵の中の 1 回で | 設定のキャッシュの消去は書けた後・鍵の外 | 保存・新規・複製・削除・選択を止める |
+| `deleteRosterTemplateV2` | **当てない**。一覧から外すだけで、2 回目は何もしない（結果が同じ） | 同上 | 同上 | 同上 |
+| `duplicateRosterTemplateV2` | **必須**（サーバーが ID を作って足す） | 同上 | 同上 | 同上 |
+| `exportTableCsv` | 当てない（**読み取り**。2 回押せば 2 回の出力として記録するのが正しい） | — | 監査ログ（持ち出しの記録）は今どおり | 今どおり |
+| `generateMailingListExcel` | 当てない（**読み取り**。Drive の一時ファイルは同じ実行の中で作って消す・DB に書かない） | — | — | 今どおり |
+
+共通（W1・W6・W7・W8）:
+- 部品は `runSettingsWrite_`（`gas-src/04_core_settings.gs`）。鍵（`LockService.getScriptLock`）の中で、表を 1 回だけ読む（`readSettingsTableForTx_`）→ 確かめる → 書く計画（差分セルだけ `txUpdateSettingsRow_`、行の追加 `txAppendSettingsRow_`）→ 1 回の一括書き込み。記録つきは `runRecordedOperation_`、記録なしは `commitUnrecordedWrite_`
+- 書く列が表に無い・同じ ID が 2 行ある（管理者権限・規程）ときは 1 セルも書かずに止める。列の欠けは要確認通知（`ANOMALY`）に出す
+- 応答に入れる一覧（定型文・書式）と設定は、**書く計画に使った表から作る**（一括書き込みの後の SpreadsheetApp は古い内容を返す・TRD §3.3 W2）。設定の保存は、書いた後の設定を `primeSystemSettingsMemo_` で同じ実行の読みへ渡し、表を読み直さない
+- 同じ操作ID の 2 回目は書かず、キャッシュの消去・監査ログもしない。一覧を返す action（定型文・書式の複製）は、2 回目はこの実行で書いていないので一覧を読んで返す
+- 鍵はプロジェクトごとだが、この 17 本はすべて管理のプロジェクトなので、確かめと書き込みが同じ鍵で並ぶ（最後のマスター・同じメール・共有メモの版・書式の一覧の取りこぼしが起きない）
+
+### 14.3 したこと
+
+- サーバー: 上の表のとおり。`saveRegulation`・`saveRegulationsBatch`・`deleteRegulation` は 1 つの計画（`planRegulationChanges_`）を共有し、規程ID の採番の正規表現リテラルをやめた（`regulationSeqOf_`）。ロールの作成と複製は 1 つの計画（`planRoleSave_`）を共有する
+- 画面: `api.ts` は、記録つきの action を `submitRecordedWrite`（`submitWithOutcomeCheck`）で送る。新規だけ記録つきの 3 本（管理者権限・ロール・定型文）は、ID ありの保存を今の送り方のまま。照会で戻った（`recovered`）とき一覧が無いもの（定型文・書式の複製）は一覧を読み直して返す。各画面は `useSubmitGuard` と `useRetainedOperationIds`（操作ごとに送り直しで同じ操作ID）。規程の一括保存は内容ごとに同じ操作ID（`createOperationIdKeeper`）
+- 監査ログ: ロールの 3 本は、書けた後・鍵の外で 1 回にまとめて書き、失敗したら要確認通知と `auditLogFailed: true`（以前は黙って捨てた）
+- 検査: `npm run test:settings-masters-write`（28 本。直す前の gas-src で動かすと 22 本が落ちる。通る 6 本は、直す前から守れていた確かめ（同じメール・定型文の確かめ・規程の途中の誤り・設定の確かめ）・出力が DB に書かないこと・画面の配線（画面は直した後のもので読む。画面を直す前は落ちることを確かめた））。`test:screen-text-templates` の書き込みの 5 本（定型文の保存・削除の確かめ、設定の保存の順番）は、偽の表が一括書き込みに対応しないので、本物の書き込みの部品で動かすこの検査へ移した。`test:regulations` は計画の関数（`planRegulationChanges_`・`runRegulationChanges_`）を見るように直した
+
+### 14.4 残したこと・未確認
+
+- **operator の判断待ち: 管理者権限（ホワイトリスト）の追加・変更・削除に監査ログを足すか**。権限の付け外しは特権の変更で、ロールの変更は記録しているのに、誰に権限を与えたかは記録していない。**推奨: 足す**（ロールと同じく書けた後・鍵の外で 1 回、失敗は要確認通知）。**実装はしていない**（記録する範囲・項目を operator が決めてから）
+- operator の判断待ち: 宛名リストの出力（`generateMailingListExcel`・個人の住所の持ち出し）に、CSV の出力と同じ持ち出しの記録を残すか。推奨: 残す。実装はしていない（`gas-src/60_mail.gs` は担当外）
+- システム設定の保存は、`T_システム設定` を 2 回全件読む（鍵の外の確かめ用と、鍵の中の書く計画用。鍵の中で読み直さないと、確かめた後の他の保存の行の位置を見誤る）。定型文の選択の確かめ（`validateScreenTextTemplateSelection_`・`50_public_portal.gs` の担当外の部分）は用途ごとに定型文の表を読むまま（W8 の残り）
+- システム設定の画面は保存ボタンだけを止め、入力欄は止めていない（設定の画面は 1 つの大きな画面で、入力欄を囲む範囲が広い）。保存中に入力欄を変えても、送った内容には入らない
+- 管理者権限の画面は追加・保存・削除のボタンを止め、入力欄は止めていない
+- `savePaymentType`・`deletePaymentType`・`saveWorkCategory`・`deleteWorkCategory`（§4 の同じ行）はこの段の担当外で、まだ見ていない
+- ステージング・本番では未確認

@@ -1,7 +1,7 @@
 # 【5. データ・インターフェース定義書】
 
 枚方市介護支援専門員連絡協議会 会員システム
-版数: 3.0 ／ 初版: 2026-09-03 ／ 最終更新: 2026-12-20
+版数: 3.2 ／ 初版: 2026-09-03 ／ 最終更新: 2026-12-20
 
 > **本書の位置づけ**: **データ構造の規約と、内外のインターフェース契約**の正本。
 > 業務ルールは RD、技術構成は TRD、画面は UI/UX 定義書、作業範囲は SOW が正本であり、**本書には再掲しない**。
@@ -13,6 +13,7 @@
 
 | 版 | 日付 | 変更内容 |
 |---|---|---|
+| 3.2 | 2026-12-20 | §15.8〜§15.11 を新設: 会員・職員の管理、年会費・支払い・役員・組織、研修の登録とメール、設定・権限・マスタ・名簿の書式の書き込みに操作ID と 1 回の一括書き込みを当てた（`docs/340` §11〜§14）。§15 の見出しを「全機能に適用済み」へ |
 | 3.1 | 2026-12-20 | §15.7 を新設: 振込口座と活動報告・経費請求の書き込み 10 本（会員 `saveMyBankAccount`・`submitClaim`・`deleteMyClaim`・`uploadClaimAttachment`・`removeClaimAttachment`、管理 `saveAdminBankAccount`・`deleteAdminBankAccount`・`approveClaim`・`rejectClaim`・`adminDeleteClaim`）を **`operationId` 必須**にし、本体の行と操作記録を 1 回の一括書き込みで書く。結果の要約に口座番号・金融機関・名義・金額・内容・却下理由・ファイル名・URL を入れない。添付のアップロードはファイルを非公開で作ってから書き、書けた後で公開にする。添付の削除は書けた後でゴミ箱へ（`docs/340` §10） |
 | 3.0 | 2026-12-20 | §15.6: 公開の入会申込（`submitMemberApplication`）・変更申請（`submitPublicChangeRequest`。退会申請を含む）と、会員本人の退会申請（`withdrawSelf`）・情報変更（`updateMemberSelf`）を **`operationId` 必須**にした。申請の行（会員本人の操作は会員の行・職員の行）と操作記録を鍵の中で 1 回の一括書き込みで書き、同じ操作ID の 2 回目は書かずに最初の結果を返す（申請が 2 件にならない）。受付メール・Chat・キャッシュの消去は書けた後で鍵の外・新しく書いたときだけ（`docs/340` §9.5・段 4 の 6 回目） |
 | 2.9 | 2026-12-20 | §15.6: 情報変更の申請（`MEMBER_UPDATE`）の承認も **`operationId` 必須**にし、これで承認は全申請種別が操作ID 必須になった（「受け取るが使わない」扱いを無くした。知らない申請種別は書かずに断る）。会員の行・会員のログインID・職員の追加・除籍・情報変更（職員のログインID を含む）・申請の状態・操作記録を 1 回の一括書き込みで書く。反映できない職員の項目は**書く前（計画の段階）に**見つけて飛ばし、`warnings` で知らせて残りを書く。書き込みそのものは全部か無しか。メール・Chat・監査ログは書けた後で鍵の外（`docs/340` §9.5・段 4 の 5 回目） |
@@ -426,7 +427,7 @@ Webhook URL は **この表・DB・API 応答・ログの対象外**であり、
 取消用のリンクと取消の確認の 2 種を足す。件名・本文は既存の研修受付メールと同じく設定から変えられる形にし、
 リンクの欠けた本文では送らない（認証コードのメールと同じ安全ガード）。受付メールの既定本文の「申込IDは取消の際に必要」は同時に直す。
 
-## 15. 操作ID と操作記録（2026-12-19・TRD §3.3 W3・`docs/340` D1・D4・**共通部品は実装済み（段 1）・公式 LINE に適用済み（段 3・§15.5）・変更申請の却下と承認（全申請種別）・公開の入会申込と変更申請・会員本人の退会申請と情報変更に適用済み（段 4・§15.6）・振込口座と請求に適用済み（§15.7）・ほかの機能は未**）
+## 15. 操作ID と操作記録（2026-12-19・TRD §3.3 W3・`docs/340` D1・D4・**全機能に適用済み（2026-12-20・ローカル・未リリース）**: 共通部品（段 1）・公式 LINE（§15.5）・変更申請と公開の受付と会員本人の操作（§15.6）・振込口座と請求（§15.7）・会員・職員の管理（§15.8）・年会費・支払い・役員・組織（§15.9）・研修の登録とメール（§15.10）・設定・権限・マスタ・名簿の書式（§15.11）。対象外は各小節に理由を書いた）
 
 二重送信と「応答が届かなかった」を、全機能で同じ形で扱うための契約。会員種別の移行（`docs/316` §6）の形を全機能へ広げる。
 
@@ -511,7 +512,7 @@ Webhook URL は **この表・DB・API 応答・ログの対象外**であり、
 - 公開の受付 2 本（2026-12-20）: 受付中か・会員種別・連絡先・送信回数の上限（`consumePublicSubmissionQuota_`）・入力の確認は今までどおりの順で行い、その後に `operationId` を確かめる。送信回数の上限は同じ操作ID の送り直しでも数える（研修の公開申込と同じ）。鍵（スクリプトの鍵）の中で操作記録を確かめ、`T_変更申請` の行（申請状態 `PENDING`）と操作記録を 1 回の一括書き込みで書く。入会申込の `申請内容JSON.applicationPayload` に `operationId` は入れない。受付メール（`sendApplicationReceiptMail_`）と Chat の受付通知は鍵を手放して書けた後に、新しく書いたときだけ出す。以前は鍵が無く、申請の行を書いてすぐ同じ流れでメールを送っていた（応答が届かずに送り直すと申請が 2 件になり、受付メールの文面の設定が無いと行は残ったまま失敗を返していた）
 - 会員本人の退会申請（2026-12-20）: パスワードの再確認は鍵の前（今までどおり）。鍵の中で操作記録を確かめ、会員の状態・代表者（事業所会員）を確かめて、会員の行の差分セル（会員状態コード `WITHDRAWAL_SCHEDULED`・退会日・更新日時）と操作記録を 1 回の一括書き込みで書く。以前は行全体をその場で上書きしていた。キャッシュの消去と Chat の確定通知は鍵を手放して書けた後に、新しく書いたときだけ
 - 会員本人の情報変更（2026-12-20）: 鍵の中で操作記録を確かめ、本人の照合・職員の権限による許可リスト・職員の扱い（今までどおり）を通して、会員の行（`saveMemberCore_` と同じ検証・同じ値の差分セル）と、事業所会員の職員の行（`syncBusinessStaffRows_` と同じ値。既存の行は差分セル、新しい職員は行の追加、送られなかった職員は除籍の印）と、操作記録を 1 回の一括書き込みで書く。以前は会員の行と職員の行を 1 行ずつその場で書き、途中で止まると一部だけ保存されていた。監査ログは今までどおり書かない（会員本人の操作は管理者の監査の項目を変えない）。キャッシュの消去と Chat の確定通知は鍵を手放して書けた後に、新しく書いたときだけ
-- 会員本人の退会申請の取消（`cancelWithdrawalSelf`）はまだ操作ID を使わない（`docs/340` §9.2 の残り）。振込口座・請求は §15.7
+- 会員本人の退会申請の取消（`cancelWithdrawalSelf`）は §15.8（2026-12-20）。振込口座・請求は §15.7
 
 ### 15.7 適用済みの action（振込口座・活動報告と経費請求・2026-12-20・`docs/340` §10）
 
@@ -534,6 +535,37 @@ Webhook URL は **この表・DB・API 応答・ログの対象外**であり、
 - 添付のアップロード: ファイルは確認がすべて済んでから**非公開で**作り、請求の行の添付の列（請求の保存前は操作記録だけ）を 1 回で書き、鍵を手放して書けた後に「リンクを知っている全員が見られる」にする。書く前に止まった・一括書き込みが拒否されたときはファイルをゴミ箱へ移す。結果が不明なときはファイルを消さず、操作ID とファイルID だけを要確認通知で知らせる。同じ操作ID の 2 回目は新しく作らず、記録したファイルを返して公開の設定を確かめ直す
 - 添付の削除: この請求の添付一覧にあるファイルだけを対象にし（今どおり）、行から外して書けた後・鍵の外でゴミ箱へ移す（以前は書く前に移していた）
 - 画面は通信が失敗したときだけ `getOperationResult` で照会する（会員は同じ会員のセッションで）。アップロードを照会で戻したときは記録にファイル名・URL が無いので、選んだファイルの名前で表示し、リンクは一覧を読み直すまで開けない
+
+### 15.8 適用済みの action（会員・職員の管理と会員本人の退会の取消・2026-12-20・`docs/340` §11）
+
+8 本とも **`operationId` 必須**。応答 `data` は結果の要約に `operationId`・`alreadyApplied` を足したもの。同じ操作ID の 2 回目（`alreadyApplied: true`）は書かず、キャッシュの消去・監査ログ・Chat も出さない。別の操作ID で処理済みの対象に送ると、今までどおりの文面で断る（「既に退会済みです」など）。
+
+| action（境界） | 結果の要約（`結果JSON`） | 応答 `data` に足すもの |
+|---|---|---|
+| `updateMember`（admin） | `{ updated: true, memberId }` | 監査ログを書けなかったら `auditLogFailed: true` |
+| `updateStaff`（admin） | `{ updated: true, staffId, memberId, status, role }`（`status`・`role` は保存後の職員状態コード・職員権限コード） | — |
+| `updatePersonsBatch`（admin） | `{ updatedCount }`（**以前の配列から変えた**。画面は読んでいない） | 監査ログを書けなかったら `auditLogFailed: true` |
+| `removeStaffFromOffice`（admin） | `{ removed: true, memberId, staffId, withdrawnDate }` | — |
+| `withdrawMember`（admin） | `{ withdrawn: true, memberId, withdrawnDate }` | — |
+| `scheduleWithdrawMember`（admin） | `{ scheduled: true, memberId, withdrawnDate }` | — |
+| `cancelScheduledWithdraw`（admin） | `{ cancelled: true, memberId }` | — |
+| `cancelWithdrawalSelf`（member） | `{ canceled: true, memberId }` | — |
+
+- 結果の要約に氏名・メールアドレス・介護支援専門員番号・ログインID を入れない（ID・状態コード・日付・件数だけ）
+- `updateMember`: 会員の行（`saveMemberCore_` と同じ検証・同じ値の差分セル）と、職員を送ったときは事業所会員の職員の行（`syncBusinessStaffRows_` と同じ値。既存の行は差分セル・新しい職員は行の追加・送られなかった職員は除籍の印）と、操作記録を 1 回の一括書き込みで書く。同じ職員ID が 2 回入った保存は何も書かずに断る（以前は後の値が勝った）。監査ログ（会員状態・入会日・退会日・退会処理日・ステータスメモの変わった項目）と Chat の確定通知は鍵を手放して書けた後
+- `updateStaff`: 本人の職員の行（同じ検証・同じ値の差分セル）、代表者にしたときは同じ事業所の旧代表者の職員権限コード `ADMIN`、職員状態を `LEFT` にしたときはその職員の認証アカウントの停止と現職の役員の退任日（`T_役員`）、在籍に戻したときは認証アカウントの復旧、操作記録を 1 回の一括書き込みで書く。確認（在籍職員が自分のみの代表者の降格・除籍など）に落ちたら何も書かない（以前は旧代表者の降格を先に書いていた）
+- `updatePersonsBatch`: 全員分（最大 100 件）の会員の行・職員の行と、退会（会員）・退職（職員）にした人の認証アカウントの停止、操作記録を 1 回の一括書き込みで書く。1 人でも確認に落ちたら何も書かずに「N 件目を保存できませんでした: …（どの行も保存していません）」で断る（以前は「それより前の N 件は保存済みです」）。同じ人が 2 回入った保存も断る
+- `withdrawMember`: 会員の行（会員状態 `WITHDRAWN`・退会日・削除フラグ（`midYearWithdrawal`）・更新日時の差分セル）とその会員の認証アカウント全部の停止を 1 回で書く。`scheduleWithdrawMember`・`cancelScheduledWithdraw` は会員の行（会員状態・退会日・更新日時）だけ
+- `cancelWithdrawalSelf`: パスワードの再確認は鍵の前（今までどおり）。会員が退会予定か・事業所会員は代表者かを鍵の中で確かめ、会員の行（会員状態 `ACTIVE`・退会日を空・更新日時）と操作記録を 1 回で書く
+- 画面は通信が失敗したときだけ `getOperationResult` で照会する（会員は同じ会員のセッションで）。送り直しには同じ操作ID を使う（内容か対象が同じ間）
+
+操作ID を当てない action（`docs/340` §11.3・§11.4）:
+
+| action | 扱い |
+|---|---|
+| `executeDeleteMember`（admin） | 操作ID を使わない（行の移動と別のスプレッドシートの削除を含み、1 回の一括書き込みにできない。2 回目は対象が無く書く前に断る）。応答は今どおり |
+| `adminResetMemberPassword`（admin） | 操作ID を使わない（結果の新しいパスワードを記録できない）。鍵の中で認証アカウントの行の差分セルを 1 回の一括書き込みで書く（記録なし）。応答は今どおり `{ loginId, newPassword, resetAt }`（平文は応答だけ） |
+| `adminUnlockMemberAccount`・`adminIssueMemberCredential`（admin） | 操作ID を使わない（上書き／鍵の中の 1 人 1 件の確認で 2 行にならない）。応答は今どおり。監査ログは鍵の外 |
 
 ### 15.9 適用済みの action（年会費・支払い・役員・組織・2026-12-20・`docs/340` §12）
 
@@ -561,6 +593,35 @@ Webhook URL は **この表・DB・API 応答・ログの対象外**であり、
 - マスタ（`M_組織マスタ`・`M_役職マスタ`・`M_支払い種別マスタ`・`M_業務分類`）: 保存は削除済みのコードを「このコードは削除済みのため使えません。別のコードを指定してください。」で断る。削除は削除済み・無いものを「削除対象の…が見つかりません」で断る。使われていないかの確認は今どおり
 - 書く列が表に無い・同じ ID（同じ会員と年度・同じ支払いID・同じ請求ID・同じ役員ID・同じコード）の行が 2 行あるときは、1 セルも書かずに止め、要確認通知（`ANOMALY`）に出す
 - 画面は通信が失敗したときだけ `getOperationResult` で照会する。操作ID は `api.ts` が内容ごとに持つ（同じ内容の送り直しは同じ操作ID・受け付けられたら新しく）
+
+### 15.10 適用済みの action（研修の登録・メールの送信・メールの書式・2026-12-20・`docs/340` §13）
+
+応答 `data` は今までの形に `operationId`・`alreadyApplied` を足したもの（操作ID を当てた action だけ）。同じ操作ID の 2 回目（`alreadyApplied: true`）は書かず、メールを送らず、キャッシュの消去・Drive の操作もしない。
+
+| action（すべて admin） | `operationId` | 結果の要約（`結果JSON`） | 応答 `data` |
+|---|---|---|---|
+| `saveTraining`（`id` なし＝新規） | **必須** | `{ trainingId, created: true }` | 今どおり（研修の内容と受付の状態）に `operationId`・`alreadyApplied`。2 回目は記録した研修ID で同じ形を返す |
+| `saveTraining`（`id` あり＝変更） | 使わない（1 行の上書き・§15.1 の対象外） | 記録しない | 今どおり |
+| `softDeleteTraining` | **必須** | `{ trainingId, applicantCount, deleted: true, alreadyDeleted? }` | 同じものに `operationId`・`alreadyApplied` |
+| `restoreTraining` | **必須** | `{ trainingId, restored: true, alreadyActive? }` | 同上 |
+| `uploadTrainingFile`・`setupTrainingFileFolder` | 使わない（DB に書かない・§15.5 の LINE と同じ） | — | 今どおり |
+| `regenerateThumbnailForTraining` | 使わない（1 行の上書き） | — | 今どおり。書けたか確かめられなかったときは `thumbnailGenerationStatus: 'failed'`・`reason: 'write_unknown'` |
+| `generateTrainingEmail` | 使わない（DB に書かない） | — | 今どおり |
+| `sendTrainingMail` | **必須** | 送る前: `{ status: 'SENDING', total, trainingId, notFound }`。送り終えたら `{ status: 'DONE' \| 'PARTIAL', total, sent, suppressed, failed, unsent, trainingId, notFound }`（件数だけ。**宛先・氏名・件名・本文を入れない**） | `{ sent, suppressed, suppressedReason, notFound, errors, unsent, unsentNames, retryKeys, status, operationId, alreadyApplied, resultRecordFailed? }`。`retryKeys` は申込ID |
+| `sendBulkMemberMail` | **必須** | 同上（`trainingId`・`notFound` の代わりに `excluded`。送り終えたら `deliveryMode` も） | 今どおり（`sent`・`total`・`errors`・`autoAttachMissed`・`logId`・`deliveryMode`・`suppressedCount`・`excludedCount`）に `unsent`・`unsentNames`・`retryKeys`（宛先キー）・`status`・`operationId`・`alreadyApplied`・`resultRecordFailed?`。`logId` は操作ID と同じ |
+| `sendTrainingReminder` | `dryRun: false` のときだけ**必須**（下見は読むだけ） | `sendTrainingMail` と同じ形（`notFound` なし） | 今どおりに `failedCount`・`errors`・`status`・`unsent`・`operationId`・`alreadyApplied`・`resultRecordFailed?`（1 通の失敗で止めず、残りを送る） |
+| `saveMailTemplate`・`saveCredentialEmailTemplate`（`id` なし＝新規） | **必須** | `{ id, created: true, savedAt }`（件名・本文を入れない） | 今どおり（書式の内容）に `operationId`・`alreadyApplied` |
+| 同（`id` あり＝変更） | 使わない（1 行の上書き） | 記録しない | 今どおり |
+| `deleteMailTemplate`・`deleteCredentialEmailTemplate` | **必須** | `{ deletedId }` | 同じものに `operationId`・`alreadyApplied` |
+| `saveBulkMailTemplate`（`id` なし＝新規） | **必須** | `{ id, created: true, savedAt }` | 今どおり（`{ id, name, subject, body, savedAt }`）に `operationId`・`alreadyApplied` |
+| 同（`id` あり＝変更） | 使わない（同じ id の上書き） | 記録しない | 今どおり |
+| `deleteBulkMailTemplate` | **必須** | `{ deletedId }` | 同じものに `operationId`・`alreadyApplied` |
+
+- メールの送信: 送る前の記録（`SENDING`）を鍵の中で書き、メールは鍵の外で送る。処理の開始から 4 分 30 秒を過ぎたら残りを送らず（`unsent`・`status: 'PARTIAL'`）、記録を件数で書き直す。照会（`getOperationResult`）で `status: 'SENDING'` が返ったら、送信の途中で結果が分からなくなった印で、同じ内容を送り直さない
+- 研修の表は、`研修ID`・`研修名`・`開催日`・`研修状態コード`・`削除フラグ`・`更新日時` の列が無い・同じ研修ID が 2 行あるときは書かずに止め、要確認通知（`ANOMALY`）に出す。`開催日` は日時、`開催終了時刻` は時刻のセルとして書く（以前の `setValues` と同じ型）
+- 研修の変更は差分セルだけを書き、`申込者数` は書かない（公開・会員の申込が同じ間に書いた数を戻さない）
+- 一括メールの書式は `T_システム設定` の `BULK_MAIL_TEMPLATES` の 1 行だけを書く（設定の表の全行を書き戻さない）。書けた後に設定のキャッシュを捨てる
+- 画面は操作ID を当てた action で通信が失敗したときだけ `getOperationResult` で照会する
 
 ### 15.11 適用済みの action（設定・権限・マスタ・名簿の書式・2026-12-20・`docs/340` §14）
 
@@ -592,32 +653,3 @@ Webhook URL は **この表・DB・API 応答・ログの対象外**であり、
 - 応答に入る一覧（`templates`）は、書く計画に使った表から作る（一括書き込みの後に SpreadsheetApp で読み直さない）
 - 監査ログ（`T_監査ログ`）を書くのはロールの 4 種の操作と CSV の出力だけ。ロールは書けた後・鍵の外で 1 回にまとめて書き、失敗しても保存は取り消さない（TRD §3.3 W2 の例外）。**管理者権限の変更の監査ログは未（operator の判断待ち・`docs/340` §14.4）**
 - 画面は通信が失敗したときだけ `getOperationResult` で照会する。照会で戻ったとき記録に一覧が無い action（定型文・書式の複製）は、画面の部品（`api.ts`）が一覧を読み直して返す
-
-### 15.10 適用済みの action（研修の登録・メールの送信・メールの書式・2026-12-20・`docs/340` §13）
-
-応答 `data` は今までの形に `operationId`・`alreadyApplied` を足したもの（操作ID を当てた action だけ）。同じ操作ID の 2 回目（`alreadyApplied: true`）は書かず、メールを送らず、キャッシュの消去・Drive の操作もしない。
-
-| action（すべて admin） | `operationId` | 結果の要約（`結果JSON`） | 応答 `data` |
-|---|---|---|---|
-| `saveTraining`（`id` なし＝新規） | **必須** | `{ trainingId, created: true }` | 今どおり（研修の内容と受付の状態）に `operationId`・`alreadyApplied`。2 回目は記録した研修ID で同じ形を返す |
-| `saveTraining`（`id` あり＝変更） | 使わない（1 行の上書き・§15.1 の対象外） | 記録しない | 今どおり |
-| `softDeleteTraining` | **必須** | `{ trainingId, applicantCount, deleted: true, alreadyDeleted? }` | 同じものに `operationId`・`alreadyApplied` |
-| `restoreTraining` | **必須** | `{ trainingId, restored: true, alreadyActive? }` | 同上 |
-| `uploadTrainingFile`・`setupTrainingFileFolder` | 使わない（DB に書かない・§15.5 の LINE と同じ） | — | 今どおり |
-| `regenerateThumbnailForTraining` | 使わない（1 行の上書き） | — | 今どおり。書けたか確かめられなかったときは `thumbnailGenerationStatus: 'failed'`・`reason: 'write_unknown'` |
-| `generateTrainingEmail` | 使わない（DB に書かない） | — | 今どおり |
-| `sendTrainingMail` | **必須** | 送る前: `{ status: 'SENDING', total, trainingId, notFound }`。送り終えたら `{ status: 'DONE' \| 'PARTIAL', total, sent, suppressed, failed, unsent, trainingId, notFound }`（件数だけ。**宛先・氏名・件名・本文を入れない**） | `{ sent, suppressed, suppressedReason, notFound, errors, unsent, unsentNames, retryKeys, status, operationId, alreadyApplied, resultRecordFailed? }`。`retryKeys` は申込ID |
-| `sendBulkMemberMail` | **必須** | 同上（`trainingId`・`notFound` の代わりに `excluded`。送り終えたら `deliveryMode` も） | 今どおり（`sent`・`total`・`errors`・`autoAttachMissed`・`logId`・`deliveryMode`・`suppressedCount`・`excludedCount`）に `unsent`・`unsentNames`・`retryKeys`（宛先キー）・`status`・`operationId`・`alreadyApplied`・`resultRecordFailed?`。`logId` は操作ID と同じ |
-| `sendTrainingReminder` | `dryRun: false` のときだけ**必須**（下見は読むだけ） | `sendTrainingMail` と同じ形（`notFound` なし） | 今どおりに `failedCount`・`errors`・`status`・`unsent`・`operationId`・`alreadyApplied`・`resultRecordFailed?`（1 通の失敗で止めず、残りを送る） |
-| `saveMailTemplate`・`saveCredentialEmailTemplate`（`id` なし＝新規） | **必須** | `{ id, created: true, savedAt }`（件名・本文を入れない） | 今どおり（書式の内容）に `operationId`・`alreadyApplied` |
-| 同（`id` あり＝変更） | 使わない（1 行の上書き） | 記録しない | 今どおり |
-| `deleteMailTemplate`・`deleteCredentialEmailTemplate` | **必須** | `{ deletedId }` | 同じものに `operationId`・`alreadyApplied` |
-| `saveBulkMailTemplate`（`id` なし＝新規） | **必須** | `{ id, created: true, savedAt }` | 今どおり（`{ id, name, subject, body, savedAt }`）に `operationId`・`alreadyApplied` |
-| 同（`id` あり＝変更） | 使わない（同じ id の上書き） | 記録しない | 今どおり |
-| `deleteBulkMailTemplate` | **必須** | `{ deletedId }` | 同じものに `operationId`・`alreadyApplied` |
-
-- メールの送信: 送る前の記録（`SENDING`）を鍵の中で書き、メールは鍵の外で送る。処理の開始から 4 分 30 秒を過ぎたら残りを送らず（`unsent`・`status: 'PARTIAL'`）、記録を件数で書き直す。照会（`getOperationResult`）で `status: 'SENDING'` が返ったら、送信の途中で結果が分からなくなった印で、同じ内容を送り直さない
-- 研修の表は、`研修ID`・`研修名`・`開催日`・`研修状態コード`・`削除フラグ`・`更新日時` の列が無い・同じ研修ID が 2 行あるときは書かずに止め、要確認通知（`ANOMALY`）に出す。`開催日` は日時、`開催終了時刻` は時刻のセルとして書く（以前の `setValues` と同じ型）
-- 研修の変更は差分セルだけを書き、`申込者数` は書かない（公開・会員の申込が同じ間に書いた数を戻さない）
-- 一括メールの書式は `T_システム設定` の `BULK_MAIL_TEMPLATES` の 1 行だけを書く（設定の表の全行を書き戻さない）。書けた後に設定のキャッシュを捨てる
-- 画面は操作ID を当てた action で通信が失敗したときだけ `getOperationResult` で照会する
