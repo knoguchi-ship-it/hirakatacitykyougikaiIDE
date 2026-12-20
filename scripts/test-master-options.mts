@@ -164,13 +164,23 @@ test('★マスタのシートを書き換える関数は、必ず選択肢の�
     const body = gas.slice(st, i + 1 < starts.length ? starts[i + 1][1] : gas.length);
     const vars = [...body.matchAll(/var\s+(\w+)\s*=\s*\w+\.getSheetByName\(\s*'(M_[^']+)'\s*\)/g)].map((x) => x[1]);
     const writes = vars.some((v) => new RegExp(`\\b${v}\\.(?:getRange\\([^;]*?\\)\\.)?(?:setValues|setValue|appendRow|deleteRow|deleteRows|clear|clearContents)\\(`).test(body))
-      || /appendRowsByHeaders_\(\s*\w+\s*,\s*'M_/.test(body);
+      || /appendRowsByHeaders_\(\s*\w+\s*,\s*'M_/.test(body)
+      // 2026-12-20（docs/340 §12・§14）: 一括書き込みで M_ の表に書く（表名を直に渡す・書く計画のために M_ の表を読む）
+      || /\btx\w*_\(\s*tx\s*,\s*'M_/.test(body)
+      || /readSettingsTableForTx_\(\s*tx\s*,\s*'M_/.test(body)
+      // 役員まわりのマスタは共通の部品（saveOfficerMasterRow_・deleteOfficerMasterRow_）に表名を渡して書く。部品は下で別に確かめる
+      || /\b(?:saveOfficerMasterRow_|deleteOfficerMasterRow_)\([^)]*'M_/.test(body);
     if (!writes) return;
     writers.push(name);
-    if (!/invalidateMasterOptionsCache_\(\)/.test(body)) missing.push(name);
+    const viaOfficerHelper = /\b(?:saveOfficerMasterRow_|deleteOfficerMasterRow_)\(/.test(body);
+    if (!viaOfficerHelper && !/invalidateMasterOptionsCache_\(\)/.test(body)) missing.push(name);
   });
   assert.ok(writers.length >= 10, `書き換える関数を見つけられていない（${writers.length} 件）`);
   assert.deepEqual(missing, [], 'キャッシュを捨てていない（画面に古い選択肢が残る）');
+  // 表名を受け取って M_ の表に書く共通の部品は、部品の中で必ず捨てる
+  for (const helper of ['saveOfficerMasterRow_', 'deleteOfficerMasterRow_']) {
+    assert.match(extractFunction(helper), /invalidateMasterOptionsCache_\(\)/, `${helper} がキャッシュを捨てていない`);
+  }
   assert.match(extractFunction('initializeSchema_'), /post\('invalidateMasterOptionsCache_'/, 'スキーマ整備（初期値の投入）の後に捨てていない');
 });
 
