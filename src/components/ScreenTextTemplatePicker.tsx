@@ -5,6 +5,7 @@
 // どちらも削除できない。使用中の定型文を直すと、「設定を保存」を待たずに公開ポータルへ出る（operator 決定 2026-10-26・その旨を画面に出す）。
 import React, { useState } from 'react';
 import { api } from '../services/api';
+import { useRetainedOperationIds, useSubmitGuard } from '../shared/useSubmitGuard';
 import type { ScreenTextTemplate, ScreenTextTemplatePurpose } from '../types';
 
 type Props = {
@@ -25,39 +26,52 @@ const ScreenTextTemplatePicker: React.FC<Props> = ({ id, purpose, label, templat
   const selected = own.find((t) => t.id === selectedId) || null;
   const [editorOpen, setEditorOpen] = useState(false);
   const [draft, setDraft] = useState<Draft | null>(null);
-  const [busy, setBusy] = useState<string | null>(null);
+  // 2026-12-20 docs/340 §14: 送信中は同期の印で止め（W4）、新規と削除は操作ID をつけて送る（送り直しは同じ操作ID・W3）
+  const { busy: sending, run } = useSubmitGuard();
+  const opIds = useRetainedOperationIds();
+  const [busyTarget, setBusyTarget] = useState<string | null>(null);
+  const busy = sending ? busyTarget || 'save' : null;
   const [error, setError] = useState('');
 
-  const save = async () => {
+  const save = () => {
     if (!draft || busy) return;
     if (!draft.name.trim()) { setError('定型文の名前を入力してください。'); return; }
     if (!draft.body.trim()) { setError('定型文の本文が空です。空の定型文は保存できません。'); return; }
-    setBusy('save');
-    setError('');
-    try {
-      const result = await api.saveScreenTextTemplate({ id: draft.id, purpose, name: draft.name, body: draft.body });
-      onTemplatesChange(result.templates);
-      setDraft(null);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setBusy(null);
-    }
+    const current = draft;
+    void run(async () => {
+      setBusyTarget('save');
+      setError('');
+      try {
+        const result = await api.saveScreenTextTemplate({ id: current.id, purpose, name: current.name, body: current.body,
+          operationId: current.id ? undefined : opIds.idFor('create') });
+        if (!current.id) opIds.done('create');
+        onTemplatesChange(result.templates);
+        setDraft(null);
+      } catch (e) {
+        setError(e instanceof Error ? e.message : String(e));
+      } finally {
+        setBusyTarget(null);
+      }
+    });
   };
 
-  const remove = async (template: ScreenTextTemplate) => {
+  const remove = (template: ScreenTextTemplate) => {
     if (busy) return;
     if (!window.confirm(`定型文「${template.name}」を削除します。よろしいですか？`)) return;
-    setBusy(template.id);
-    setError('');
-    try {
-      const result = await api.deleteScreenTextTemplate(template.id);
-      onTemplatesChange(result.templates);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setBusy(null);
-    }
+    const key = `delete:${template.id}`;
+    void run(async () => {
+      setBusyTarget(template.id);
+      setError('');
+      try {
+        const result = await api.deleteScreenTextTemplate(template.id, opIds.idFor(key));
+        opIds.done(key);
+        onTemplatesChange(result.templates);
+      } catch (e) {
+        setError(e instanceof Error ? e.message : String(e));
+      } finally {
+        setBusyTarget(null);
+      }
+    });
   };
 
   return (
@@ -67,6 +81,7 @@ const ScreenTextTemplatePicker: React.FC<Props> = ({ id, purpose, label, templat
         id={id}
         value={selected ? selected.id : ''}
         onChange={(e) => onSelect(e.target.value)}
+        disabled={!!busy}
         className="w-full rounded border border-slate-300 px-3 py-2 text-sm"
       >
         {!selected && <option value="">（定型文を選んでください）</option>}
@@ -82,6 +97,7 @@ const ScreenTextTemplatePicker: React.FC<Props> = ({ id, purpose, label, templat
       <button
         type="button"
         onClick={() => { setEditorOpen((v) => !v); setDraft(null); setError(''); }}
+        disabled={!!busy}
         aria-expanded={editorOpen}
         className="min-h-[44px] text-xs font-medium text-primary-700 underline"
       >
@@ -105,7 +121,7 @@ const ScreenTextTemplatePicker: React.FC<Props> = ({ id, purpose, label, templat
                     <span className="flex gap-2">
                       <button type="button" disabled={!!busy} onClick={() => { setDraft({ id: t.id, name: t.name, body: t.body }); setError(''); }}
                         className="min-h-[44px] rounded border border-slate-300 px-3 text-xs text-slate-700 hover:bg-slate-50 disabled:opacity-50">編集</button>
-                      <button type="button" disabled={!!busy || live || pending || last} onClick={() => { void remove(t); }}
+                      <button type="button" disabled={!!busy || live || pending || last} onClick={() => remove(t)}
                         title={live ? '使用中の定型文は削除できません。先に別の定型文を選んで保存してください。'
                           : pending ? '選択中の定型文は削除できません。別の定型文を選んでください。'
                           : last ? 'この用途の最後の 1 件は削除できません。' : undefined}
@@ -131,13 +147,13 @@ const ScreenTextTemplatePicker: React.FC<Props> = ({ id, purpose, label, templat
                 </p>
               )}
               <label htmlFor={`${id}-draft-name`} className="block text-xs font-medium text-slate-600">名前</label>
-              <input id={`${id}-draft-name`} value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })}
+              <input id={`${id}-draft-name`} value={draft.name} disabled={!!busy} onChange={(e) => setDraft({ ...draft, name: e.target.value })}
                 className="w-full rounded border border-slate-300 px-3 py-2 text-sm" maxLength={100} />
               <label htmlFor={`${id}-draft-body`} className="block text-xs font-medium text-slate-600">本文</label>
-              <textarea id={`${id}-draft-body`} value={draft.body} onChange={(e) => setDraft({ ...draft, body: e.target.value })}
+              <textarea id={`${id}-draft-body`} value={draft.body} disabled={!!busy} onChange={(e) => setDraft({ ...draft, body: e.target.value })}
                 rows={4} className="w-full resize-y rounded border border-slate-300 px-3 py-2 text-sm" maxLength={2000} />
               <div className="flex gap-2">
-                <button type="button" disabled={!!busy} onClick={() => { void save(); }}
+                <button type="button" disabled={!!busy} onClick={save}
                   className="min-h-[44px] rounded bg-primary-600 px-4 text-sm font-medium text-white hover:bg-primary-700 disabled:opacity-50">
                   {busy === 'save' ? '保存中…' : '定型文を保存'}
                 </button>

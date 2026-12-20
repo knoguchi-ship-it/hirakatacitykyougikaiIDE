@@ -102,32 +102,6 @@ function load(db: ReturnType<typeof fakeDb>, events: string[] = []) {
   return new Function(body)({ db, rowsOf, settingsOf, seq: 0, events }) as Record<string, any>;
 }
 
-// 設定の保存（updateSystemSettings_）そのものを動かす。書き込みはすべて events に記録する
-function loadSettingsSave(db: ReturnType<typeof fakeDb>) {
-  const events: string[] = [];
-  const stubs = `
-  var MASTER_ONLY_SETTING_KEYS = [];
-  function convertSettingKeyToCamel_(k) { return k; }
-  function validateAnnualFeeTransferAccount_() { return {}; }
-  function initializeSchema_() {}
-  function getSystemSettingValue_() { return ''; }
-  var DB_SCHEMA_VERSION = 'test';
-  var DEFAULT_BUSINESS_STAFF_LIMIT_KEY = 'DEFAULT_BUSINESS_STAFF_LIMIT';
-  var TRAINING_HISTORY_LOOKBACK_MONTHS_KEY = 'TRAINING_HISTORY_LOOKBACK_MONTHS';
-  var CHAT_MEMBERSHIP_REQUEST_DEFAULT_BODY = '', CHAT_MEMBERSHIP_FINAL_DEFAULT_BODY = '', CHAT_MEMBERSHIP_ANOMALY_DEFAULT_BODY = '';
-  function setMemberTypeAnnualFeeAmounts_(ss, fees) { deps.events.push('fees:' + JSON.stringify(fees)); }
-  var PropertiesService = { getScriptProperties: function() { return { setProperty: function(k) { deps.events.push('prop:' + k); } }; } };
-  function getSystemSettings_() { return { defaultBusinessStaffLimit: 10, trainingHistoryLookbackMonths: 18, annualFeePaymentGuidance: '', annualFeeTransferAccount: {} }; }
-  var realUpsert = batchUpsertSystemSettings_;
-  batchUpsertSystemSettings_ = function(ss, updates) { deps.events.push('upsert:' + updates.length); realUpsert(ss, updates); };
-`;
-  const fns = [...FNS, 'normalizeAnnualFeeAmount_', 'requireConfiguredMailText_', 'hasOwnSettingField_', 'updateSystemSettings_'];
-  const body = ENV + VARS.map((v) => block(admin, `var ${v} = `) + ';').join('\n') + '\n'
-    + fns.map((n) => block(admin, `function ${n}(`)).join('\n') + stubs
-    + '\nreturn { updateSystemSettings_: updateSystemSettings_ };';
-  const g = new Function(body)({ db, rowsOf, settingsOf, seq: 0, events }) as Record<string, any>;
-  return { g, events };
-}
 const filledTexts = (over: Record<string, string> = {}) => {
   const g = load(fakeDb({}));
   return { ...Object.fromEntries(g.PUBLIC_PORTAL_REQUIRED_TEXTS_.map((item: any) => [item.requestKey, `文言 ${item.key}`])), ...over };
@@ -209,35 +183,8 @@ test('読むとき: 選んだ定型文の本文。見つからない・別の用
 });
 
 // ── 3. サーバーが止めること ─────────────────────────────────
-test('保存: 名前・本文が空（空白だけ）・用途が無い・用途を変える、は止める', () => {
-  const db = fakeDb({}, [tpl('STT-A', 'COMPLETION_GUIDANCE_SENT', 'A', '本文A')]);
-  const g = load(db);
-  assert.throws(() => g.saveScreenTextTemplate_({ purpose: 'COMPLETION_GUIDANCE_SENT', name: '', body: 'x' }), /名前/);
-  assert.throws(() => g.saveScreenTextTemplate_({ purpose: 'COMPLETION_GUIDANCE_SENT', name: 'n', body: ' \n ' }), /空の定型文は保存できません/);
-  assert.throws(() => g.saveScreenTextTemplate_({ purpose: 'NOPE', name: 'n', body: 'x' }), /用途が正しくありません/);
-  assert.throws(() => g.saveScreenTextTemplate_({ id: 'STT-A', purpose: 'COMPLETION_LOGIN_INFO_SENT', name: 'n', body: 'x' }), /用途は変えられません/);
-  const created = g.saveScreenTextTemplate_({ purpose: 'COMPLETION_GUIDANCE_SENT', name: '新しい', body: '新しい本文' });
-  assert.equal(created.templates.length, 2);
-  const updated = g.saveScreenTextTemplate_({ id: 'STT-A', purpose: 'COMPLETION_GUIDANCE_SENT', name: 'A2', body: '本文A2' });
-  assert.equal(updated.templates.find((t: any) => t.id === 'STT-A').body, '本文A2');
-});
-
-test('削除: 選ばれている定型文・その用途の最後の 1 件は止める（書き込む前に）', () => {
-  const db = fakeDb({ [KEY.GS]: 'STT-A' }, [
-    tpl('STT-A', 'COMPLETION_GUIDANCE_SENT', 'A', '本文A'),
-    tpl('STT-B', 'COMPLETION_GUIDANCE_SENT', 'B', '本文B'),
-    tpl('STT-L', 'COMPLETION_LOGIN_INFO_SENT', 'L', '本文L'),
-  ]);
-  const g = load(db);
-  const snapshot = JSON.stringify(db.tables);
-  assert.throws(() => g.deleteScreenTextTemplate_({ id: 'STT-A' }), /使われています/);
-  assert.throws(() => g.deleteScreenTextTemplate_({ id: 'STT-L' }), /最後の 1 件/);
-  assert.equal(JSON.stringify(db.tables), snapshot, '止めたときは何も書かない');
-  const r = g.deleteScreenTextTemplate_({ id: 'STT-B' });
-  assert.deepEqual(r.templates.map((t: any) => t.id).sort(), ['STT-A', 'STT-L']);
-  assert.throws(() => g.deleteScreenTextTemplate_({ id: 'STT-B' }), /見つかりません/, '削除済みはもう消せない');
-});
-
+// 2026-12-20 docs/340 §14: 定型文の保存・削除と設定の保存の確かめ・書き方（鍵の中の 1 回の一括書き込み）は、
+// 本物の書き込みの部品で動かす test:settings-masters-write（scripts/test-settings-masters-write.mts）へ移した。
 test('設定の保存: 空・存在しない・削除済み・別の用途の ID は選べない', () => {
   const db = fakeDb({}, [
     tpl('STT-A', 'COMPLETION_GUIDANCE_SENT', 'A', '本文A'),
@@ -283,71 +230,6 @@ test('見出し・説明・ボタン名は空欄で保存できない（空欄�
     assert.ok(hint, `管理画面: ${state} に空欄の指摘が無い`);
     assert.equal(hint![1].includes('チェックを外して'), item.toggle, `管理画面: ${state} の案内が切り替えの有無と合わない`);
   }
-});
-
-test('設定の保存: 確かめ終えてから書く（見出しが空なら、年会費・フォルダ・設定のどれも書かない）', () => {
-  const db = fakeDb({}, [tpl('STT-A', 'COMPLETION_GUIDANCE_SENT', 'A', '本文A')]);
-  const before = JSON.stringify(db.tables);
-  const { g, events } = loadSettingsSave(db);
-  const base = { defaultBusinessStaffLimit: 10, trainingHistoryLookbackMonths: 18, memberTypeAnnualFees: { INDIVIDUAL: 3000 },
-    trainingFileFolderId: 'F1', claimAttachmentFolderId: 'F2' };
-  assert.throws(
-    () => g.updateSystemSettings_({ ...base, ...filledTexts(), credentialEmailSubject: '   ' }, 'MASTER'),
-    /空欄/,
-  );
-  assert.deepEqual(events, [], 'メール件名が空欄なら、設定の書込みを始めない');
-  assert.throws(() => g.updateSystemSettings_({ ...base, ...filledTexts({ publicPortalHeroTitle: '' }) }, 'MASTER'), /「トップの見出し」/);
-  assert.deepEqual(events, [], '止めたときは何も書かない（以前は年会費とフォルダだけ書いていた）');
-  assert.throws(() => g.updateSystemSettings_({ ...base, memberTypeAnnualFees: { INDIVIDUAL: -1 } }, 'MASTER'), /年会費/);
-  assert.deepEqual(events, [], '年会費の値が正しくないときも、ほかを書く前に止める');
-  // 定型文の選択はロックの中で確かめる。止めたら書かずにロックを放す
-  assert.throws(() => g.updateSystemSettings_({ ...base, publicPortalCompletionGuidanceTemplateIdWhenCredentialSent: 'STT-GONE' }, 'MASTER'), /見つかりません/);
-  assert.deepEqual(events, ['lock', 'unlock']);
-  assert.equal(JSON.stringify(db.tables), before);
-
-  events.length = 0;
-  assert.equal(g.updateSystemSettings_({ ...base, ...filledTexts(), publicPortalCompletionGuidanceTemplateIdWhenCredentialSent: 'STT-A' }, 'MASTER').defaultBusinessStaffLimit, 10);
-  assert.deepEqual(events.map((e) => e.replace(/:.*$/, '')), ['lock', 'fees', 'upsert', 'prop', 'prop', 'prop', 'prop', 'unlock'], '書くのはロックの中だけ');
-  assert.ok(events.includes('prop:TRAINING_FILE_FOLDER_ID') && events.includes('prop:CLAIM_ATTACHMENT_FOLDER_ID'));
-  const st = settingsOf(db);
-  assert.equal(st.PUBLIC_PORTAL_COMPLETION_GUIDANCE_TEMPLATE_ID_WHEN_CREDENTIAL_SENT, 'STT-A');
-  assert.equal(st.PUBLIC_PORTAL_HERO_TITLE, '文言 PUBLIC_PORTAL_HERO_TITLE');
-});
-
-test('設定の保存: 差分だけを検証・保存し、dryRun はシートも Script Properties も書き換えない', () => {
-  const db = fakeDb({}, [tpl('STT-A', 'COMPLETION_GUIDANCE_SENT', 'A', '本文A')]);
-  const { g, events } = loadSettingsSave(db);
-  const before = JSON.stringify(db.tables);
-  const plan = g.updateSystemSettings_({ __dryRun: true, publicPortalHeroTitle: '差分検証' }, 'MASTER');
-  assert.deepEqual(plan, { plannedSettingCount: 1, plannedMemberFeeCodeCount: 0 });
-  assert.deepEqual(events, ['lock', 'unlock']);
-  assert.equal(JSON.stringify(db.tables), before, 'dryRun は設定表を書き換えない');
-
-  events.length = 0;
-  g.updateSystemSettings_({ publicPortalHeroTitle: '差分保存' }, 'MASTER');
-  assert.deepEqual(events.map((e) => e.replace(/:.*$/, '')), ['lock', 'upsert', 'unlock']);
-  const st = settingsOf(db);
-  assert.equal(st.PUBLIC_PORTAL_HERO_TITLE, '差分保存');
-  assert.equal(st.DEFAULT_BUSINESS_STAFF_LIMIT, undefined, '送っていない基本設定を作成・上書きしない');
-});
-
-test('定型文: 同じ用途に同じ名前は付けられない・保存と削除はロックの中で行い、止めてもロックを放す', () => {
-  const events: string[] = [];
-  const db = fakeDb({ [KEY.GS]: 'STT-A' }, [
-    tpl('STT-A', 'COMPLETION_GUIDANCE_SENT', '標準', '本文A'),
-    tpl('STT-B', 'COMPLETION_GUIDANCE_SENT', '別案', '本文B'),
-    tpl('STT-L', 'COMPLETION_LOGIN_INFO_SENT', '標準', '本文L'),
-  ]);
-  const g = load(db, events);
-  assert.throws(() => g.saveScreenTextTemplate_({ purpose: 'COMPLETION_GUIDANCE_SENT', name: ' 標準 ', body: 'x' }), /すでにあります/);
-  assert.throws(() => g.saveScreenTextTemplate_({ id: 'STT-B', purpose: 'COMPLETION_GUIDANCE_SENT', name: '標準', body: 'x' }), /すでにあります/);
-  assert.deepEqual(events, ['lock', 'unlock', 'lock', 'unlock'], '止めてもロックを放す');
-  // 自分自身の名前のまま直す・別の用途に同じ名前、は通す
-  g.saveScreenTextTemplate_({ id: 'STT-A', purpose: 'COMPLETION_GUIDANCE_SENT', name: '標準', body: '本文A2' });
-  g.saveScreenTextTemplate_({ purpose: 'COMPLETION_LOGIN_INFO_NOT_SENT', name: '標準', body: '本文N' });
-  events.length = 0;
-  assert.throws(() => g.deleteScreenTextTemplate_({ id: 'STT-A' }), /使われています/);
-  assert.deepEqual(events, ['lock', 'unlock']);
 });
 
 // ── 4. 既定の文面を持たない・補わない ─────────────────────────

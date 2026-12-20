@@ -64,6 +64,7 @@
     "test:intake-self-write": "node --experimental-strip-types --no-warnings --test scripts/test-intake-self-write.mts",
     "test:claims-write": "node --experimental-strip-types --no-warnings --test scripts/test-claims-write.mts",
     "test:fee-officers-write": "node --experimental-strip-types --no-warnings --test scripts/test-fee-officers-write.mts",
+    "test:settings-masters-write": "node --experimental-strip-types --no-warnings --test scripts/test-settings-masters-write.mts",
     "test:feature-inventory": "node --experimental-strip-types --no-warnings --test scripts/test-feature-inventory.mts",
     "test:scheduled-jobs": "node --experimental-strip-types --no-warnings --test scripts/test-scheduled-jobs.mts",
     "test:load-performance": "node --experimental-strip-types --no-warnings --test scripts/test-load-performance.mts",

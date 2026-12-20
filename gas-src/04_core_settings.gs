@@ -749,9 +749,11 @@ function updateSystemSettings_(request, callerPermLevel) {
   // 2026-10-26: ここまでで確かめ終え、書くのはこの下だけ（途中で止まって一部だけ保存されるのを防ぐ）。
   // 定型文の選択は、削除と食い違わないようロックの中で確かめる。
   // 2 人が同時に保存したときは、後から保存した方の内容になる（後勝ち・operator 決定 2026-10-26・docs/313 §4）。
-  var lock = LockService.getScriptLock();
-  lock.waitLock(LOCK_WAIT_TIMEOUT_MS);
-  try {
+  // 2026-12-20 docs/340 §14: 年会費（M_会員種別）と設定（T_システム設定）を 1 回の一括書き込みにした（W2）。
+  // 以前は年会費・設定の全行・足す行ごとに別々に書き、途中で失敗すると年会費だけ変わることがあった。
+  // 1 行ずつの上書きで 2 回書いても同じなので、操作ID は当てない（データ・IF §15.1・§15.11）
+  var settingsTable = null;
+  var outcome = runSettingsWrite_(null, 'updateSystemSettings', false, function(tx) {
     // 2026-10-25 docs/313: 案内文は定型文の ID だけを保存する（存在する・削除済みでない・同じ用途であること）。
     // 旧い本文のキーは書き換えない（前の版へ戻したとき、旧いコードが本文として読む）。
     SCREEN_TEXT_TEMPLATE_PURPOSES_.forEach(function(purpose) {
@@ -761,27 +763,51 @@ function updateSystemSettings_(request, callerPermLevel) {
     });
     if (isDryRun) {
       return {
+        dryRun: true,
         plannedSettingCount: updates.length,
         plannedMemberFeeCodeCount: request.memberTypeAnnualFees == null ? 0 : Object.keys(request.memberTypeAnnualFees).length,
       };
     }
+    var nowIso = new Date().toISOString();
     if (request.memberTypeAnnualFees != null) {
-      setMemberTypeAnnualFeeAmounts_(ss, request.memberTypeAnnualFees);
+      var typeTable = readSettingsTableForTx_(tx, 'M_会員種別');
+      assertSettingsColumns_(ss, typeTable, ['コード', '年会費金額']);
+      var feeMap = request.memberTypeAnnualFees;
+      typeTable.rows.forEach(function(found) {
+        var code = String(found.row['コード'] || '');
+        if (!code || !Object.prototype.hasOwnProperty.call(feeMap, code)) return;
+        txUpdateSettingsRow_(tx, typeTable, found, { '年会費金額': normalizeAnnualFeeAmount_(feeMap[code], code) });
+      });
     }
-    batchUpsertSystemSettings_(ss, updates);
-    var scriptProperties = PropertiesService.getScriptProperties();
-    if (request.trainingFileFolderId != null) {
-      scriptProperties.setProperty('TRAINING_FILE_FOLDER_ID', String(request.trainingFileFolderId || '').trim());
+    if (updates.length) {
+      settingsTable = readSettingsTableForTx_(tx, 'T_システム設定');
+      txUpsertSystemSettings_(ss, tx, settingsTable, updates, nowIso);
     }
-    if (request.claimAttachmentFolderId != null) {
-      scriptProperties.setProperty('CLAIM_ATTACHMENT_FOLDER_ID', String(request.claimAttachmentFolderId || '').trim());
-    }
-    if (hasOwnSettingField_(request, 'defaultBusinessStaffLimit')) scriptProperties.setProperty(DEFAULT_BUSINESS_STAFF_LIMIT_KEY, String(Math.floor(next))); // backward compatibility
-    if (hasOwnSettingField_(request, 'trainingHistoryLookbackMonths')) scriptProperties.setProperty(TRAINING_HISTORY_LOOKBACK_MONTHS_KEY, String(Math.floor(lookback))); // backward compatibility
-  } finally {
-    lock.releaseLock();
+    return { saved: true };
+  });
+  if (outcome.result.dryRun) {
+    return { plannedSettingCount: outcome.result.plannedSettingCount, plannedMemberFeeCodeCount: outcome.result.plannedMemberFeeCodeCount };
   }
-  return getSystemSettings_();
+  // 書けた後・鍵の外: キャッシュの消去と Script Properties（以前は鍵の中で、書いた直後に置いていた）
+  if (request.memberTypeAnnualFees != null) invalidateMasterOptionsCache_();
+  if (updates.length) invalidateSettingsCache_(); // docs/330 §4.2: 書いた後に設定のキャッシュを捨てる
+  var scriptProperties = PropertiesService.getScriptProperties();
+  if (request.trainingFileFolderId != null) {
+    scriptProperties.setProperty('TRAINING_FILE_FOLDER_ID', String(request.trainingFileFolderId || '').trim());
+  }
+  if (request.claimAttachmentFolderId != null) {
+    scriptProperties.setProperty('CLAIM_ATTACHMENT_FOLDER_ID', String(request.claimAttachmentFolderId || '').trim());
+  }
+  if (hasOwnSettingField_(request, 'defaultBusinessStaffLimit')) scriptProperties.setProperty(DEFAULT_BUSINESS_STAFF_LIMIT_KEY, String(Math.floor(next))); // backward compatibility
+  if (hasOwnSettingField_(request, 'trainingHistoryLookbackMonths')) scriptProperties.setProperty(TRAINING_HISTORY_LOOKBACK_MONTHS_KEY, String(Math.floor(lookback))); // backward compatibility
+  // 応答の設定は、書く計画に使った表から作る（一括書き込みの後に SpreadsheetApp で読むと古い内容が返る・W2）
+  if (!settingsTable) return getSystemSettings_();
+  primeSystemSettingsMemo_(ss, settingsTable);
+  try {
+    return getSystemSettings_();
+  } finally {
+    endSystemSettingsMemo_();
+  }
 }
 
 // 2026-12-19 docs/340 段 2（所要時間）: 1 回の要求の中で T_システム設定 を何度も読まないための写し。
@@ -1123,4 +1149,145 @@ function readMemberTypeMaster_(ss) {
 
 function getActiveMemberTypeCodes_(ss) {
   return readMemberTypeMaster_(ss).map(function(t) { return t.code; });
+}
+
+// ── 設定・権限・マスタ・名簿の書式の書き込み（2026-12-20・docs/340 §14・TRD §3.3 W1〜W8・データ・IF §15.11）──────────
+// 鍵の中で「読む → 確かめる → 書く計画 → 1 回の一括書き込み」。書く計画の関数（planFn(tx, ss)）は DB に直接書かない。
+// recorded が真のもの（行を足す・削除・複製）は操作ID 必須で、本体と操作記録を同じ 1 回で書く（runRecordedOperation_）。
+// 偽のもの（1 行の上書き保存・2 回書いても同じ）は記録を付けずに 1 回で書く（commitUnrecordedWrite_）。
+// キャッシュの消去・監査ログ・Script Properties は、ここが返った後（鍵の外）で呼ぶ側が行う（W5）。
+function runSettingsWrite_(payload, actionName, recorded, planFn) {
+  var operationId = recorded ? normalizeOperationId_(payload && payload.operationId) : '';
+  var actorId = recorded ? operationActorOf_(payload) : '';
+  var ss = getOrCreateDatabase_();
+  initializeSchemaIfNeeded_(ss); // 同じ鍵を取るので、鍵より前に呼ぶ
+  var lock = LockService.getScriptLock();
+  lock.waitLock(LOCK_WAIT_TIMEOUT_MS);
+  try {
+    if (recorded) {
+      return runRecordedOperation_({
+        ss: ss, operationId: operationId, actionName: actionName, boundary: APP_SECURITY_BOUNDARY, actorId: actorId,
+      }, function(tx) { return planFn(tx, ss); });
+    }
+    var tx = createSheetWriteTx_(ss);
+    var result = planFn(tx, ss) || {};
+    commitUnrecordedWrite_(tx);
+    return { result: result, alreadyApplied: false, operationId: '' };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+// 応答: 記録つきは結果の要約 + 書けた後の作用の結果 + operationId・alreadyApplied。記録なしは今の応答の形のまま
+function settingsWriteAnswer_(outcome, extra) {
+  var answer = Object.assign({}, outcome.result, extra || {});
+  if (outcome.operationId) {
+    answer.operationId = outcome.operationId;
+    answer.alreadyApplied = outcome.alreadyApplied;
+  }
+  return answer;
+}
+
+// 表を 1 回だけ読む（W8）。見出しを書く計画に渡し、行は { index（見出しの下の 0 始まり）, row（見出し → 値） } で返す。
+// 表が無い・見出しが無いときは確かめられないので止める（W1）
+function readSettingsTableForTx_(tx, tableName) {
+  var sheet = tx.ss.getSheetByName(tableName);
+  if (!sheet) throw new Error('表「' + tableName + '」がありません。管理者に連絡してください（データは変わっていません）。');
+  var lastRow = sheet.getLastRow();
+  var lastCol = sheet.getLastColumn();
+  if (lastCol < 1 || lastRow < 1) throw new Error('表「' + tableName + '」に見出しがありません。管理者に連絡してください（データは変わっていません）。');
+  var values = sheet.getRange(1, 1, lastRow, lastCol).getValues();
+  var headers = values[0].map(function(h) { return String(h == null ? '' : h); });
+  tx.headers[tableName] = headers.slice();
+  var rows = [];
+  for (var r = 1; r < values.length; r += 1) {
+    var obj = {};
+    for (var c = 0; c < headers.length; c += 1) obj[headers[c]] = values[r][c];
+    rows.push({ index: r - 1, row: obj });
+  }
+  return { name: tableName, headers: headers, rows: rows };
+}
+
+// 書く列が表に無ければ 1 セルも書かずに止め、要確認通知に出す（W1・W6）
+function assertSettingsColumns_(ss, table, names) {
+  var missing = [];
+  for (var i = 0; i < names.length; i += 1) if (table.headers.indexOf(names[i]) < 0) missing.push(names[i]);
+  if (!missing.length) return;
+  var message = '表「' + table.name + '」に列「' + missing.join('」「') + '」がありません。';
+  notifyMembershipChatSafely_(ss, 'ANOMALY', { '手続種別': '設定・権限・マスタの保存', '異常内容': message + ' 管理者がデータ構造を確認してください。' });
+  throw new Error(message + ' 管理者に連絡してください（データは変わっていません）。');
+}
+
+// 読んだ行の列を変える計画を積む（差分セルだけ）。表に無い列は書かない（必須の列は assertSettingsColumns_ で確かめる）。
+// 読んだ行（found.row）も書いた後の内容に合わせる（応答を書いた後に読み直さずに作るため・W2）
+function txUpdateSettingsRow_(tx, table, found, changes) {
+  var orig = table.headers.map(function(h) { return found.row[h] === undefined ? '' : found.row[h]; });
+  var next = orig.slice();
+  Object.keys(changes).forEach(function(key) {
+    var c = table.headers.indexOf(key);
+    if (c >= 0) { next[c] = changes[key]; found.row[key] = changes[key]; }
+  });
+  txUpdateRow_(tx, table.name, found.index + 2, orig, next);
+}
+
+// 行を足す計画を積み、読んだ表にも足す（応答を読み直さずに作るため）
+function txAppendSettingsRow_(tx, table, obj) {
+  txAppend_(tx, table.name, obj);
+  table.rows.push({ index: -1, row: obj });
+}
+
+// 設定（T_システム設定）の書く計画。キーの行があれば値・説明・更新日時を書き（同じキーが何行もあれば最後の行・batchUpsertSystemSettings_ と同じ）、
+// 無ければ行を足す。同じ要求の中で同じキーが 2 回来たら後のものにする（行を 2 つ足さない）
+function txUpsertSystemSettings_(ss, tx, table, updates, nowIso) {
+  if (!updates || !updates.length) return 0;
+  assertSettingsColumns_(ss, table, ['設定キー', '設定値']);
+  var byKey = {};
+  table.rows.forEach(function(found) {
+    var k = String(found.row['設定キー'] || '');
+    if (k) byKey[k] = found;
+  });
+  var appended = {};
+  var pending = {};
+  updates.forEach(function(u) { pending[u.key] = u; });
+  Object.keys(pending).forEach(function(key) {
+    var u = pending[key];
+    if (byKey[key] && byKey[key].index >= 0) {
+      txUpdateSettingsRow_(tx, table, byKey[key], { '設定値': u.value, '説明': u.description || '', '更新日時': nowIso });
+    } else if (!appended[key]) {
+      appended[key] = true;
+      txAppendSettingsRow_(tx, table, { '設定キー': key, '設定値': u.value, '説明': u.description || '', '更新日時': nowIso });
+    }
+  });
+  return Object.keys(pending).length;
+}
+
+// 書いた後の設定を、表を読み直さずに同じ実行の読み（getSystemSettingValue_・getSystemSettingMap_）へ渡す。
+// 一括書き込みの後の SpreadsheetApp は古い内容を返す（TRD §3.3 W2）ので、書く計画に使った表から写しを作る。終えたら endSystemSettingsMemo_
+function primeSystemSettingsMemo_(ss, table) {
+  var first = {};
+  var last = {};
+  table.rows.forEach(function(found) {
+    var k = String(found.row['設定キー'] || '');
+    if (!k) return;
+    var v = found.row['設定値'];
+    var text = (v === null || v === undefined) ? '' : String(v);
+    if (!Object.prototype.hasOwnProperty.call(first, k)) first[k] = text;
+    last[k] = text;
+  });
+  _systemSettingsMemo = { ssId: String(ss.getId()), first: first, last: last };
+}
+
+// 監査ログ（別のスプレッドシート・一括書き込みに入らない）は書けた後・鍵の外で書く。書けなければ要確認通知で知らせ、
+// 業務の書き込みは取り消さない（TRD §3.3 W2 の例外・docs/340 §9.3 E2）。書けたら true
+function appendSettingsAuditAfterCommit_(ss, entries, label) {
+  if (!entries || !entries.length) return true;
+  try {
+    appendAuditLogEntries_(entries);
+    return true;
+  } catch (e) {
+    Logger.log('[' + label + '] audit log failed: ' + (e && e.message ? e.message : e));
+    notifyMembershipChatSafely_(ss, 'ANOMALY', { '手続種別': '設定・権限・マスタの保存',
+      '異常内容': label + 'は保存しましたが、監査ログを書けませんでした。ログ用のスプレッドシートを確認してください。' });
+    return false;
+  }
 }

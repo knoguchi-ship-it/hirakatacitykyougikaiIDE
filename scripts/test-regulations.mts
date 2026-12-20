@@ -60,8 +60,11 @@ test('★対象会員種別は M_会員種別 の有効なコードで決まる�
   assert.equal(validateWith({ title: 't', body: '', target: 'NEWTYPE' }, ['INDIVIDUAL', 'NEWTYPE']).target, 'NEWTYPE');
   assert.throws(() => validateWith({ title: 't', body: '', target: 'SUPPORT' }, ['INDIVIDUAL']), /対象会員種別/);
   assert.equal(validateWith({ title: 't', body: '', target: 'ALL' }, []).target, 'ALL');
-  assert.match(extractFunction('saveRegulation_'), /validateRegulationPayload_\(payload, getActiveMemberTypeCodes_\(ss\)\)/);
-  assert.match(extractFunction('saveRegulationsBatch_'), /getActiveMemberTypeCodes_\(ss\)/);
+  // 2026-12-20 docs/340 §14: 保存・削除・一括保存は 1 つの計画（planRegulationChanges_）を共有し、許可値は鍵の中で M_会員種別 から渡す
+  assert.match(extractFunction('planRegulationChanges_'), /validateRegulationPayload_\(item, memberTypeCodes\)/);
+  assert.match(extractFunction('runRegulationChanges_'), /getActiveMemberTypeCodes_\(ss\)/);
+  assert.match(extractFunction('saveRegulation_'), /runRegulationChanges_\(/);
+  assert.match(extractFunction('saveRegulationsBatch_'), /runRegulationChanges_\(/);
 });
 
 // ── 入力検証 ──────────────────────────────────────────────

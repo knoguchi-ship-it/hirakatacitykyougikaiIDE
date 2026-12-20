@@ -26,6 +26,9 @@ function getSharedMemo_(payload) {
   };
 }
 
+// 2026-12-20 docs/340 §14: 版（バージョン）の確かめと書き込みを同じ鍵の中で 1 回の一括書き込みにした（W1・W2）。
+// 以前は鍵が無く、2 人が同じ版から同時に保存すると、両方とも確かめを通って後の保存が前の保存を黙って消した。
+// 1 行の上書き保存で、同じ内容の送り直しは版の確かめで「競合」として止まる（2 回書かない）ので、操作ID は当てない（データ・IF §15.11）
 function saveSharedMemo_(payload) {
   var key = String((payload && payload.key) || 'ANNUAL_FEE_BOARD');
   var content = String((payload && payload.content !== undefined) ? payload.content : '');
@@ -34,56 +37,53 @@ function saveSharedMemo_(payload) {
   var editorEmail = session ? String(session.loginId || '') : '';
   var editorName = session ? String(session.displayName || '') : '';
 
-  var ss = getOrCreateDatabase_();
-  // シートが存在しない場合はヘッダー付きで新規作成
-  var sheet = getOrCreateSheet_(ss, 'T_共有メモ');
-  writeSheetHeaders_(sheet, テーブル定義['T_共有メモ']);
-
-  var now = new Date().toISOString();
-  var found = (sheet.getLastRow() >= 2) ? findRowByColumnValue_(sheet, 'キー', key) : null;
-
-  if (found) {
-    var serverVersion = parseInt(String(found.row[found.columns['バージョン']] || '0'), 10) || 0;
-    // 楽観的排他制御: クライアントのバージョンが古い場合は競合として返す
-    if (clientVersion < serverVersion) {
-      return {
-        conflict: true,
-        current: {
-          key: key,
-          content: String(found.row[found.columns['内容']] || ''),
-          updatedByEmail: String(found.row[found.columns['更新者メール']] || ''),
-          updatedByName: String(found.row[found.columns['更新者名']] || ''),
-          updatedAt: String(found.row[found.columns['更新日時']] || ''),
-          version: serverVersion,
-        },
-      };
+  var outcome = runSettingsWrite_(payload, 'saveSharedMemo', false, function(tx, ss) {
+    // シートが存在しない場合はヘッダー付きで新規作成（データの書き込みではない。一括書き込みの前に確定する）
+    if (!ss.getSheetByName('T_共有メモ')) {
+      writeSheetHeaders_(getOrCreateSheet_(ss, 'T_共有メモ'), テーブル定義['T_共有メモ']);
     }
-    var newVersion = serverVersion + 1;
-    var newRow = found.row.slice();
-    newRow[found.columns['内容']] = content;
-    newRow[found.columns['更新者メール']] = editorEmail;
-    newRow[found.columns['更新者名']] = editorName;
-    newRow[found.columns['更新日時']] = now;
-    newRow[found.columns['バージョン']] = newVersion;
-    sheet.getRange(found.rowNumber, 1, 1, newRow.length).setValues([newRow]);
-    return { key: key, content: content, updatedByEmail: editorEmail, updatedByName: editorName, updatedAt: now, version: newVersion };
-  }
+    var table = readSettingsTableForTx_(tx, 'T_共有メモ');
+    assertSettingsColumns_(ss, table, ['キー', '内容', '更新者メール', '更新者名', '更新日時', 'バージョン']);
+    var now = new Date().toISOString();
+    var found = null;
+    for (var f = 0; f < table.rows.length; f += 1) {
+      if (String(table.rows[f].row['キー'] || '') === key) { found = table.rows[f]; break; }
+    }
 
-  // 新規行を追加
-  appendRowsByHeaders_(ss, 'T_共有メモ', [{
-    'キー': key,
-    '内容': content,
-    '更新者メール': editorEmail,
-    '更新者名': editorName,
-    '更新日時': now,
-    'バージョン': 1,
-  }]);
-  return { key: key, content: content, updatedByEmail: editorEmail, updatedByName: editorName, updatedAt: now, version: 1 };
+    if (found) {
+      var serverVersion = parseInt(String(found.row['バージョン'] || '0'), 10) || 0;
+      // 楽観的排他制御: クライアントのバージョンが古い場合は競合として返す（何も書かない）
+      if (clientVersion < serverVersion) {
+        return {
+          conflict: true,
+          current: {
+            key: key,
+            content: String(found.row['内容'] || ''),
+            updatedByEmail: String(found.row['更新者メール'] || ''),
+            updatedByName: String(found.row['更新者名'] || ''),
+            updatedAt: String(found.row['更新日時'] || ''),
+            version: serverVersion,
+          },
+        };
+      }
+      var newVersion = serverVersion + 1;
+      txUpdateSettingsRow_(tx, table, found, { '内容': content, '更新者メール': editorEmail, '更新者名': editorName, '更新日時': now, 'バージョン': newVersion });
+      return { key: key, content: content, updatedByEmail: editorEmail, updatedByName: editorName, updatedAt: now, version: newVersion };
+    }
+
+    // 新規行を追加
+    txAppendSettingsRow_(tx, table, {
+      'キー': key,
+      '内容': content,
+      '更新者メール': editorEmail,
+      '更新者名': editorName,
+      '更新日時': now,
+      'バージョン': 1,
+    });
+    return { key: key, content: content, updatedByEmail: editorEmail, updatedByName: editorName, updatedAt: now, version: 1 };
+  });
+  return settingsWriteAnswer_(outcome);
 }
-
-
-
-
 
 // ============================================================
 // v376.65（案C Phase 1）: 規程・重要事項マスタ
@@ -202,75 +202,114 @@ function validateRegulationPayload_(payload, memberTypeCodes) {
   return { title: title, body: body, kind: kind, target: targetType, linkUrl: linkUrl, linkLabel: linkLabel };
 }
 
+// 規程ID「REG-数字」の数字（それ以外は 0）。新規の採番に使う（正規表現を使わない・build の罠）
+function regulationSeqOf_(id) {
+  var s = String(id || '');
+  if (s.indexOf('REG-') !== 0 || s.length <= 4) return 0;
+  var digits = s.slice(4);
+  for (var i = 0; i < digits.length; i += 1) {
+    var ch = digits.charCodeAt(i);
+    if (ch < 48 || ch > 57) return 0;
+  }
+  return parseInt(digits, 10) || 0;
+}
+
+var REGULATION_WRITE_COLUMNS_ = ['規程ID', '区分コード', 'タイトル', '本文', '外部リンクURL', '外部リンク文言', '対象会員種別',
+  '版数', '施行日', '表示順', '公開フラグ', '更新者メール', '削除フラグ', '作成日時', '更新日時'];
+
+// 規程の変更（changes: [{ op: 'upsert' | 'delete', item }]）を読んだ表に対する書く計画にする（DB に直接書かない）。
+// 保存・削除・一括保存の 3 本が共有する。返すもの: 変更ごとの結果
+function planRegulationChanges_(tx, ss, table, changes, email, memberTypeCodes) {
+  var now = new Date().toISOString();
+  // 新規採番の起点（既存の最大連番）
+  var maxSeq = 0;
+  table.rows.forEach(function(found) { maxSeq = Math.max(maxSeq, regulationSeqOf_(found.row['規程ID'])); });
+  var findLive = function(id) {
+    var hit = null;
+    var count = 0;
+    table.rows.forEach(function(found) {
+      if (found.index < 0 || String(found.row['規程ID'] || '') !== id) return;
+      count += 1;
+      if (!hit) hit = found;
+    });
+    if (count > 1) throw new Error('同じ規程ID の行が ' + count + ' 行あるため、保存できません。管理者に連絡してください（データは変わっていません）。');
+    return hit;
+  };
+  var result = [];
+  for (var c = 0; c < changes.length; c += 1) {
+    var ch = changes[c] || {};
+    var op = String(ch.op || 'upsert');
+    var item = ch.item || {};
+    var id = String(item.id || '').trim();
+
+    if (op === 'delete') {
+      if (!id) throw new Error('削除には規程IDが必要です。');
+      var target = findLive(id);
+      if (!target) throw new Error('削除対象の規程が見つかりません: ' + id);
+      txUpdateSettingsRow_(tx, table, target, { '削除フラグ': true, '公開フラグ': false, '更新者メール': email, '更新日時': now });
+      result.push({ id: id, op: 'delete' });
+      continue;
+    }
+
+    var v = validateRegulationPayload_(item, memberTypeCodes);
+    var sortOrder = Number(item.sortOrder || 0);
+    if (!isFinite(sortOrder) || sortOrder < 0 || sortOrder > 999) sortOrder = 0;
+    var published = item.published != null ? !!item.published : true;
+    var effectiveDate = String(item.effectiveDate || '').trim();
+
+    if (!id) {
+      maxSeq += 1;
+      var newId = 'REG-' + ('000' + maxSeq).slice(-3);
+      txAppendSettingsRow_(tx, table, {
+        '規程ID': newId, '区分コード': v.kind, 'タイトル': v.title, '本文': v.body,
+        '外部リンクURL': v.linkUrl, '外部リンク文言': v.linkLabel, '対象会員種別': v.target,
+        '版数': 1, '施行日': effectiveDate, '表示順': sortOrder, '公開フラグ': published,
+        '更新者メール': email, '削除フラグ': false, '作成日時': now, '更新日時': now
+      });
+      result.push({ id: newId, op: 'create', version: 1 });
+      continue;
+    }
+
+    var found = findLive(id);
+    if (!found) throw new Error('対象の規程が見つかりません: ' + id);
+    // 版数は「本文が変わったとき」だけ上げる。並べ替えや公開切替では上げない。
+    var contentChanged = String(found.row['タイトル'] || '') !== v.title
+      || String(found.row['本文'] || '') !== v.body
+      || String(found.row['外部リンクURL'] || '') !== v.linkUrl
+      || String(found.row['外部リンク文言'] || '') !== v.linkLabel;
+    var nextVersion = Number(found.row['版数'] || 1) + (contentChanged ? 1 : 0);
+    txUpdateSettingsRow_(tx, table, found, {
+      '区分コード': v.kind, 'タイトル': v.title, '本文': v.body, '外部リンクURL': v.linkUrl, '外部リンク文言': v.linkLabel,
+      '対象会員種別': v.target, '版数': nextVersion, '施行日': effectiveDate, '表示順': sortOrder, '公開フラグ': published,
+      '更新者メール': email, '更新日時': now,
+    });
+    result.push({ id: id, op: 'update', version: nextVersion, versionBumped: contentChanged });
+  }
+  return result;
+}
+
+function runRegulationChanges_(payload, actionName, recorded, changes, operatorEmail) {
+  // 入力の形は鍵を取る前に確かめる（会員種別の確かめは計画の中）
+  return runSettingsWrite_(payload, actionName, recorded, function(tx, ss) {
+    if (!ss.getSheetByName('T_規程')) throw new Error('T_規程 が初期化されていません。');
+    var table = readSettingsTableForTx_(tx, 'T_規程');
+    assertSettingsColumns_(ss, table, REGULATION_WRITE_COLUMNS_);
+    return { items: planRegulationChanges_(tx, ss, table, changes, String(operatorEmail || ''), getActiveMemberTypeCodes_(ss)) };
+  });
+}
+
 // 新規追加 / 既存更新。本文・タイトル・リンクが変わったときだけ版数を +1 する
 // （Phase 2 の同意記録が「どの版に同意したか」を指せるようにするため）。
+// 2026-12-20 docs/340 §14: 新規（行を足す）は操作ID 必須、更新は 1 行の上書きで対象外。1 回の一括書き込み（データ・IF §15.11）。
+// 対象会員種別は M_会員種別 の有効なコードで確かめる（計画の中）
 function saveRegulation_(payload, operatorEmail) {
-  var ss = getOrCreateDatabase_();
-  initializeSchemaIfNeeded_(ss);
-  var v = validateRegulationPayload_(payload, getActiveMemberTypeCodes_(ss));
-  var sheet = ss.getSheetByName('T_規程');
-  if (!sheet) throw new Error('T_規程 が初期化されていません。');
-  var now = new Date().toISOString();
   var id = String((payload && payload.id) || '').trim();
-  var sortOrder = Number((payload && payload.sortOrder) || 0);
-  if (!isFinite(sortOrder) || sortOrder < 0 || sortOrder > 999) sortOrder = 0;
-  var published = payload && payload.published != null ? !!payload.published : true;
-  var effectiveDate = String((payload && payload.effectiveDate) || '').trim();
-
-  if (!id) {
-    var existing = getRowsAsObjects_(ss, 'T_規程');
-    var maxSeq = 0;
-    for (var i = 0; i < existing.length; i += 1) {
-      var m = /^REG-(\d+)$/.exec(String(existing[i]['規程ID'] || ''));
-      if (m) maxSeq = Math.max(maxSeq, parseInt(m[1], 10) || 0);
-    }
-    var newId = 'REG-' + ('000' + (maxSeq + 1)).slice(-3);
-    appendRowsByHeaders_(ss, 'T_規程', [{
-      '規程ID': newId,
-      '区分コード': v.kind,
-      'タイトル': v.title,
-      '本文': v.body,
-      '外部リンクURL': v.linkUrl,
-      '外部リンク文言': v.linkLabel,
-      '対象会員種別': v.target,
-      '版数': 1,
-      '施行日': effectiveDate,
-      '表示順': sortOrder,
-      '公開フラグ': published,
-      '更新者メール': String(operatorEmail || ''),
-      '削除フラグ': false,
-      '作成日時': now,
-      '更新日時': now
-    }]);
-    return { id: newId, version: 1, created: true };
-  }
-
-  var cols = buildColumnIndex_(sheet);
-  requireColumns_(cols, ['規程ID', 'タイトル', '本文', '版数', '更新日時']);
-  var values = sheet.getRange(2, 1, Math.max(0, sheet.getLastRow() - 1), sheet.getLastColumn()).getValues();
-  for (var r = 0; r < values.length; r += 1) {
-    if (String(values[r][cols['規程ID']] || '') !== id) continue;
-    var contentChanged = String(values[r][cols['タイトル']] || '') !== v.title
-      || String(values[r][cols['本文']] || '') !== v.body
-      || String(values[r][cols['外部リンクURL']] || '') !== v.linkUrl
-      || String(values[r][cols['外部リンク文言']] || '') !== v.linkLabel;
-    var nextVersion = Number(values[r][cols['版数']] || 1) + (contentChanged ? 1 : 0);
-    values[r][cols['区分コード']] = v.kind;
-    values[r][cols['タイトル']] = v.title;
-    values[r][cols['本文']] = v.body;
-    values[r][cols['外部リンクURL']] = v.linkUrl;
-    values[r][cols['外部リンク文言']] = v.linkLabel;
-    values[r][cols['対象会員種別']] = v.target;
-    values[r][cols['版数']] = nextVersion;
-    values[r][cols['施行日']] = effectiveDate;
-    values[r][cols['表示順']] = sortOrder;
-    values[r][cols['公開フラグ']] = published;
-    values[r][cols['更新者メール']] = String(operatorEmail || '');
-    values[r][cols['更新日時']] = now;
-    sheet.getRange(2, 1, values.length, sheet.getLastColumn()).setValues(values);
-    return { id: id, version: nextVersion, created: false, versionBumped: contentChanged };
-  }
-  throw new Error('対象の規程が見つかりません: ' + id);
+  var outcome = runRegulationChanges_(payload, 'saveRegulation', !id, [{ op: 'upsert', item: payload || {} }], operatorEmail);
+  var item = outcome.result.items[0];
+  var answer = item.op === 'create'
+    ? { id: item.id, version: 1, created: true }
+    : { id: item.id, version: item.version, created: false, versionBumped: item.versionBumped };
+  return settingsWriteAnswer_({ result: answer, alreadyApplied: outcome.alreadyApplied, operationId: outcome.operationId });
 }
 
 // v376.86: 規程の一括保存。設定画面の「一括保存」でまとめて反映するための入口。
@@ -280,135 +319,37 @@ function saveRegulation_(payload, operatorEmail) {
 // GAS は 1 呼び出しあたり 1.8〜5 秒の固定オーバーヘッドがある（TRD 第1部 §6）ので、
 // 往復回数を減らすことがそのまま体感速度になる。
 //
-// changes: [{ op: 'upsert' | 'delete', item: {...} }] を順に適用し、シート書き込みは 1 回にまとめる。
+// changes: [{ op: 'upsert' | 'delete', item: {...} }] を順に確かめて計画にし、1 回の一括書き込みで書く。
+// 2026-12-20 docs/340 §14: 行を足す・削除を含むので操作ID 必須（データ・IF §15.11）。以前は既存の全行の setValues と追加の行を
+// 別々に書き、追加で失敗すると変更だけが残った
 function saveRegulationsBatch_(payload, operatorEmail) {
   var changes = payload && Array.isArray(payload.changes) ? payload.changes : [];
   if (changes.length === 0) return { applied: 0, items: [] };
   if (changes.length > 100) throw new Error('一度に保存できるのは 100 件までです。');
-
-  var ss = getOrCreateDatabase_();
-  initializeSchemaIfNeeded_(ss);
-  var lock = LockService.getScriptLock();
-  lock.waitLock(15000);
-  try {
-    var sheet = ss.getSheetByName('T_規程');
-    if (!sheet) throw new Error('T_規程 が初期化されていません。');
-    var cols = buildColumnIndex_(sheet);
-    requireColumns_(cols, ['規程ID', '区分コード', 'タイトル', '本文', '対象会員種別', '版数', '表示順', '公開フラグ', '削除フラグ', '更新日時']);
-    var lastRow = sheet.getLastRow();
-    var values = lastRow >= 2 ? sheet.getRange(2, 1, lastRow - 1, sheet.getLastColumn()).getValues() : [];
-    var now = new Date().toISOString();
-    var email = String(operatorEmail || '');
-    var memberTypeCodes = getActiveMemberTypeCodes_(ss);
-
-    // 新規採番の起点（既存の最大連番）
-    var maxSeq = 0;
-    for (var i = 0; i < values.length; i += 1) {
-      var m = /^REG-(\d+)$/.exec(String(values[i][cols['規程ID']] || ''));
-      if (m) maxSeq = Math.max(maxSeq, parseInt(m[1], 10) || 0);
-    }
-
-    var appended = [];
-    var result = [];
-    for (var c = 0; c < changes.length; c += 1) {
-      var ch = changes[c] || {};
-      var op = String(ch.op || 'upsert');
-      var item = ch.item || {};
-      var id = String(item.id || '').trim();
-
-      if (op === 'delete') {
-        if (!id) throw new Error('削除には規程IDが必要です。');
-        var deleted = false;
-        for (var d = 0; d < values.length; d += 1) {
-          if (String(values[d][cols['規程ID']] || '') !== id) continue;
-          values[d][cols['削除フラグ']] = true;
-          values[d][cols['公開フラグ']] = false;
-          values[d][cols['更新者メール']] = email;
-          values[d][cols['更新日時']] = now;
-          deleted = true;
-          break;
-        }
-        if (!deleted) throw new Error('削除対象の規程が見つかりません: ' + id);
-        result.push({ id: id, op: 'delete' });
-        continue;
-      }
-
-      var v = validateRegulationPayload_(item, memberTypeCodes);
-      var sortOrder = Number(item.sortOrder || 0);
-      if (!isFinite(sortOrder) || sortOrder < 0 || sortOrder > 999) sortOrder = 0;
-      var published = item.published != null ? !!item.published : true;
-      var effectiveDate = String(item.effectiveDate || '').trim();
-
-      if (!id) {
-        maxSeq += 1;
-        var newId = 'REG-' + ('000' + maxSeq).slice(-3);
-        appended.push({
-          '規程ID': newId, '区分コード': v.kind, 'タイトル': v.title, '本文': v.body,
-          '外部リンクURL': v.linkUrl, '外部リンク文言': v.linkLabel, '対象会員種別': v.target,
-          '版数': 1, '施行日': effectiveDate, '表示順': sortOrder, '公開フラグ': published,
-          '更新者メール': email, '削除フラグ': false, '作成日時': now, '更新日時': now
-        });
-        result.push({ id: newId, op: 'create', version: 1 });
-        continue;
-      }
-
-      var found = false;
-      for (var u = 0; u < values.length; u += 1) {
-        if (String(values[u][cols['規程ID']] || '') !== id) continue;
-        // 版数は「本文が変わったとき」だけ上げる。並べ替えや公開切替では上げない。
-        var contentChanged = String(values[u][cols['タイトル']] || '') !== v.title
-          || String(values[u][cols['本文']] || '') !== v.body
-          || String(values[u][cols['外部リンクURL']] || '') !== v.linkUrl
-          || String(values[u][cols['外部リンク文言']] || '') !== v.linkLabel;
-        var nextVersion = Number(values[u][cols['版数']] || 1) + (contentChanged ? 1 : 0);
-        values[u][cols['区分コード']] = v.kind;
-        values[u][cols['タイトル']] = v.title;
-        values[u][cols['本文']] = v.body;
-        values[u][cols['外部リンクURL']] = v.linkUrl;
-        values[u][cols['外部リンク文言']] = v.linkLabel;
-        values[u][cols['対象会員種別']] = v.target;
-        values[u][cols['版数']] = nextVersion;
-        values[u][cols['施行日']] = effectiveDate;
-        values[u][cols['表示順']] = sortOrder;
-        values[u][cols['公開フラグ']] = published;
-        values[u][cols['更新者メール']] = email;
-        values[u][cols['更新日時']] = now;
-        result.push({ id: id, op: 'update', version: nextVersion, versionBumped: contentChanged });
-        found = true;
-        break;
-      }
-      if (!found) throw new Error('対象の規程が見つかりません: ' + id);
-    }
-
-    if (values.length > 0) sheet.getRange(2, 1, values.length, sheet.getLastColumn()).setValues(values);
-    if (appended.length > 0) appendRowsByHeaders_(ss, 'T_規程', appended);
-    SpreadsheetApp.flush();
-    clearAllDataCache_();
-    return { applied: result.length, items: result };
-  } finally {
-    lock.releaseLock();
-  }
+  var outcome = runRegulationChanges_(payload, 'saveRegulationsBatch', true, changes, operatorEmail);
+  var answer = { applied: outcome.result.items.length, items: outcome.result.items };
+  if (!outcome.alreadyApplied) clearAllDataCache_(); // 書けた後・鍵の外
+  return settingsWriteAnswer_({ result: answer, alreadyApplied: outcome.alreadyApplied, operationId: outcome.operationId });
 }
 
 // soft delete（削除フラグ）。会員に紐づかないため cascade アーカイブの対象外。
+// 2026-12-20 docs/340 §14: 削除は状態を進めるので操作ID 必須。1 回の一括書き込み（以前は表の全行を書き戻していた）
 function deleteRegulation_(payload, operatorEmail) {
   var id = String((payload && payload.id) || '').trim();
   if (!id) throw new Error('規程IDが空です。');
-  var ss = getOrCreateDatabase_();
-  var sheet = ss.getSheetByName('T_規程');
-  if (!sheet) throw new Error('T_規程 が初期化されていません。');
-  var cols = buildColumnIndex_(sheet);
-  requireColumns_(cols, ['規程ID', '削除フラグ', '更新日時']);
-  var values = sheet.getRange(2, 1, Math.max(0, sheet.getLastRow() - 1), sheet.getLastColumn()).getValues();
-  for (var r = 0; r < values.length; r += 1) {
-    if (String(values[r][cols['規程ID']] || '') !== id) continue;
-    values[r][cols['削除フラグ']] = true;
-    values[r][cols['更新者メール']] = String(operatorEmail || '');
-    values[r][cols['更新日時']] = new Date().toISOString();
-    sheet.getRange(2, 1, values.length, sheet.getLastColumn()).setValues(values);
+  var outcome = runSettingsWrite_(payload, 'deleteRegulation', true, function(tx, ss) {
+    if (!ss.getSheetByName('T_規程')) throw new Error('T_規程 が初期化されていません。');
+    var table = readSettingsTableForTx_(tx, 'T_規程');
+    assertSettingsColumns_(ss, table, ['規程ID', '削除フラグ', '更新者メール', '更新日時']);
+    var found = null;
+    for (var f = 0; f < table.rows.length; f += 1) {
+      if (String(table.rows[f].row['規程ID'] || '') === id) { found = table.rows[f]; break; }
+    }
+    if (!found) throw new Error('対象の規程が見つかりません: ' + id);
+    txUpdateSettingsRow_(tx, table, found, { '削除フラグ': true, '更新者メール': String(operatorEmail || ''), '更新日時': new Date().toISOString() });
     return { id: id, deleted: true };
-  }
-  throw new Error('対象の規程が見つかりません: ' + id);
+  });
+  return settingsWriteAnswer_(outcome);
 }
 
 
@@ -536,7 +477,7 @@ function csvEscapeCell_(value) {
   return v;
 }
 
-// 出力の事実を T_監査ログ へ残す（列構成は既存の appendRoleAuditLog_ と同一）。
+// 出力の事実を T_監査ログ へ残す（列構成はロールの監査ログと同一）。
 // 中身は残さず、テーブル名・行数・条件のみ記録する（持ち出し記録が目的）。
 function appendExportAuditLog_(adminEmail, tableName, rowCount, includeDeleted, truncated) {
   try {

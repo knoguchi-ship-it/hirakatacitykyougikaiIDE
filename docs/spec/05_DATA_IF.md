@@ -561,3 +561,34 @@ Webhook URL は **この表・DB・API 応答・ログの対象外**であり、
 - マスタ（`M_組織マスタ`・`M_役職マスタ`・`M_支払い種別マスタ`・`M_業務分類`）: 保存は削除済みのコードを「このコードは削除済みのため使えません。別のコードを指定してください。」で断る。削除は削除済み・無いものを「削除対象の…が見つかりません」で断る。使われていないかの確認は今どおり
 - 書く列が表に無い・同じ ID（同じ会員と年度・同じ支払いID・同じ請求ID・同じ役員ID・同じコード）の行が 2 行あるときは、1 セルも書かずに止め、要確認通知（`ANOMALY`）に出す
 - 画面は通信が失敗したときだけ `getOperationResult` で照会する。操作ID は `api.ts` が内容ごとに持つ（同じ内容の送り直しは同じ操作ID・受け付けられたら新しく）
+
+### 15.11 適用済みの action（設定・権限・マスタ・名簿の書式・2026-12-20・`docs/340` §14）
+
+記録つきの action は **`operationId` 必須**。応答 `data` は結果の要約に `operationId`・`alreadyApplied` を足したもの（同じ操作ID の 2 回目は書かず、キャッシュの消去・監査ログもしない）。記録なしの action は応答の形を変えていない。
+
+| action（すべて admin） | `operationId` | 結果の要約（`結果JSON`） | 応答 `data` に足すもの |
+|---|---|---|---|
+| `saveAdminPermission`（`id` なし＝新規） | **必須** | `{ saved: true, id }`（**Google メールを入れない**） | — |
+| `saveAdminPermission`（`id` あり） | 使わない（1 行の上書き・ID 指定の作成も 2 回目は同じ行） | 記録しない | 今どおり `{ saved, id }` |
+| `deleteAdminPermission` | **必須** | `{ deleted: true, id }` | — |
+| `saveRole`（`roleId` なし＝新規） | **必須** | `{ saved: true, roleId, isNew: true }` | 監査ログを書けなければ `auditLogFailed: true` |
+| `saveRole`（`roleId` あり） | 使わない | 記録しない | 今どおり。`auditLogFailed` は同上 |
+| `deleteRole` | **必須** | `{ deleted: true, roleId }` | 同上 |
+| `duplicateRole` | **必須** | `{ saved: true, roleId, isNew: true }`（新しいロール） | 同上 |
+| `saveScreenTextTemplate`（`id` なし＝新規） | **必須** | `{ id, created: true }`（**名前・本文を入れない**） | `templates`（保存後の一覧。2 回目は読み直した一覧） |
+| `saveScreenTextTemplate`（`id` あり） | 使わない | 記録しない | 今どおり `{ id, updated, templates }` |
+| `deleteScreenTextTemplate` | **必須** | `{ id, deleted: true }` | `templates` |
+| `saveRegulation`（`id` なし＝新規） | **必須** | `{ items: [{ id, op: 'create', version: 1 }] }`（題名・本文を入れない） | 応答は今どおり `{ id, version, created }`。照会で戻ったときは記録の `{ items }`（画面からは呼んでいない） |
+| `saveRegulation`（`id` あり） | 使わない（同じ内容なら版数も上がらない） | 記録しない | 今どおり |
+| `deleteRegulation` | **必須** | `{ id, deleted: true }` | — |
+| `saveRegulationsBatch` | **必須** | `{ items: [{ id, op, version?, versionBumped? }] }`（題名・本文を入れない） | 応答は今どおり `{ applied, items }`。照会で戻ったときは記録の `{ items }` だけ（画面は応答を使わず一覧を読み直す） |
+| `duplicateRosterTemplateV2` | **必須** | `{ ok: true, id }`（新しい書式の ID だけ。一覧・書式の中身を入れない） | `templates`（2 回目は読み直した一覧） |
+| `updateSystemSettings`・`saveSharedMemo`・`saveRosterTemplateV2`・`deleteRosterTemplateV2` | 使わない（キーごと・1 行・1 セルの上書きで 2 回書いても同じ。共有メモは版の確かめで 2 回目を「競合」として止める。書式の ID は画面が作る） | 記録しない | 今どおり |
+| `exportTableCsv`・`generateMailingListExcel` | 使わない（読み取り。DB に書かない） | — | 今どおり |
+
+- 書き方: 鍵の中で表を 1 回だけ読み、確かめてから、本体（と記録）を Sheets API の 1 回の一括書き込みで書く（TRD §3.3 W2）。記録なしの action も同じ 1 回の一括書き込み（`commitUnrecordedWrite_`。結果が不明なら「保存できたかを確認できませんでした」で止める）
+- 書く列が表に無いときは書かずに止め、要確認通知（`ANOMALY`）に出す。管理者権限・規程で同じ ID の行が 2 行あるときも書かずに止める
+- `updateSystemSettings` は `M_会員種別`（年会費）と `T_システム設定`（既存のキーの更新と無いキーの追加）を 1 回で書く。Script Properties（フォルダ ID・後方互換の 2 値）とキャッシュの消去は書けた後・鍵の外。応答の設定は書いた後の値（表を読み直さない）
+- 応答に入る一覧（`templates`）は、書く計画に使った表から作る（一括書き込みの後に SpreadsheetApp で読み直さない）
+- 監査ログ（`T_監査ログ`）を書くのはロールの 4 種の操作と CSV の出力だけ。ロールは書けた後・鍵の外で 1 回にまとめて書き、失敗しても保存は取り消さない（TRD §3.3 W2 の例外）。**管理者権限の変更の監査ログは未（operator の判断待ち・`docs/340` §14.4）**
+- 画面は通信が失敗したときだけ `getOperationResult` で照会する。照会で戻ったとき記録に一覧が無い action（定型文・書式の複製）は、画面の部品（`api.ts`）が一覧を読み直して返す

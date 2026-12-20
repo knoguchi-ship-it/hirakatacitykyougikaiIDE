@@ -25,11 +25,11 @@ function getAdminPermissionData_(callerSession) {
   };
 }
 
+// 2026-12-20 docs/340 §14: 鍵の中で読む → 確かめる → 1 回の一括書き込み（W1・W2・W7）。ホワイトリストは 1 回だけ読む（W8）。
+// 新規（ID なし・サーバーが採番して行を足す）は操作ID 必須。ID を指定した保存は、2 回届いても同じ行を同じ内容にするので対象外（データ・IF §15.11）。
+// 権限の解決キャッシュの消去は書けた後・鍵の外（W5）
 function saveAdminPermission_(payload) {
   if (!payload) throw new Error('権限データが空です。');
-
-  var ss = getOrCreateDatabase_();
-  initializeSchemaIfNeeded_(ss);
 
   // 呼出元セッション情報
   var callerSession = payload.__adminSession || null;
@@ -43,167 +43,160 @@ function saveAdminPermission_(payload) {
 
   var linkedAuthId = String(payload.linkedAuthId || '').trim();
   if (!linkedAuthId) throw new Error('紐付け認証IDは必須です。');
-
-  // 権限コード検証
-  var permissionLevel = String(payload.permissionLevel || 'ADMIN').trim();
-  if (!isKnownMasterCode_(ss, 'M_管理者権限', permissionLevel)) {
-    throw new Error('無効な権限コードです: ' + permissionLevel);
-  }
-
-  // docs/246 Phase 2-A: roleId が指定されていれば validate（後方互換: 未指定なら legacy code から導出）
-  var assignedRoleId = String(payload.roleId || '').trim();
-  if (assignedRoleId) {
-    var role = getRoleByIdCached_(ss, assignedRoleId);
-    if (!role) throw new Error('無効な roleId です: ' + assignedRoleId);
-  } else {
-    // legacy permissionLevel から initial role id へ自動マップ（ある場合のみ）
-    assignedRoleId = LEGACY_CODE_TO_INITIAL_ROLE_ID[permissionLevel] || '';
-  }
-
-  var authSheet = ss.getSheetByName('T_認証アカウント');
-  if (!authSheet) throw new Error('T_認証アカウント シートが見つかりません。');
-  var linkedAuth = findRowByColumnValue_(authSheet, '認証ID', linkedAuthId);
-  if (!linkedAuth || toBoolean_(linkedAuth.row[linkedAuth.columns['削除フラグ']])) {
-    throw new Error('紐付け認証ID が見つかりません。');
-  }
-  if (!toBoolean_(linkedAuth.row[linkedAuth.columns['アカウント有効フラグ']])) {
-    throw new Error('紐付け先の認証アカウントが無効です。');
-  }
-
-  var linkedMemberId = String(linkedAuth.row[linkedAuth.columns['会員ID']] || '').trim();
-  if (!linkedMemberId) throw new Error('紐付け先の認証アカウントに会員IDがありません。');
-
-  var sheet = ss.getSheetByName('T_管理者Googleホワイトリスト');
-  if (!sheet) throw new Error('T_管理者Googleホワイトリスト シートが見つかりません。');
   var id = String(payload.id || '').trim();
-  var existing = id ? findRowByColumnValue_(sheet, 'ホワイトリストID', id) : null;
+  var permissionLevel = String(payload.permissionLevel || 'ADMIN').trim();
 
-  var rows = getRowsAsObjects_(ss, 'T_管理者Googleホワイトリスト').filter(function(row) {
-    return !toBoolean_(row['削除フラグ']);
-  });
-
-  // メール重複チェック
-  for (var i = 0; i < rows.length; i += 1) {
-    var rowId = String(rows[i]['ホワイトリストID'] || '');
-    var rowEmail = String(rows[i]['Googleメール'] || '').trim().toLowerCase();
-    if (rowEmail && rowEmail === normalizedEmail && rowId !== id) {
-      throw new Error('同じ Googleメールアドレスは既に登録されています。');
+  var outcome = runSettingsWrite_(payload, 'saveAdminPermission', !id, function(tx, ss) {
+    // 権限コード検証
+    if (!isKnownMasterCode_(ss, 'M_管理者権限', permissionLevel)) {
+      throw new Error('無効な権限コードです: ' + permissionLevel);
     }
-  }
 
-  // 権限制約チェック
-  if (existing) {
-    var existingPerm = String(existing.row[existing.columns['権限コード']] || '') || 'ADMIN';
-    // ADMIN は MASTER レコードを編集できない
-    if (callerPerm === 'ADMIN' && existingPerm === 'MASTER') {
-      throw new Error('管理者権限ではマスター権限のレコードを編集できません。');
+    // docs/246 Phase 2-A: roleId が指定されていれば validate（後方互換: 未指定なら legacy code から導出）
+    var assignedRoleId = String(payload.roleId || '').trim();
+    if (assignedRoleId) {
+      var role = getRoleByIdCached_(ss, assignedRoleId);
+      if (!role) throw new Error('無効な roleId です: ' + assignedRoleId);
+    } else {
+      // legacy permissionLevel から initial role id へ自動マップ（ある場合のみ）
+      assignedRoleId = LEGACY_CODE_TO_INITIAL_ROLE_ID[permissionLevel] || '';
     }
-    // ADMIN は自分の権限を変更できない
-    var existingEmail = String(existing.row[existing.columns['Googleメール']] || '').toLowerCase();
-    if (callerPerm === 'ADMIN' && callerEmail === existingEmail && permissionLevel !== existingPerm) {
-      throw new Error('管理者権限では自分の権限レベルを変更できません。');
-    }
-  }
 
-  // 最後のマスター保護
-  if (existing) {
-    var existingPermForMaster = String(existing.row[existing.columns['権限コード']] || '') || 'ADMIN';
-    if (existingPermForMaster === 'MASTER' && permissionLevel !== 'MASTER') {
-      var masterCount = 0;
-      for (var m = 0; m < rows.length; m += 1) {
-        if (String(rows[m]['権限コード'] || '') === 'MASTER' && toBoolean_(rows[m]['有効フラグ'])) {
-          masterCount += 1;
+    var authSheet = ss.getSheetByName('T_認証アカウント');
+    if (!authSheet) throw new Error('T_認証アカウント シートが見つかりません。');
+    var linkedAuth = findRowByColumnValue_(authSheet, '認証ID', linkedAuthId);
+    if (!linkedAuth || toBoolean_(linkedAuth.row[linkedAuth.columns['削除フラグ']])) {
+      throw new Error('紐付け認証ID が見つかりません。');
+    }
+    if (!toBoolean_(linkedAuth.row[linkedAuth.columns['アカウント有効フラグ']])) {
+      throw new Error('紐付け先の認証アカウントが無効です。');
+    }
+
+    var linkedMemberId = String(linkedAuth.row[linkedAuth.columns['会員ID']] || '').trim();
+    if (!linkedMemberId) throw new Error('紐付け先の認証アカウントに会員IDがありません。');
+
+    if (!ss.getSheetByName('T_管理者Googleホワイトリスト')) throw new Error('T_管理者Googleホワイトリスト シートが見つかりません。');
+    var table = readSettingsTableForTx_(tx, 'T_管理者Googleホワイトリスト');
+    assertSettingsColumns_(ss, table, ['ホワイトリストID', 'Googleメール', '権限コード', '有効フラグ', '削除フラグ', '更新日時']);
+    var existing = null;
+    var duplicates = 0;
+    if (id) {
+      table.rows.forEach(function(found) {
+        if (String(found.row['ホワイトリストID'] || '') !== id) return;
+        duplicates += 1;
+        if (!existing) existing = found;
+      });
+    }
+    if (duplicates > 1) {
+      throw new Error('同じホワイトリストID の行が ' + duplicates + ' 行あるため、保存できません。管理者に連絡してください（データは変わっていません）。');
+    }
+    var rows = table.rows.filter(function(found) { return !toBoolean_(found.row['削除フラグ']); });
+
+    // メール重複チェック
+    for (var i = 0; i < rows.length; i += 1) {
+      var rowId = String(rows[i].row['ホワイトリストID'] || '');
+      var rowEmail = String(rows[i].row['Googleメール'] || '').trim().toLowerCase();
+      if (rowEmail && rowEmail === normalizedEmail && rowId !== id) {
+        throw new Error('同じ Googleメールアドレスは既に登録されています。');
+      }
+    }
+
+    // 権限制約チェック
+    if (existing) {
+      var existingPerm = String(existing.row['権限コード'] || '') || 'ADMIN';
+      // ADMIN は MASTER レコードを編集できない
+      if (callerPerm === 'ADMIN' && existingPerm === 'MASTER') {
+        throw new Error('管理者権限ではマスター権限のレコードを編集できません。');
+      }
+      // ADMIN は自分の権限を変更できない
+      var existingEmail = String(existing.row['Googleメール'] || '').toLowerCase();
+      if (callerPerm === 'ADMIN' && callerEmail === existingEmail && permissionLevel !== existingPerm) {
+        throw new Error('管理者権限では自分の権限レベルを変更できません。');
+      }
+      // 最後のマスター保護
+      if (existingPerm === 'MASTER' && permissionLevel !== 'MASTER') {
+        var masterCount = 0;
+        for (var m = 0; m < rows.length; m += 1) {
+          if (String(rows[m].row['権限コード'] || '') === 'MASTER' && toBoolean_(rows[m].row['有効フラグ'])) {
+            masterCount += 1;
+          }
+        }
+        if (masterCount <= 1) {
+          throw new Error('最後のマスター権限者の権限を変更することはできません。');
         }
       }
-      if (masterCount <= 1) {
-        throw new Error('最後のマスター権限者の権限を変更することはできません。');
-      }
     }
-  }
 
-  var nowIso = new Date().toISOString();
-  var nextRow = {
-    ホワイトリストID: id || ('WL-' + Utilities.getUuid().slice(0, 8)),
-    Googleメール: normalizedEmail,
-    紐付け認証ID: linkedAuthId,
-    紐付け会員ID: linkedMemberId,
-    権限コード: permissionLevel, // 後方互換のため保持（rollback 用）
-    ロールID: assignedRoleId,    // docs/246 Phase 2-A: authoritative
-    有効フラグ: payload.enabled !== false,
-    変更者メール: callerEmail,
-    変更日時: nowIso,
-    作成日時: existing ? String(existing.row[existing.columns['作成日時']] || nowIso) : nowIso,
-    更新日時: nowIso,
-    削除フラグ: false,
-  };
+    var nowIso = new Date().toISOString();
+    var nextRow = {
+      ホワイトリストID: id || ('WL-' + Utilities.getUuid().slice(0, 8)),
+      Googleメール: normalizedEmail,
+      紐付け認証ID: linkedAuthId,
+      紐付け会員ID: linkedMemberId,
+      権限コード: permissionLevel, // 後方互換のため保持（rollback 用）
+      ロールID: assignedRoleId,    // docs/246 Phase 2-A: authoritative
+      有効フラグ: payload.enabled !== false,
+      変更者メール: callerEmail,
+      変更日時: nowIso,
+      作成日時: existing ? String(existing.row['作成日時'] || nowIso) : nowIso,
+      更新日時: nowIso,
+      削除フラグ: false,
+    };
+    if (existing) txUpdateSettingsRow_(tx, table, existing, nextRow);
+    else txAppendSettingsRow_(tx, table, nextRow);
+    // 記録にはメールを入れない（データ・IF §15.4）
+    return { saved: true, id: nextRow['ホワイトリストID'] };
+  });
 
-  if (existing) {
-    var headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
-    var updatedRow = existing.row.slice();
-    for (var h = 0; h < headers.length; h += 1) {
-      if (Object.prototype.hasOwnProperty.call(nextRow, headers[h])) {
-        updatedRow[h] = nextRow[headers[h]];
-      }
-    }
-    sheet.getRange(existing.rowNumber, 1, 1, updatedRow.length).setValues([updatedRow]);
-  } else {
-    appendRowsByHeaders_(ss, 'T_管理者Googleホワイトリスト', [nextRow]);
-  }
-
-  // ホワイトリスト変更時は権限解決キャッシュを両方無効化する
-  clearAdminPermissionCaches_();
-  return { saved: true, id: nextRow['ホワイトリストID'] };
+  // ホワイトリスト変更時は権限解決キャッシュを両方無効化する（書けた後・鍵の外。同じ操作ID の 2 回目は書いていないので消さない）
+  if (!outcome.alreadyApplied) clearAdminPermissionCaches_();
+  return settingsWriteAnswer_(outcome);
 }
 
+// 2026-12-20 docs/340 §14: 削除は状態を進めるので操作ID 必須（データ・IF §15.11）。最後のマスターの確かめと書き込みを同じ鍵の中で行う
+// （以前は鍵が無く、2 人が別のマスターを同時に消すと 0 人になりえた）。ホワイトリストは 1 回だけ読む（W8）
 function deleteAdminPermission_(payload) {
   var id = String(payload && payload.id || '').trim();
   if (!id) throw new Error('ホワイトリストID が未指定です。');
 
-  var ss = getOrCreateDatabase_();
-  initializeSchemaIfNeeded_(ss);
-  var sheet = ss.getSheetByName('T_管理者Googleホワイトリスト');
-  if (!sheet) throw new Error('T_管理者Googleホワイトリスト シートが見つかりません。');
-  var found = findRowByColumnValue_(sheet, 'ホワイトリストID', id);
-  if (!found) throw new Error('削除対象の管理者権限が見つかりません。');
-
-  // 最後のマスター保護
-  var targetPerm = String(found.row[found.columns['権限コード']] || '') || 'ADMIN';
-  if (targetPerm === 'MASTER') {
-    var allRows = getRowsAsObjects_(ss, 'T_管理者Googleホワイトリスト').filter(function(r) {
-      return !toBoolean_(r['削除フラグ']) && toBoolean_(r['有効フラグ']);
-    });
-    var masterCount = 0;
-    for (var i = 0; i < allRows.length; i += 1) {
-      if (String(allRows[i]['権限コード'] || '') === 'MASTER') masterCount += 1;
-    }
-    if (masterCount <= 1) {
-      throw new Error('最後のマスター権限者を削除することはできません。');
-    }
-  }
-
   // 呼出元セッション情報で変更ログを記録
   var callerSession = payload.__adminSession || null;
   var callerEmail = callerSession ? String(callerSession.loginId || '') : String(Session.getActiveUser().getEmail() || '').toLowerCase();
-  var nowIso = new Date().toISOString();
 
-  var row = found.row.slice();
-  row[found.columns['有効フラグ']] = false;
-  row[found.columns['更新日時']] = nowIso;
-  row[found.columns['削除フラグ']] = true;
-  if (found.columns['変更者メール'] != null) row[found.columns['変更者メール']] = callerEmail;
-  if (found.columns['変更日時'] != null) row[found.columns['変更日時']] = nowIso;
-  sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
-  // ホワイトリスト変更時は権限解決キャッシュを両方無効化する
-  clearAdminPermissionCaches_();
-  return { deleted: true, id: id };
+  var outcome = runSettingsWrite_(payload, 'deleteAdminPermission', true, function(tx, ss) {
+    if (!ss.getSheetByName('T_管理者Googleホワイトリスト')) throw new Error('T_管理者Googleホワイトリスト シートが見つかりません。');
+    var table = readSettingsTableForTx_(tx, 'T_管理者Googleホワイトリスト');
+    assertSettingsColumns_(ss, table, ['ホワイトリストID', '権限コード', '有効フラグ', '削除フラグ', '更新日時']);
+    var found = null;
+    for (var f = 0; f < table.rows.length; f += 1) {
+      if (String(table.rows[f].row['ホワイトリストID'] || '') === id) { found = table.rows[f]; break; }
+    }
+    if (!found) throw new Error('削除対象の管理者権限が見つかりません。');
+
+    // 最後のマスター保護
+    var targetPerm = String(found.row['権限コード'] || '') || 'ADMIN';
+    if (targetPerm === 'MASTER') {
+      var masterCount = 0;
+      for (var i = 0; i < table.rows.length; i += 1) {
+        var r = table.rows[i].row;
+        if (!toBoolean_(r['削除フラグ']) && toBoolean_(r['有効フラグ']) && String(r['権限コード'] || '') === 'MASTER') masterCount += 1;
+      }
+      if (masterCount <= 1) {
+        throw new Error('最後のマスター権限者を削除することはできません。');
+      }
+    }
+
+    var nowIso = new Date().toISOString();
+    txUpdateSettingsRow_(tx, table, found, { '有効フラグ': false, '更新日時': nowIso, '削除フラグ': true, '変更者メール': callerEmail, '変更日時': nowIso });
+    return { deleted: true, id: id };
+  });
+  // ホワイトリスト変更時は権限解決キャッシュを両方無効化する（書けた後・鍵の外）
+  if (!outcome.alreadyApplied) clearAdminPermissionCaches_();
+  return settingsWriteAnswer_(outcome);
 }
 
 // ─── docs/246 Phase 2-A: ロール CRUD ─────────────────────────────────
 
-/**
- * T_監査ログ にロール CRUD を追記する。
- * appendAdminAuditLog_ は T_会員 専用なので別関数とする。
- */
 // 監査ログ（T_監査ログ）への書き込みの唯一の出口。まとめて 1 回で書く。
 // entries: [{ operatorEmail, operation, tableName, recordId, fieldName, oldValue, newValue }]
 // 監査ログのシートが無い（スキーマ未整備）ときは何もしない。
@@ -219,14 +212,6 @@ function appendAuditLogEntries_(entries) {
   });
   sheet.getRange(sheet.getLastRow() + 1, 1, rows.length, rows[0].length).setValues(rows);
   return rows.length;
-}
-
-function appendRoleAuditLog_(adminEmail, roleId, op, fieldName, oldValue, newValue) {
-  try {
-    // op: 'ROLE_CREATE' / 'ROLE_UPDATE' / 'ROLE_DELETE' / 'ROLE_DUPLICATE'
-    appendAuditLogEntries_([{ operatorEmail: adminEmail, operation: op, tableName: 'T_権限ロール',
-      recordId: roleId, fieldName: fieldName, oldValue: oldValue, newValue: newValue }]);
-  } catch (e) { /* schema 未整備時は silent skip */ }
 }
 
 /**
@@ -299,136 +284,171 @@ function requireMasterForRoleWrite_(payload) {
   return String(session.loginId || '');
 }
 
-function saveRole_(payload) {
-  var callerEmail = requireMasterForRoleWrite_(payload);
-  var ss = getOrCreateDatabase_();
-  initializeSchemaIfNeeded_(ss);
-  var sheet = ss.getSheetByName('T_権限ロール');
-  if (!sheet) throw new Error('T_権限ロール シートが見つかりません。');
+// ロールの監査ログの 1 件（T_監査ログ・op: ROLE_CREATE / ROLE_UPDATE / ROLE_DELETE / ROLE_DUPLICATE）
+function roleAuditEntry_(adminEmail, roleId, op, fieldName, oldValue, newValue) {
+  return { operatorEmail: adminEmail, operation: op, tableName: 'T_権限ロール',
+    recordId: roleId, fieldName: fieldName, oldValue: oldValue, newValue: newValue };
+}
 
+// ロールの作成・更新の書く計画（saveRole_ と duplicateRole_ が共有する・DB に直接書かない）。
+// 返すもの: { result: 応答と記録の要約, audit: 書けた後に書く監査ログ }
+function planRoleSave_(tx, ss, table, payload, callerEmail) {
   var existingRoleId = String((payload && payload.roleId) || '').trim();
   var isUpdate = !!existingRoleId;
   var v = validateRolePayload_(payload, isUpdate);
+  assertSettingsColumns_(ss, table, ['ロールID', 'ロール名', '説明', '許可メニューJSON', '研修編集スコープ', '組込フラグ', '表示順', '更新日時', '削除フラグ']);
+  var live = table.rows.filter(function(found) { return !toBoolean_(found.row['削除フラグ']); });
 
   // ロール名重複チェック（自分以外）
-  var existingRows = getRowsAsObjects_(ss, 'T_権限ロール').filter(function(r) { return !toBoolean_(r['削除フラグ']); });
-  for (var i = 0; i < existingRows.length; i += 1) {
-    if (String(existingRows[i]['ロール名'] || '').trim() === v.roleName && String(existingRows[i]['ロールID'] || '') !== existingRoleId) {
+  for (var i = 0; i < live.length; i += 1) {
+    if (String(live[i].row['ロール名'] || '').trim() === v.roleName && String(live[i].row['ロールID'] || '') !== existingRoleId) {
       throw new Error('同名のロールが既に存在します: ' + v.roleName);
     }
   }
 
   var nowIso = new Date().toISOString();
   if (isUpdate) {
-    var found = findRowByColumnValue_(sheet, 'ロールID', existingRoleId);
+    var found = null;
+    for (var f = 0; f < table.rows.length; f += 1) {
+      if (String(table.rows[f].row['ロールID'] || '') === existingRoleId) { found = table.rows[f]; break; }
+    }
     if (!found) throw new Error('編集対象のロールが見つかりません: ' + existingRoleId);
-    if (toBoolean_(found.row[found.columns['組込フラグ']])) {
+    if (toBoolean_(found.row['組込フラグ'])) {
       throw new Error('組込ロール（MASTER）は編集できません。');
     }
-    var row = found.row.slice();
-    var oldName = String(row[found.columns['ロール名']] || '');
-    var oldDesc = String(row[found.columns['説明']] || '');
-    var oldMenus = String(row[found.columns['許可メニューJSON']] || '');
-    var oldScope = String(row[found.columns['研修編集スコープ']] || '');
-    row[found.columns['ロール名']] = v.roleName;
-    row[found.columns['説明']] = v.description;
-    row[found.columns['許可メニューJSON']] = JSON.stringify(v.allowedMenus);
-    row[found.columns['研修編集スコープ']] = v.trainingEditScope;
-    row[found.columns['更新日時']] = nowIso;
-    sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
-    // 監査
-    if (oldName !== v.roleName) appendRoleAuditLog_(callerEmail, existingRoleId, 'ROLE_UPDATE', 'ロール名', oldName, v.roleName);
-    if (oldDesc !== v.description) appendRoleAuditLog_(callerEmail, existingRoleId, 'ROLE_UPDATE', '説明', oldDesc, v.description);
-    if (oldMenus !== JSON.stringify(v.allowedMenus)) appendRoleAuditLog_(callerEmail, existingRoleId, 'ROLE_UPDATE', '許可メニューJSON', oldMenus, JSON.stringify(v.allowedMenus));
-    if (oldScope !== v.trainingEditScope) appendRoleAuditLog_(callerEmail, existingRoleId, 'ROLE_UPDATE', '研修編集スコープ', oldScope, v.trainingEditScope);
-    clearAdminPermissionCaches_();
-    return { saved: true, roleId: existingRoleId, isNew: false };
-  } else {
-    // 新規作成
-    var newRoleId = 'role-' + Utilities.getUuid().slice(0, 8) + '-custom';
-    var maxSort = 0;
-    for (var s = 0; s < existingRows.length; s += 1) {
-      var so = Number(existingRows[s]['表示順'] || 0);
-      if (so > maxSort) maxSort = so;
-    }
-    appendRowsByHeaders_(ss, 'T_権限ロール', [{
-      'ロールID': newRoleId,
-      'ロール名': v.roleName,
-      '説明': v.description,
-      '許可メニューJSON': JSON.stringify(v.allowedMenus),
-      '研修編集スコープ': v.trainingEditScope,
-      '組込フラグ': false,
-      'マスターフラグ': false,
-      '表示順': maxSort + 10,
-      '作成日時': nowIso,
-      '更新日時': nowIso,
-      '削除フラグ': false,
-    }]);
-    appendRoleAuditLog_(callerEmail, newRoleId, 'ROLE_CREATE', '新規ロール', '', v.roleName);
-    clearAdminPermissionCaches_();
-    return { saved: true, roleId: newRoleId, isNew: true };
+    var oldName = String(found.row['ロール名'] || '');
+    var oldDesc = String(found.row['説明'] || '');
+    var oldMenus = String(found.row['許可メニューJSON'] || '');
+    var oldScope = String(found.row['研修編集スコープ'] || '');
+    var newMenus = JSON.stringify(v.allowedMenus);
+    txUpdateSettingsRow_(tx, table, found, {
+      'ロール名': v.roleName, '説明': v.description, '許可メニューJSON': newMenus, '研修編集スコープ': v.trainingEditScope, '更新日時': nowIso,
+    });
+    var audit = [];
+    if (oldName !== v.roleName) audit.push(roleAuditEntry_(callerEmail, existingRoleId, 'ROLE_UPDATE', 'ロール名', oldName, v.roleName));
+    if (oldDesc !== v.description) audit.push(roleAuditEntry_(callerEmail, existingRoleId, 'ROLE_UPDATE', '説明', oldDesc, v.description));
+    if (oldMenus !== newMenus) audit.push(roleAuditEntry_(callerEmail, existingRoleId, 'ROLE_UPDATE', '許可メニューJSON', oldMenus, newMenus));
+    if (oldScope !== v.trainingEditScope) audit.push(roleAuditEntry_(callerEmail, existingRoleId, 'ROLE_UPDATE', '研修編集スコープ', oldScope, v.trainingEditScope));
+    return { result: { saved: true, roleId: existingRoleId, isNew: false }, audit: audit };
   }
+  // 新規作成
+  var newRoleId = 'role-' + Utilities.getUuid().slice(0, 8) + '-custom';
+  var maxSort = 0;
+  for (var s = 0; s < live.length; s += 1) {
+    var so = Number(live[s].row['表示順'] || 0);
+    if (so > maxSort) maxSort = so;
+  }
+  txAppendSettingsRow_(tx, table, {
+    'ロールID': newRoleId,
+    'ロール名': v.roleName,
+    '説明': v.description,
+    '許可メニューJSON': JSON.stringify(v.allowedMenus),
+    '研修編集スコープ': v.trainingEditScope,
+    '組込フラグ': false,
+    'マスターフラグ': false,
+    '表示順': maxSort + 10,
+    '作成日時': nowIso,
+    '更新日時': nowIso,
+    '削除フラグ': false,
+  });
+  return { result: { saved: true, roleId: newRoleId, isNew: true }, audit: [roleAuditEntry_(callerEmail, newRoleId, 'ROLE_CREATE', '新規ロール', '', v.roleName)] };
 }
 
+// 2026-12-20 docs/340 §14: 鍵の中で読む → 確かめる → 1 回の一括書き込み。T_権限ロール は 1 回だけ読む（W8）。
+// 新規（行を足す）は操作ID 必須、更新は 1 行の上書きなので対象外（データ・IF §15.11）。
+// 監査ログ・キャッシュの消去は書けた後・鍵の外（W5・TRD §3.3 W2 の例外）。監査ログを書けなければ auditLogFailed: true
+function saveRole_(payload) {
+  var callerEmail = requireMasterForRoleWrite_(payload);
+  var isUpdate = !!String((payload && payload.roleId) || '').trim();
+  validateRolePayload_(payload, isUpdate); // 入力の形は鍵を取る前に確かめる
+  var audit = [];
+  var outcome = runSettingsWrite_(payload, 'saveRole', !isUpdate, function(tx, ss) {
+    var planned = planRoleSave_(tx, ss, readSettingsTableForTx_(tx, 'T_権限ロール'), payload, callerEmail);
+    audit = planned.audit;
+    return planned.result;
+  });
+  if (outcome.alreadyApplied) return settingsWriteAnswer_(outcome);
+  var extra = {};
+  if (!appendSettingsAuditAfterCommit_(getOrCreateDatabase_(), audit, 'ロールの保存')) extra.auditLogFailed = true;
+  clearAdminPermissionCaches_();
+  return settingsWriteAnswer_(outcome, extra);
+}
+
+// 2026-12-20 docs/340 §14: 削除は状態を進めるので操作ID 必須。割当の確かめと書き込みを同じ鍵の中で行う
 function deleteRole_(payload) {
   var callerEmail = requireMasterForRoleWrite_(payload);
-  var ss = getOrCreateDatabase_();
-  initializeSchemaIfNeeded_(ss);
   var roleId = String((payload && payload.roleId) || '').trim();
   if (!roleId) throw new Error('roleId は必須です。');
-  var sheet = ss.getSheetByName('T_権限ロール');
-  if (!sheet) throw new Error('T_権限ロール シートが見つかりません。');
-  var found = findRowByColumnValue_(sheet, 'ロールID', roleId);
-  if (!found) throw new Error('削除対象のロールが見つかりません: ' + roleId);
-  if (toBoolean_(found.row[found.columns['組込フラグ']])) {
-    throw new Error('組込ロール（MASTER）は削除できません。');
-  }
-  // 使用中チェック
-  var wlRows = getRowsAsObjects_(ss, 'T_管理者Googleホワイトリスト').filter(function(r) {
-    return !toBoolean_(r['削除フラグ']) && toBoolean_(r['有効フラグ']);
+  var audit = [];
+  var outcome = runSettingsWrite_(payload, 'deleteRole', true, function(tx, ss) {
+    var table = readSettingsTableForTx_(tx, 'T_権限ロール');
+    assertSettingsColumns_(ss, table, ['ロールID', 'ロール名', '組込フラグ', '削除フラグ', '更新日時']);
+    var found = null;
+    for (var f = 0; f < table.rows.length; f += 1) {
+      if (String(table.rows[f].row['ロールID'] || '') === roleId) { found = table.rows[f]; break; }
+    }
+    if (!found) throw new Error('削除対象のロールが見つかりません: ' + roleId);
+    if (toBoolean_(found.row['組込フラグ'])) {
+      throw new Error('組込ロール（MASTER）は削除できません。');
+    }
+    // 使用中チェック
+    var wlRows = getRowsAsObjects_(ss, 'T_管理者Googleホワイトリスト').filter(function(r) {
+      return !toBoolean_(r['削除フラグ']) && toBoolean_(r['有効フラグ']);
+    });
+    var assigned = 0;
+    for (var i = 0; i < wlRows.length; i += 1) {
+      if (String(wlRows[i]['ロールID'] || '') === roleId) assigned += 1;
+    }
+    if (assigned > 0) {
+      throw new Error('このロールは ' + assigned + ' 件のアカウントに割当中のため削除できません。先に再割当を行ってください。');
+    }
+    var oldName = String(found.row['ロール名'] || '');
+    txUpdateSettingsRow_(tx, table, found, { '削除フラグ': true, '更新日時': new Date().toISOString() });
+    audit = [roleAuditEntry_(callerEmail, roleId, 'ROLE_DELETE', 'ロール名', oldName, '(削除)')];
+    return { deleted: true, roleId: roleId };
   });
-  var assigned = 0;
-  for (var i = 0; i < wlRows.length; i += 1) {
-    if (String(wlRows[i]['ロールID'] || '') === roleId) assigned += 1;
-  }
-  if (assigned > 0) {
-    throw new Error('このロールは ' + assigned + ' 件のアカウントに割当中のため削除できません。先に再割当を行ってください。');
-  }
-  var row = found.row.slice();
-  var oldName = String(row[found.columns['ロール名']] || '');
-  row[found.columns['削除フラグ']] = true;
-  row[found.columns['更新日時']] = new Date().toISOString();
-  sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
-  appendRoleAuditLog_(callerEmail, roleId, 'ROLE_DELETE', 'ロール名', oldName, '(削除)');
+  if (outcome.alreadyApplied) return settingsWriteAnswer_(outcome);
+  var extra = {};
+  if (!appendSettingsAuditAfterCommit_(getOrCreateDatabase_(), audit, 'ロールの削除')) extra.auditLogFailed = true;
   clearAdminPermissionCaches_();
-  return { deleted: true, roleId: roleId };
+  return settingsWriteAnswer_(outcome, extra);
 }
 
+// 2026-12-20 docs/340 §14: 複製は行を足すので操作ID 必須。以前は saveRole_ を呼んでから複製の監査ログを書いており、
+// 応答が届かず押し直すと同じ名前で止まるか、名前を変えると 2 つ目ができた。作成と同じ計画（planRoleSave_）を 1 回の書き込みにした
 function duplicateRole_(payload) {
   var callerEmail = requireMasterForRoleWrite_(payload);
   var sourceRoleId = String((payload && payload.sourceRoleId) || '').trim();
   if (!sourceRoleId) throw new Error('sourceRoleId は必須です。');
-  var ss = getOrCreateDatabase_();
-  var sheet = ss.getSheetByName('T_権限ロール');
-  if (!sheet) throw new Error('T_権限ロール シートが見つかりません。');
-  var found = findRowByColumnValue_(sheet, 'ロールID', sourceRoleId);
-  if (!found) throw new Error('複製元ロールが見つかりません: ' + sourceRoleId);
-  var srcName = String(found.row[found.columns['ロール名']] || '');
-  var srcDesc = String(found.row[found.columns['説明']] || '');
-  var srcMenus = [];
-  try { var p = JSON.parse(String(found.row[found.columns['許可メニューJSON']] || '[]')); if (Array.isArray(p)) srcMenus = p.map(String); } catch (e) {}
-  var srcScope = String(found.row[found.columns['研修編集スコープ']] || 'ALL').toUpperCase();
-  var newName = String((payload && payload.newRoleName) || (srcName + ' (コピー)')).trim();
-  // saveRole_ を再利用 — masterOnly 等の検証を共通化
-  var result = saveRole_({
-    __adminSession: payload.__adminSession,
-    roleName: newName,
-    description: srcDesc,
-    allowedMenus: srcMenus,
-    trainingEditScope: srcScope,
+  var audit = [];
+  var outcome = runSettingsWrite_(payload, 'duplicateRole', true, function(tx, ss) {
+    var table = readSettingsTableForTx_(tx, 'T_権限ロール');
+    var found = null;
+    for (var f = 0; f < table.rows.length; f += 1) {
+      if (String(table.rows[f].row['ロールID'] || '') === sourceRoleId) { found = table.rows[f]; break; }
+    }
+    if (!found) throw new Error('複製元ロールが見つかりません: ' + sourceRoleId);
+    var srcName = String(found.row['ロール名'] || '');
+    var srcDesc = String(found.row['説明'] || '');
+    var srcMenus = [];
+    try { var p = JSON.parse(String(found.row['許可メニューJSON'] || '[]')); if (Array.isArray(p)) srcMenus = p.map(String); } catch (e) {}
+    var srcScope = String(found.row['研修編集スコープ'] || 'ALL').toUpperCase();
+    var newName = String((payload && payload.newRoleName) || (srcName + ' (コピー)')).trim();
+    // 作成と同じ計画 — masterOnly 等の検証を共通化
+    var planned = planRoleSave_(tx, ss, table, {
+      roleName: newName,
+      description: srcDesc,
+      allowedMenus: srcMenus,
+      trainingEditScope: srcScope,
+    }, callerEmail);
+    audit = planned.audit.concat([roleAuditEntry_(callerEmail, planned.result.roleId, 'ROLE_DUPLICATE', '複製元', sourceRoleId, planned.result.roleId)]);
+    return planned.result;
   });
-  appendRoleAuditLog_(callerEmail, result.roleId, 'ROLE_DUPLICATE', '複製元', sourceRoleId, result.roleId);
-  return result;
+  if (outcome.alreadyApplied) return settingsWriteAnswer_(outcome);
+  var extra = {};
+  if (!appendSettingsAuditAfterCommit_(getOrCreateDatabase_(), audit, 'ロールの複製')) extra.auditLogFailed = true;
+  clearAdminPermissionCaches_();
+  return settingsWriteAnswer_(outcome, extra);
 }
 
 function getAdminPermissionEntries_(ss) {
