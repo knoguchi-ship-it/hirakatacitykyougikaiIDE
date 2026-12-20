@@ -26,6 +26,7 @@ function extractFunction(source: string, name: string): string {
   throw new Error(`${name} の終端が見つからない`);
 }
 
+let auditCalls = 0;
 function runExport(payload: Record<string, unknown>, candidateKeys: string[]) {
   const candidates = candidateKeys.map((k) => ({
     targetKey: k, displayName: k, memberType: 'INDIVIDUAL', addressInvalidItems: [],
@@ -42,6 +43,8 @@ function runExport(payload: Record<string, unknown>, candidateKeys: string[]) {
     UrlFetchApp: { fetch: () => ({ getResponseCode: () => 200, getBlob: () => ({ getBytes: () => [65] }) }) },
     ScriptApp: { getOAuthToken: () => 'token' },
     DriveApp: { getFileById: () => ({ setTrashed() {} }) },
+    // 2026-12-20: 出力の監査ログ（中身は test:settings-masters-write で確かめる）。ここでは呼ばれたことだけを数える
+    appendMailingListExportAuditLog_: () => { auditCalls += 1; return true; },
   };
   const fn = new Function(...Object.keys(fakes), `${extractFunction(adminArtifact, 'generateMailingListExcel_')}
     return generateMailingListExcel_;`)(...Object.values(fakes));
@@ -53,6 +56,7 @@ test('★宛名リスト: 選んだ数と、今の発送条件から外れて出
   assert.equal(res.counts.byType.INDIVIDUAL, 2);
   assert.equal(res.counts.requested, 4);
   assert.equal(res.counts.excluded, 2, '外れた件数を返していない');
+  assert.ok(auditCalls >= 1, '出力したら持ち出しの記録（監査ログ）を残す');
 });
 
 test('★宛名リスト: 同じキーを重ねて送っても選んだ数は 1 件と数える', () => {
