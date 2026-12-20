@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { ApiClient } from '../services/api';
+import { useSubmitGuard } from '../shared/useSubmitGuard';
 import {
   Organization,
   OfficerMasterData,
@@ -113,8 +114,11 @@ const OrganizationSection: React.FC<{
   const [editing, setEditing] = useState<Organization | null>(null);
   const [form, setForm] = useState<OrgForm>(empty);
   const [formVisible, setFormVisible] = useState(false);
-  const [saving, setSaving] = useState(false);
+  // 2026-12-20 docs/340 §12（TRD §3.3 W4）: 保存・削除の二重押しは同期的な印で止め、送信中はフォーム・一覧の操作も止める（下の fieldset）。
+  // deleting は「どの行を削除中か」の表示だけ
+  const { busy, run } = useSubmitGuard();
   const [deleting, setDeleting] = useState<string | null>(null);
+  const saving = busy && deleting === null;
   const [error, setError] = useState<string | null>(null);
   // ラベルと入力欄を結び付ける id（見えているラベルだけでは支援技術に伝わらない）
   const uid = React.useId();
@@ -140,44 +144,46 @@ const OrganizationSection: React.FC<{
       setError('組織コードと組織名は必須です。');
       return;
     }
-    setSaving(true);
-    setError(null);
-    try {
-      await api.saveOrganization({
-        organizationCode: form.code.trim().toUpperCase(),
-        organizationName: form.name.trim(),
-        organizationType: form.type,
-        displayOrder: form.order ? Number(form.order) : 0,
-        allOfficerVisible: form.allOfficerVisible,
-        enabled: form.enabled,
-      });
-      const updated = await api.getOfficerMasterData();
-      setData(updated);
-      closeForm();
-    } catch (e: any) {
-      setError(e?.message || '保存に失敗しました。');
-    } finally {
-      setSaving(false);
-    }
+    await run(async () => {
+      setError(null);
+      try {
+        await api.saveOrganization({
+          organizationCode: form.code.trim().toUpperCase(),
+          organizationName: form.name.trim(),
+          organizationType: form.type,
+          displayOrder: form.order ? Number(form.order) : 0,
+          allOfficerVisible: form.allOfficerVisible,
+          enabled: form.enabled,
+        });
+        const updated = await api.getOfficerMasterData();
+        setData(updated);
+        closeForm();
+      } catch (e: any) {
+        setError(e?.message || '保存に失敗しました。');
+      }
+    });
   };
 
   const handleDelete = async (org: Organization) => {
     if (!window.confirm(`「${org.組織名}」を削除しますか？\n役職が登録されている場合は削除できません。`)) return;
-    setDeleting(org.組織コード);
-    try {
-      await api.deleteOrganization({ organizationCode: org.組織コード });
-      const updated = await api.getOfficerMasterData();
-      setData(updated);
-    } catch (e: any) {
-      alert(e?.message || '削除に失敗しました。');
-    } finally {
-      setDeleting(null);
-    }
+    await run(async () => {
+      setDeleting(org.組織コード);
+      try {
+        await api.deleteOrganization({ organizationCode: org.組織コード });
+        const updated = await api.getOfficerMasterData();
+        setData(updated);
+      } catch (e: any) {
+        alert(e?.message || '削除に失敗しました。');
+      } finally {
+        setDeleting(null);
+      }
+    });
   };
 
   const orgs = data.organizations.filter(o => !o.削除フラグ).sort((a, b) => (a.表示順 || 0) - (b.表示順 || 0));
 
   return (
+    <fieldset disabled={busy} className="contents">
     <div className="space-y-3">
       <SubSectionHeader title="組織マスタ" count={orgs.length} onAdd={openAdd} />
       <p className="text-xs text-slate-500">本部・委員会などの組織単位を管理します。役職はこの組織に紐づきます。</p>
@@ -314,6 +320,7 @@ const OrganizationSection: React.FC<{
         </div>
       )}
     </div>
+    </fieldset>
   );
 };
 
@@ -340,8 +347,11 @@ const RoleSection: React.FC<{
   const [editing, setEditing] = useState<OfficerRole | null>(null);
   const [form, setForm] = useState<RoleForm>(empty);
   const [formVisible, setFormVisible] = useState(false);
-  const [saving, setSaving] = useState(false);
+  // 2026-12-20 docs/340 §12（TRD §3.3 W4）: 保存・削除の二重押しは同期的な印で止め、送信中はフォーム・一覧の操作も止める（下の fieldset）。
+  // deleting は「どの行を削除中か」の表示だけ
+  const { busy, run } = useSubmitGuard();
   const [deleting, setDeleting] = useState<string | null>(null);
+  const saving = busy && deleting === null;
   const [error, setError] = useState<string | null>(null);
   // ラベルと入力欄を結び付ける id（見えているラベルだけでは支援技術に伝わらない）
   const uid = React.useId();
@@ -360,39 +370,40 @@ const RoleSection: React.FC<{
       setError('役職コード・役職名・組織は必須です。');
       return;
     }
-    setSaving(true);
-    setError(null);
-    try {
-      await api.saveOfficerRole({
-        roleCode: form.code.trim().toUpperCase(),
-        roleName: form.name.trim(),
-        organizationCode: form.orgCode,
-        isChairman: form.isChairman,
-        displayOrder: form.order ? Number(form.order) : 0,
-        enabled: form.enabled,
-      });
-      const updated = await api.getOfficerMasterData();
-      setData(updated);
-      closeForm();
-    } catch (e: any) {
-      setError(e?.message || '保存に失敗しました。');
-    } finally {
-      setSaving(false);
-    }
+    await run(async () => {
+      setError(null);
+      try {
+        await api.saveOfficerRole({
+          roleCode: form.code.trim().toUpperCase(),
+          roleName: form.name.trim(),
+          organizationCode: form.orgCode,
+          isChairman: form.isChairman,
+          displayOrder: form.order ? Number(form.order) : 0,
+          enabled: form.enabled,
+        });
+        const updated = await api.getOfficerMasterData();
+        setData(updated);
+        closeForm();
+      } catch (e: any) {
+        setError(e?.message || '保存に失敗しました。');
+      }
+    });
   };
 
   const handleDelete = async (role: OfficerRole) => {
     if (!window.confirm(`「${role.役職名}」を削除しますか？\n役員割当て中の場合は削除できません。`)) return;
-    setDeleting(role.役職コード);
-    try {
-      await api.deleteOfficerRole({ roleCode: role.役職コード });
-      const updated = await api.getOfficerMasterData();
-      setData(updated);
-    } catch (e: any) {
-      alert(e?.message || '削除に失敗しました。');
-    } finally {
-      setDeleting(null);
-    }
+    await run(async () => {
+      setDeleting(role.役職コード);
+      try {
+        await api.deleteOfficerRole({ roleCode: role.役職コード });
+        const updated = await api.getOfficerMasterData();
+        setData(updated);
+      } catch (e: any) {
+        alert(e?.message || '削除に失敗しました。');
+      } finally {
+        setDeleting(null);
+      }
+    });
   };
 
   // 組織コードで役職をグループ化して表示
@@ -400,6 +411,7 @@ const RoleSection: React.FC<{
   const roles = data.roles.filter(r => !r.削除フラグ).sort((a, b) => (a.表示順 || 0) - (b.表示順 || 0));
 
   return (
+    <fieldset disabled={busy} className="contents">
     <div className="space-y-3">
       <SubSectionHeader title="役職マスタ" count={roles.length} onAdd={openAdd} />
       <p className="text-xs text-slate-500">各組織に属する役職を定義します。委員長フラグは将来の承認ワークフローで使用します。</p>
@@ -540,6 +552,7 @@ const RoleSection: React.FC<{
         </div>
       )}
     </div>
+    </fieldset>
   );
 };
 
@@ -569,8 +582,11 @@ const PaymentTypeSection: React.FC<{
   const [editing, setEditing] = useState<PaymentType | null>(null);
   const [form, setForm] = useState<PaymentTypeForm>(empty);
   const [formVisible, setFormVisible] = useState(false);
-  const [saving, setSaving] = useState(false);
+  // 2026-12-20 docs/340 §12（TRD §3.3 W4）: 保存・削除の二重押しは同期的な印で止め、送信中はフォーム・一覧の操作も止める（下の fieldset）。
+  // deleting は「どの行を削除中か」の表示だけ
+  const { busy, run } = useSubmitGuard();
   const [deleting, setDeleting] = useState<string | null>(null);
+  const saving = busy && deleting === null;
   const [error, setError] = useState<string | null>(null);
   // ラベルと入力欄を結び付ける id（見えているラベルだけでは支援技術に伝わらない）
   const uid = React.useId();
@@ -589,43 +605,45 @@ const PaymentTypeSection: React.FC<{
       setError('種別コードと種別名は必須です。');
       return;
     }
-    setSaving(true);
-    setError(null);
-    try {
-      await api.savePaymentType({
-        typeCode: form.code.trim().toUpperCase(),
-        typeName: form.name.trim(),
-        scope: form.scope,
-        displayOrder: form.order ? Number(form.order) : 0,
-        enabled: form.enabled,
-      });
-      const updated = await api.getOfficerMasterData();
-      setData(updated);
-      closeForm();
-    } catch (e: any) {
-      setError(e?.message || '保存に失敗しました。');
-    } finally {
-      setSaving(false);
-    }
+    await run(async () => {
+      setError(null);
+      try {
+        await api.savePaymentType({
+          typeCode: form.code.trim().toUpperCase(),
+          typeName: form.name.trim(),
+          scope: form.scope,
+          displayOrder: form.order ? Number(form.order) : 0,
+          enabled: form.enabled,
+        });
+        const updated = await api.getOfficerMasterData();
+        setData(updated);
+        closeForm();
+      } catch (e: any) {
+        setError(e?.message || '保存に失敗しました。');
+      }
+    });
   };
 
   const handleDelete = async (pt: PaymentType) => {
     if (!window.confirm(`「${pt.種別名}」を削除しますか？\n使用中の場合は削除できません。`)) return;
-    setDeleting(pt.種別コード);
-    try {
-      await api.deletePaymentType({ typeCode: pt.種別コード });
-      const updated = await api.getOfficerMasterData();
-      setData(updated);
-    } catch (e: any) {
-      alert(e?.message || '削除に失敗しました。');
-    } finally {
-      setDeleting(null);
-    }
+    await run(async () => {
+      setDeleting(pt.種別コード);
+      try {
+        await api.deletePaymentType({ typeCode: pt.種別コード });
+        const updated = await api.getOfficerMasterData();
+        setData(updated);
+      } catch (e: any) {
+        alert(e?.message || '削除に失敗しました。');
+      } finally {
+        setDeleting(null);
+      }
+    });
   };
 
   const types = data.paymentTypes.filter(t => !t.削除フラグ).sort((a, b) => (a.表示順 || 0) - (b.表示順 || 0));
 
   return (
+    <fieldset disabled={busy} className="contents">
     <div className="space-y-3">
       <SubSectionHeader title="支払い種別マスタ" count={types.length} onAdd={openAdd} />
       <p className="text-xs text-slate-500">役員報酬・活動費などの支払い・請求種別を管理します。</p>
@@ -748,6 +766,7 @@ const PaymentTypeSection: React.FC<{
         </div>
       )}
     </div>
+    </fieldset>
   );
 };
 
@@ -774,8 +793,11 @@ const WorkCategorySection: React.FC<{
   const [editing, setEditing] = useState<WorkCategory | null>(null);
   const [form, setForm] = useState<WorkCategoryForm>(empty);
   const [formVisible, setFormVisible] = useState(false);
-  const [saving, setSaving] = useState(false);
+  // 2026-12-20 docs/340 §12（TRD §3.3 W4）: 保存・削除の二重押しは同期的な印で止め、送信中はフォーム・一覧の操作も止める（下の fieldset）。
+  // deleting は「どの行を削除中か」の表示だけ
+  const { busy, run } = useSubmitGuard();
   const [deleting, setDeleting] = useState<string | null>(null);
+  const saving = busy && deleting === null;
   const [error, setError] = useState<string | null>(null);
   // ラベルと入力欄を結び付ける id（見えているラベルだけでは支援技術に伝わらない）
   const uid = React.useId();
@@ -806,39 +828,40 @@ const WorkCategorySection: React.FC<{
       setError('単価は0円以上の数値で入力してください。');
       return;
     }
-    setSaving(true);
-    setError(null);
-    try {
-      await api.saveWorkCategory({
-        categoryCode: form.code.trim().toUpperCase(),
-        categoryName: form.name.trim(),
-        organizationCode: form.orgCode,
-        unitPrice,
-        displayOrder: form.order ? Number(form.order) : 0,
-        enabled: form.enabled,
-      });
-      const updated = await api.getOfficerMasterData();
-      setData(updated);
-      closeForm();
-    } catch (e: any) {
-      setError(e?.message || '保存に失敗しました。');
-    } finally {
-      setSaving(false);
-    }
+    await run(async () => {
+      setError(null);
+      try {
+        await api.saveWorkCategory({
+          categoryCode: form.code.trim().toUpperCase(),
+          categoryName: form.name.trim(),
+          organizationCode: form.orgCode,
+          unitPrice,
+          displayOrder: form.order ? Number(form.order) : 0,
+          enabled: form.enabled,
+        });
+        const updated = await api.getOfficerMasterData();
+        setData(updated);
+        closeForm();
+      } catch (e: any) {
+        setError(e?.message || '保存に失敗しました。');
+      }
+    });
   };
 
   const handleDelete = async (category: WorkCategory) => {
     if (!window.confirm(`「${category.業務分類名}」を削除しますか？\n使用中の場合は削除できません。`)) return;
-    setDeleting(category.業務分類コード);
-    try {
-      await api.deleteWorkCategory({ categoryCode: category.業務分類コード });
-      const updated = await api.getOfficerMasterData();
-      setData(updated);
-    } catch (e: any) {
-      alert(e?.message || '削除に失敗しました。');
-    } finally {
-      setDeleting(null);
-    }
+    await run(async () => {
+      setDeleting(category.業務分類コード);
+      try {
+        await api.deleteWorkCategory({ categoryCode: category.業務分類コード });
+        const updated = await api.getOfficerMasterData();
+        setData(updated);
+      } catch (e: any) {
+        alert(e?.message || '削除に失敗しました。');
+      } finally {
+        setDeleting(null);
+      }
+    });
   };
 
   const orgMap = Object.fromEntries(data.organizations.map(o => [o.組織コード, o.組織名]));
@@ -848,6 +871,7 @@ const WorkCategorySection: React.FC<{
   });
 
   return (
+    <fieldset disabled={busy} className="contents">
     <div className="space-y-3">
       <SubSectionHeader title="業務分類マスタ" count={categories.length} onAdd={openAdd} />
       <p className="text-xs text-slate-500">活動報告の業務内容と単価を管理します。会員側では選択した業務分類の単価が自動で請求金額になります。</p>
@@ -979,6 +1003,7 @@ const WorkCategorySection: React.FC<{
         </div>
       )}
     </div>
+    </fieldset>
   );
 };
 

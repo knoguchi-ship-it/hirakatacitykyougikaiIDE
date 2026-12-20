@@ -6,6 +6,7 @@ import MasterOptionList from './MasterOptionList';
 import { EMAIL_PATTERN, CARE_MANAGER_NO_PATTERN, CARE_MANAGER_NO_RELAXED_PATTERN, POSTAL_CODE_PATTERN, PHONE_PATTERN } from '../shared/validators';
 import { AnnualFeeRecord, Member, MemberType, PaymentStatus, Staff, StaffRole, AdminDashboardMemberRow, ConvertMemberTypePayload, ConvertMemberTypeResult } from '../types';
 import { api } from '../services/api';
+import { useSubmitGuard } from '../shared/useSubmitGuard';
 import PostalCodeInput from './PostalCodeInput';
 import { matchesSearchQuery } from '../utils/search';
 import { isValidFullwidthKatakana, normalizeKana } from '../utils/kanaNormalize';
@@ -274,6 +275,9 @@ const MemberDetailAdmin: React.FC<MemberDetailAdminProps> = ({ member, businessM
   const [annualFeeDrafts, setAnnualFeeDrafts] = useState<AnnualFeeEditDraft[]>(() => normalizeAnnualFeeDrafts(member.annualFeeHistory || []));
   const [initialAnnualFeeSnapshot, setInitialAnnualFeeSnapshot] = useState(() => normalizeAnnualFeeSnapshot(normalizeAnnualFeeDrafts(member.annualFeeHistory || [])));
   const [annualFeeSavingYear, setAnnualFeeSavingYear] = useState<number | null>(null);
+  // 2026-12-20 docs/340 §12（TRD §3.3 W4）: 年会費の保存は同期的な印で止める（どの年度の行も、送信中は押せない）。
+  // annualFeeSavingYear は「どの行を保存中か」の表示だけ
+  const annualFeeGuard = useSubmitGuard();
   const [annualFeeErrors, setAnnualFeeErrors] = useState<Record<number, string>>({});
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -724,58 +728,62 @@ const MemberDetailAdmin: React.FC<MemberDetailAdminProps> = ({ member, businessM
       setAnnualFeeErrors((prev) => ({ ...prev, [draft.year]: '備考は 2000 文字以内で入力してください。' }));
       return;
     }
-    try {
-      setAnnualFeeSavingYear(draft.year);
-      setError(null);
-      setSuccessMsg(null);
-      const saved = await api.saveAnnualFeeRecord({
-        id: draft.id || undefined,
-        memberId: String(form.id),
-        year: draft.year,
-        status: draft.status,
-        confirmedDate: draft.status === PaymentStatus.PAID ? draft.confirmedDate : '',
-        note: draft.note,
-      });
-      const nextAnnualFeeDrafts = annualFeeDrafts
-        .map((record) => record.year === saved.year
-          ? {
-            id: saved.id,
-            year: saved.year,
-            status: saved.status,
-            confirmedDate: saved.confirmedDate || '',
-            amount: saved.amount,
-            note: saved.note || '',
-            updatedAt: saved.updatedAt || '',
-          }
-          : record)
-        .sort((a, b) => b.year - a.year);
-      setAnnualFeeDrafts(nextAnnualFeeDrafts);
-      setInitialAnnualFeeSnapshot(normalizeAnnualFeeSnapshot(nextAnnualFeeDrafts));
-      setAnnualFeeErrors((prev) => {
-        const { [draft.year]: _removed, ...rest } = prev;
-        return rest;
-      });
-      const nextMember = {
-        ...(form as Member),
-        annualFeeHistory: nextAnnualFeeDrafts.map((record) => ({
-          id: record.id,
-          year: record.year,
-          status: record.status,
-          confirmedDate: record.confirmedDate,
-          amount: record.amount,
-          note: record.note,
-          updatedAt: record.updatedAt,
-        })),
-      };
-      setForm(nextMember as EditableMemberForm);
-      setInitialSnapshot(normalizeEditableMember(nextMember as EditableMemberForm));
-      setSuccessMsg(`${saved.year}年度の年会費情報を保存しました。`);
-      onSaved(nextMember);
-    } catch (e) {
-      setAnnualFeeErrors((prev) => ({ ...prev, [draft.year]: e instanceof Error ? e.message : '年会費情報の保存に失敗しました。' }));
-    } finally {
-      setAnnualFeeSavingYear(null);
-    }
+    await annualFeeGuard.run(async () => {
+      try {
+        setAnnualFeeSavingYear(draft.year);
+        setError(null);
+        setSuccessMsg(null);
+        const result = await api.saveAnnualFeeRecord({
+          id: draft.id || undefined,
+          memberId: String(form.id),
+          year: draft.year,
+          status: draft.status,
+          confirmedDate: draft.status === PaymentStatus.PAID ? draft.confirmedDate : '',
+          note: draft.note,
+        });
+        // 照会で戻った結果・2 回目の送信の結果（結果の要約）には備考・更新日時が無いので、送った値で補う
+        const saved = { ...result, note: result.note ?? draft.note, updatedAt: result.updatedAt ?? '' };
+        const nextAnnualFeeDrafts = annualFeeDrafts
+          .map((record) => record.year === saved.year
+            ? {
+              id: saved.id,
+              year: saved.year,
+              status: saved.status,
+              confirmedDate: saved.confirmedDate || '',
+              amount: saved.amount,
+              note: saved.note || '',
+              updatedAt: saved.updatedAt || '',
+            }
+            : record)
+          .sort((a, b) => b.year - a.year);
+        setAnnualFeeDrafts(nextAnnualFeeDrafts);
+        setInitialAnnualFeeSnapshot(normalizeAnnualFeeSnapshot(nextAnnualFeeDrafts));
+        setAnnualFeeErrors((prev) => {
+          const { [draft.year]: _removed, ...rest } = prev;
+          return rest;
+        });
+        const nextMember = {
+          ...(form as Member),
+          annualFeeHistory: nextAnnualFeeDrafts.map((record) => ({
+            id: record.id,
+            year: record.year,
+            status: record.status,
+            confirmedDate: record.confirmedDate,
+            amount: record.amount,
+            note: record.note,
+            updatedAt: record.updatedAt,
+          })),
+        };
+        setForm(nextMember as EditableMemberForm);
+        setInitialSnapshot(normalizeEditableMember(nextMember as EditableMemberForm));
+        setSuccessMsg(`${saved.year}年度の年会費情報を保存しました。`);
+        onSaved(nextMember);
+      } catch (e) {
+        setAnnualFeeErrors((prev) => ({ ...prev, [draft.year]: e instanceof Error ? e.message : '年会費情報の保存に失敗しました。' }));
+      } finally {
+        setAnnualFeeSavingYear(null);
+      }
+    });
   };
 
   // ── v376.55: パスワード管理（認証アカウント一覧の遅延読込 → 認証IDでリセット） ──
@@ -1621,7 +1629,8 @@ const MemberDetailAdmin: React.FC<MemberDetailAdminProps> = ({ member, businessM
                   initialAnnualFeeSnapshot.find((initial) => initial.year === record.year),
                 );
                 const rowError = annualFeeErrors[record.year];
-                const rowBusy = annualFeeSavingYear === record.year;
+                const rowBusy = annualFeeGuard.busy;
+                const rowSaving = annualFeeSavingYear === record.year;
                 const statusTone = record.status === PaymentStatus.PAID
                   ? 'bg-green-50 text-green-700 border-green-200'
                   : 'bg-red-50 text-red-700 border-red-200';
@@ -1683,7 +1692,7 @@ const MemberDetailAdmin: React.FC<MemberDetailAdminProps> = ({ member, businessM
                         disabled={rowBusy || !rowDirty}
                         className="rounded-lg bg-primary-600 px-4 py-2 text-sm font-medium text-white hover:bg-primary-700 disabled:opacity-50"
                       >
-                        {rowBusy ? '保存中...' : rowDirty ? '保存' : '変更なし'}
+                        {rowSaving ? '保存中...' : rowDirty ? '保存' : '変更なし'}
                       </button>
                       {rowError && (
                         <p className="mt-2 max-w-[220px] text-xs text-red-600" role="alert">{rowError}</p>

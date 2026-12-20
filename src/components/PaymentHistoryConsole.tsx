@@ -15,6 +15,7 @@ import {
   PaymentRecord,
 } from '../shared/types';
 import { officerPersonKey, officerPersonRefFromKey } from '../shared/officerPerson';
+import { useSubmitGuard } from '../shared/useSubmitGuard';
 
 /** 請求管理から渡される請求。支払い登録の明細に結び付け、保存時にサーバが請求を「支払い済み」にする */
 interface InitialClaim { claimId: string; memberId: string; staffId?: string; amount: number; typeCode: string }
@@ -325,20 +326,22 @@ const PaymentRow: React.FC<{
   api: ApiClient;
   onDeleted: () => void;
 }> = ({ payment, expanded, onToggle, typeMap, roleMap, orgMap, api, onDeleted }) => {
-  const [deleting, setDeleting] = useState(false);
+  // 2026-12-20 docs/340 §12（TRD §3.3 W4）: 削除の二重押しは同期的な印で止める（deleting は表示だけ）
+  const { busy: deleting, run } = useSubmitGuard();
 
   const handleDelete = async () => {
+    if (deleting) return;
     if (!window.confirm(
       `この支払い記録を削除しますか？\n受取人: ${payment.表示名}\n支払い日: ${payment.支払い日}\n合計: ¥${Number(payment.合計金額 || 0).toLocaleString('ja-JP')}\n\n※削除すると紐づく請求の状態も「承認済み」に戻ります。`
     )) return;
-    setDeleting(true);
-    try {
-      await api.deletePayment({ paymentId: payment.支払いID });
-      onDeleted();
-    } catch (e: any) {
-      alert(e?.message || '削除に失敗しました。');
-      setDeleting(false);
-    }
+    await run(async () => {
+      try {
+        await api.deletePayment({ paymentId: payment.支払いID });
+        onDeleted();
+      } catch (e: any) {
+        alert(e?.message || '削除に失敗しました。');
+      }
+    });
   };
 
   return (
@@ -511,7 +514,8 @@ const PaymentForm: React.FC<{
     ? [{ ...newLine(), claimId: initialClaim.claimId, typeCode: initialClaim.typeCode, amount: initialClaim.amount ? String(initialClaim.amount) : '', note: '請求 ' + initialClaim.claimId + ' の支払い' }]
     : [newLine()]);
   const [errors, setErrors] = useState<FormErrors>({});
-  const [saving, setSaving] = useState(false);
+  // 2026-12-20 docs/340 §12（TRD §3.3 W4）: 登録の二重押しは同期的な印で止める。saving は表示（フォーム全体・キャンセルを止める）だけ
+  const { busy: saving, run } = useSubmitGuard();
   const [serverError, setServerError] = useState<string | null>(null);
 
   const activeTypes = masterData.paymentTypes.filter(t => !t.削除フラグ && t.有効フラグ).sort((a, b) => (a.表示順 || 0) - (b.表示順 || 0));
@@ -581,39 +585,38 @@ const PaymentForm: React.FC<{
   };
 
   const handleSave = async () => {
-    if (!validate()) return;
-    setSaving(true);
-    setServerError(null);
-    try {
-      await api.savePayment({
-        ...officerPersonRefFromKey(memberId),
-        paymentDate,
-        paymentMethod,
-        totalAmount,
-        note: formNote,
-        lines: lines.map(l => ({
-          typeCode: l.typeCode,
-          roleCode: l.roleCode || undefined,
-          organizationCode: l.organizationCode || undefined,
-          amount: Number(l.amount),
-          periodFrom: l.periodFrom || undefined,
-          periodTo: l.periodTo || undefined,
-          note: l.note || undefined,
-          claimId: l.claimId || undefined,
-        })),
-      });
-      onSaved();
-    } catch (e: any) {
-      setServerError(e?.message || '保存に失敗しました。');
-    } finally {
-      setSaving(false);
-    }
+    if (saving || !validate()) return;
+    await run(async () => {
+      setServerError(null);
+      try {
+        await api.savePayment({
+          ...officerPersonRefFromKey(memberId),
+          paymentDate,
+          paymentMethod,
+          totalAmount,
+          note: formNote,
+          lines: lines.map(l => ({
+            typeCode: l.typeCode,
+            roleCode: l.roleCode || undefined,
+            organizationCode: l.organizationCode || undefined,
+            amount: Number(l.amount),
+            periodFrom: l.periodFrom || undefined,
+            periodTo: l.periodTo || undefined,
+            note: l.note || undefined,
+            claimId: l.claimId || undefined,
+          })),
+        });
+        onSaved();
+      } catch (e: any) {
+        setServerError(e?.message || '保存に失敗しました。');
+      }
+    });
   };
 
   const todayStr = new Date().toISOString().slice(0, 10);
 
   return (
-    <div className="rounded-xl border border-primary-200 bg-primary-50/40 p-6 space-y-6">
+    <fieldset disabled={saving} className="min-w-0 rounded-xl border border-primary-200 bg-primary-50/40 p-6 space-y-6">
       <h3 className="text-base font-semibold text-primary-800">新規支払い登録</h3>
       {initialClaim && (
         <p className="rounded-lg border border-primary-200 bg-white px-3 py-2 text-sm text-primary-800">
@@ -835,7 +838,7 @@ const PaymentForm: React.FC<{
         </button>
         <button type="button" onClick={onCancel} className={btnSec}>キャンセル</button>
       </div>
-    </div>
+    </fieldset>
   );
 };
 

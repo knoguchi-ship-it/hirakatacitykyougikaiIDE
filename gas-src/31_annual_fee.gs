@@ -355,92 +355,137 @@ function getAnnualFeeAdminData_(payload) {
   return result;
 }
 
+// ── 年会費の書き込み（2026-12-20・TRD §3.3 W1〜W8・データ・IF §15.9・docs/340 §12）────────────────────
+// 1 件の保存・一括の保存とも、操作ID 必須。鍵の中で、読む → 全部確かめる → 計画 → 年会費の行・更新履歴・
+// （一括の前年度末退会では）会員の行と認証アカウントの停止・操作記録を 1 回の一括書き込みで書く（runOfficerMoneyWrite_）。
+// 以前は退会の会員・年会費の行・更新履歴を別々に書き、途中で止まると一部だけ保存されていた。
+// キャッシュの消去と退会の監査ログは書けた後・鍵の外（W5・E2）。結果の要約に備考を入れない。
+var ANNUAL_FEE_TABLE_ = 'T_年会費納入履歴';
+var ANNUAL_FEE_LOG_TABLE_ = 'T_年会費更新履歴';
+var ANNUAL_FEE_COLUMNS_ = ['年会費履歴ID', '会員ID', '対象年度', '会費納入状態コード', '納入確認日', '金額', '備考', '作成日時', '更新日時', '削除フラグ'];
+var ANNUAL_FEE_LOG_COLUMNS_ = ['年会費更新履歴ID', '年会費履歴ID', '会員ID', '対象年度', '操作種別', '更新前JSON', '更新後JSON', '実行者メール', '実行日時'];
+var ANNUAL_FEE_ANOMALY_LABEL_ = '年会費';
+
+// 年会費の書き込みが読むもの（会員・年会費・会員種別の年会費。1 リクエストで 1 回ずつ・W8）
+function readAnnualFeeWriteContext_(tx, ss) {
+  var feeHeaders = txHeaders_(tx, ANNUAL_FEE_TABLE_);
+  assertOfficerMoneyColumns_(ss, ANNUAL_FEE_TABLE_, feeHeaders, ANNUAL_FEE_COLUMNS_, ANNUAL_FEE_ANOMALY_LABEL_);
+  assertOfficerMoneyColumns_(ss, ANNUAL_FEE_LOG_TABLE_, txHeaders_(tx, ANNUAL_FEE_LOG_TABLE_), ANNUAL_FEE_LOG_COLUMNS_, ANNUAL_FEE_ANOMALY_LABEL_);
+  var members = {};
+  getRowsAsObjects_(ss, 'T_会員').forEach(function(m) {
+    var id = String(m['会員ID'] || '');
+    if (id && !members[id]) members[id] = m; // 今までどおり最初の行
+  });
+  // 読んだ行（オブジェクト）を annualFeeSheetRowToObject_ で読むための「列名 → 列名」
+  var nameCols = {};
+  feeHeaders.forEach(function(h) { nameCols[h] = h; });
+  return { members: members, feeRows: getRowsAsObjects_(ss, ANNUAL_FEE_TABLE_), nameCols: nameCols, amountMap: getAnnualFeeAmountMap_(ss) };
+}
+
+function annualFeeMemberForWrite_(ctx, memberId, notFoundMessage) {
+  var member = ctx.members[memberId];
+  if (!member || toBoolean_(member['削除フラグ'])) throw new Error(notFoundMessage);
+  return member;
+}
+
+// 同じ会員・同じ年度の行（削除の印があっても今までどおり対象）。2 行あればデータの異常で止める（W1・W6）
+function findAnnualFeeRowForWrite_(ss, ctx, memberId, year) {
+  var found = null;
+  for (var i = 0; i < ctx.feeRows.length; i += 1) {
+    var row = ctx.feeRows[i];
+    if (String(row['会員ID'] || '') !== String(memberId) || Number(row['対象年度'] || 0) !== Number(year)) continue;
+    if (found) {
+      failOfficerMoneyAnomaly_(ss, '表「' + ANNUAL_FEE_TABLE_ + '」に同じ会員・同じ年度の行が 2 行あります（会員ID ' + memberId + '・年度 ' + year + '）。', ANNUAL_FEE_ANOMALY_LABEL_);
+    }
+    found = { index: i, row: row };
+  }
+  return found;
+}
+
+function findAnnualFeeRowById_(ss, ctx, recordId) {
+  var found = null;
+  for (var i = 0; i < ctx.feeRows.length; i += 1) {
+    if (String(ctx.feeRows[i]['年会費履歴ID'] || '') !== String(recordId)) continue;
+    if (found) failOfficerMoneyAnomaly_(ss, '表「' + ANNUAL_FEE_TABLE_ + '」に同じ年会費履歴IDの行が 2 行あります。', ANNUAL_FEE_ANOMALY_LABEL_);
+    found = { index: i, row: ctx.feeRows[i] };
+  }
+  return found;
+}
+
+// 年会費の行（無ければ追加・あれば差分セル）と更新履歴の行を計画に積む。値は以前の setValues と同じ
+function planAnnualFeeRecord_(tx, ctx, request, target, member, actorEmail, nowIso) {
+  var recordId = target ? String(target.row['年会費履歴ID'] || '') : Utilities.getUuid();
+  var values = {
+    '年会費履歴ID': recordId,
+    '会員ID': request.memberId,
+    '対象年度': request.year,
+    '会費納入状態コード': request.status,
+    '納入確認日': request.status === 'PAID' ? request.confirmedDate : '',
+    '金額': resolveAnnualFeeAmount_(member, ctx.amountMap, 0),
+    '備考': request.note,
+    '更新日時': nowIso,
+    '削除フラグ': false,
+  };
+  if (!target || !String(target.row['作成日時'] || '')) values['作成日時'] = nowIso;
+  if (target) txUpdateOfficerMoneyRow_(tx, ANNUAL_FEE_TABLE_, target, values);
+  else txAppend_(tx, ANNUAL_FEE_TABLE_, values);
+  var beforeRecord = target ? annualFeeSheetRowToObject_(target.row, ctx.nameCols) : null;
+  var afterRecord = annualFeeSheetRowToObject_(Object.assign({}, target ? target.row : {}, values), ctx.nameCols);
+  txAppend_(tx, ANNUAL_FEE_LOG_TABLE_, {
+    '年会費更新履歴ID': Utilities.getUuid(),
+    '年会費履歴ID': recordId,
+    '会員ID': request.memberId,
+    '対象年度': request.year,
+    '操作種別': target ? 'UPDATE' : 'CREATE',
+    '更新前JSON': beforeRecord ? JSON.stringify(beforeRecord) : '',
+    '更新後JSON': JSON.stringify(afterRecord),
+    '実行者メール': actorEmail,
+    '実行日時': nowIso,
+  });
+  return { recordId: recordId, created: !target, afterRecord: afterRecord };
+}
+
+// 書けた後・鍵の外で消すキャッシュ（以前の保存が鍵の中で消していたもの）
+function clearAnnualFeeWriteCaches_(years) {
+  var seen = {};
+  for (var i = 0; i < years.length; i += 1) {
+    if (seen[years[i]]) continue;
+    seen[years[i]] = true;
+    clearAnnualFeeAdminCache_(years[i]);
+  }
+  clearAllDataCache_();
+  clearAdminDashboardCache_();
+  clearTrainingManagementCache_();
+}
+
 function saveAnnualFeeRecord_(payload) {
   var request = validateAnnualFeePayload_(payload);
-  var ss = getOrCreateDatabase_();
-  initializeSchemaIfNeeded_(ss);
-
-  var memberSheet = ss.getSheetByName('T_会員');
-  var memberFound = findRowByColumnValue_(memberSheet, '会員ID', request.memberId);
-  if (!memberFound || toBoolean_(memberFound.row[memberFound.columns['削除フラグ']])) {
-    throw new Error('対象会員が見つかりません。');
-  }
-  var memberRowObj = annualFeeMemberObject_(memberFound.row, memberFound.columns);
-  assertAnnualFeeEligibleMemberForYear_(memberRowObj, request.year);
-  var amountMap = getAnnualFeeAmountMap_(ss);
-  var resolvedAmount = resolveAnnualFeeAmount_(memberRowObj, amountMap, 0);
   var actorEmail = String(Session.getActiveUser().getEmail() || '').toLowerCase();
-
-  var lock = LockService.getScriptLock();
-  lock.waitLock(5000);
-  try {
-    var feeSheet = ss.getSheetByName('T_年会費納入履歴');
-    if (!feeSheet) throw new Error('T_年会費納入履歴 シートが見つかりません。');
-    var duplicate = findAnnualFeeRowByMemberYear_(feeSheet, request.memberId, request.year);
-    var foundById = request.id ? findRowByColumnValue_(feeSheet, '年会費履歴ID', request.id) : null;
-
+  var shown = {};
+  var outcome = runOfficerMoneyWrite_(payload, 'saveAnnualFeeRecord', function(tx, ss) {
+    var ctx = readAnnualFeeWriteContext_(tx, ss);
+    var member = annualFeeMemberForWrite_(ctx, request.memberId, '対象会員が見つかりません。');
+    assertAnnualFeeEligibleMemberForYear_(member, request.year);
+    var duplicate = findAnnualFeeRowForWrite_(ss, ctx, request.memberId, request.year);
+    var foundById = request.id ? findAnnualFeeRowById_(ss, ctx, request.id) : null;
     if (request.id) {
-      if (!foundById) {
-        throw new Error('更新対象の年会費レコードが見つかりません。');
-      }
-      if (duplicate && duplicate.rowNumber !== foundById.rowNumber) {
-        throw new Error('同じ会員・同じ年度の年会費レコードが既に存在します。');
-      }
+      if (!foundById) throw new Error('更新対象の年会費レコードが見つかりません。');
+      if (duplicate && duplicate.index !== foundById.index) throw new Error('同じ会員・同じ年度の年会費レコードが既に存在します。');
     } else if (duplicate) {
       throw new Error('同じ会員・同じ年度の年会費レコードが既に存在します。');
     }
-
-    var target = foundById || duplicate;
-    var cols = target ? target.columns : buildColumnIndex_(feeSheet);
-    requireColumns_(cols, [
-      '年会費履歴ID', '会員ID', '対象年度', '会費納入状態コード',
-      '納入確認日', '金額', '備考', '作成日時', '更新日時', '削除フラグ'
-    ]);
-
-    var nowIso = new Date().toISOString();
-    var beforeRecord = target ? annualFeeSheetRowToObject_(target.row, cols) : null;
-    var recordId = target ? String(target.row[cols['年会費履歴ID']] || '') : Utilities.getUuid();
-    var nextRow = target ? target.row.slice() : new Array(Object.keys(cols).length).fill('');
-
-    nextRow[cols['年会費履歴ID']] = recordId;
-    nextRow[cols['会員ID']] = request.memberId;
-    nextRow[cols['対象年度']] = request.year;
-    nextRow[cols['会費納入状態コード']] = request.status;
-    nextRow[cols['納入確認日']] = request.status === 'PAID' ? request.confirmedDate : '';
-    nextRow[cols['金額']] = resolvedAmount;
-    nextRow[cols['備考']] = request.note;
-    nextRow[cols['更新日時']] = nowIso;
-    nextRow[cols['削除フラグ']] = false;
-    if (cols['作成日時'] != null && !target) nextRow[cols['作成日時']] = nowIso;
-    if (cols['作成日時'] != null && target && !String(nextRow[cols['作成日時']] || '')) nextRow[cols['作成日時']] = nowIso;
-
-    if (target) {
-      feeSheet.getRange(target.rowNumber, 1, 1, nextRow.length).setValues([nextRow]);
-    } else {
-      feeSheet.getRange(feeSheet.getLastRow() + 1, 1, 1, nextRow.length).setValues([nextRow]);
-    }
-
-    var afterRecord = annualFeeSheetRowToObject_(nextRow, cols);
-    appendRowsByHeaders_(ss, 'T_年会費更新履歴', [{
-      年会費更新履歴ID: Utilities.getUuid(),
-      年会費履歴ID: recordId,
-      会員ID: request.memberId,
-      対象年度: request.year,
-      操作種別: target ? 'UPDATE' : 'CREATE',
-      更新前JSON: beforeRecord ? JSON.stringify(beforeRecord) : '',
-      更新後JSON: JSON.stringify(afterRecord),
-      実行者メール: actorEmail,
-      実行日時: nowIso,
-    }]);
-
-    clearAnnualFeeAdminCache_(request.year);
-    clearAllDataCache_();
-    clearAdminDashboardCache_();
-    clearTrainingManagementCache_();
-    return mapAnnualFeeAdminRecord_(afterRecord, memberRowObj, request.year, amountMap);
-  } finally {
-    lock.releaseLock();
-  }
+    var planned = planAnnualFeeRecord_(tx, ctx, request, foundById || duplicate, member, actorEmail, new Date().toISOString());
+    shown.record = mapAnnualFeeAdminRecord_(planned.afterRecord, member, request.year, ctx.amountMap);
+    // 結果の要約（操作記録）に備考を入れない（データ・IF §15.9）
+    return {
+      id: planned.recordId, memberId: request.memberId, year: request.year, status: planned.afterRecord.status,
+      confirmedDate: planned.afterRecord.confirmedDate, amount: planned.afterRecord.amount, created: planned.created,
+    };
+  });
+  if (outcome.alreadyApplied) return officerMoneyAnswer_(outcome);
+  clearAnnualFeeWriteCaches_([request.year]);
+  // 新しく書いたときは今までと同じ行（氏名・備考など）を返す
+  return officerMoneyAnswer_(outcome, shown.record);
 }
 
 function saveAnnualFeeRecordsBatch_(payload) {
@@ -454,163 +499,96 @@ function saveAnnualFeeRecordsBatch_(payload) {
   for (var i = 0; i < payload.records.length; i += 1) {
     requests.push(validateAnnualFeeBatchPayload_(payload.records[i]));
   }
-  var ss = getOrCreateDatabase_();
-  initializeSchemaIfNeeded_(ss);
-  var memberSheet = ss.getSheetByName('T_会員');
-  var amountMap = getAnnualFeeAmountMap_(ss);
-  var actorEmail = String(Session.getActiveUser().getEmail() || '').toLowerCase();
-  var lock = LockService.getScriptLock();
-  lock.waitLock(15000);
-  try {
-    var feeSheet = ss.getSheetByName('T_年会費納入履歴');
-    if (!feeSheet) throw new Error('T_年会費納入履歴 シートが見つかりません。');
-    var cols = buildColumnIndex_(feeSheet);
-    requireColumns_(cols, [
-      '年会費履歴ID', '会員ID', '対象年度', '会費納入状態コード',
-      '納入確認日', '金額', '備考', '作成日時', '更新日時', '削除フラグ'
-    ]);
-    var feeData = feeSheet.getLastRow() >= 2
-      ? feeSheet.getRange(2, 1, feeSheet.getLastRow() - 1, feeSheet.getLastColumn()).getValues()
-      : [];
-    var nowIso = new Date().toISOString();
-    var results = [];
-    var withdrawnMemberIds = [];
-    var auditRows = [];
-    var updatedSheetRows = [];
-    var appendRows = [];
-    var pendingWithdrawals = [];
-    for (var ri = 0; ri < requests.length; ri += 1) {
-      var request = requests[ri];
-      var memberFound = findRowByColumnValue_(memberSheet, '会員ID', request.memberId);
-      if (!memberFound || toBoolean_(memberFound.row[memberFound.columns['削除フラグ']])) {
-        throw new Error('対象会員 ' + request.memberId + ' が見つかりません。');
-      }
-      var memberRowObj = annualFeeMemberObject_(memberFound.row, memberFound.columns);
-      assertAnnualFeeEligibleMemberForYear_(memberRowObj, request.year);
-      var resolvedAmount = resolveAnnualFeeAmount_(memberRowObj, amountMap, 0);
-      var target = null;
-      for (var fi = 0; fi < feeData.length; fi += 1) {
-        if (String(feeData[fi][cols['会員ID']] || '') === String(request.memberId) &&
-            Number(feeData[fi][cols['対象年度']] || 0) === request.year) {
-          target = { rowNumber: fi + 2, row: feeData[fi].slice(), columns: cols };
-          break;
-        }
-      }
-      if (request.id && !target) {
-        for (var fi2 = 0; fi2 < feeData.length; fi2 += 1) {
-          if (String(feeData[fi2][cols['年会費履歴ID']] || '') === request.id) {
-            target = { rowNumber: fi2 + 2, row: feeData[fi2].slice(), columns: cols };
-            break;
-          }
-        }
-      }
-      var beforeRecord = target ? annualFeeSheetRowToObject_(target.row, cols) : null;
-      if (request.status === 'WITHDRAW') {
-        var withdrawnDate = getAnnualFeeFiscalYearPreviousEndDate_(request.year);
-        var withdrawalProcessDate = Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyyy-MM-dd');
-        // 2026-10-13: 退会の確定と認証の無効化は、全件の検証が通った後にまとめて行う。
-        // 以前はループの中で即時に行っており、後続のレコードで例外になると「保存されていない」と
-        // 見えるのに、先に処理した会員は退会済み・ログイン不可になっていた。
-        pendingWithdrawals.push({ memberId: request.memberId, withdrawnDate: withdrawnDate, withdrawalProcessDate: withdrawalProcessDate });
-        if (target) {
-          var withdrawnRow = target.row.slice();
-          withdrawnRow[cols['更新日時']] = nowIso;
-          withdrawnRow[cols['削除フラグ']] = true;
-          updatedSheetRows.push({ rowNumber: target.rowNumber, data: withdrawnRow });
-          feeData[target.rowNumber - 2] = withdrawnRow;
-        }
-        auditRows.push({
-          年会費更新履歴ID: Utilities.getUuid(),
-          年会費履歴ID: target ? String(target.row[cols['年会費履歴ID']] || '') : '',
-          会員ID: request.memberId,
-          対象年度: request.year,
-          操作種別: 'WITHDRAW',
-          更新前JSON: beforeRecord ? JSON.stringify(beforeRecord) : '',
-          更新後JSON: JSON.stringify({
-            memberStatus: 'WITHDRAWN',
-            withdrawnDate: withdrawnDate,
-            withdrawalProcessDate: withdrawalProcessDate,
-            annualFeeRecordDeleted: !!target,
-          }),
-          実行者メール: actorEmail,
-          実行日時: nowIso,
-        });
-        withdrawnMemberIds.push(request.memberId);
-        continue;
-      }
-      var recordId = target ? String(target.row[cols['年会費履歴ID']] || '') : Utilities.getUuid();
-      var nextRow = target ? target.row.slice() : new Array(Object.keys(cols).length).fill('');
-      nextRow[cols['年会費履歴ID']] = recordId;
-      nextRow[cols['会員ID']] = request.memberId;
-      nextRow[cols['対象年度']] = request.year;
-      nextRow[cols['会費納入状態コード']] = request.status;
-      nextRow[cols['納入確認日']] = request.status === 'PAID' ? request.confirmedDate : '';
-      nextRow[cols['金額']] = resolvedAmount;
-      nextRow[cols['備考']] = request.note;
-      nextRow[cols['更新日時']] = nowIso;
-      nextRow[cols['削除フラグ']] = false;
-      if (cols['作成日時'] != null && !target) nextRow[cols['作成日時']] = nowIso;
-      if (cols['作成日時'] != null && target && !String(nextRow[cols['作成日時']] || '')) nextRow[cols['作成日時']] = nowIso;
-      if (target) {
-        updatedSheetRows.push({ rowNumber: target.rowNumber, data: nextRow });
-        feeData[target.rowNumber - 2] = nextRow;
-      } else {
-        appendRows.push(nextRow);
-        feeData.push(nextRow);
-      }
-      var afterRecord = annualFeeSheetRowToObject_(nextRow, cols);
-      auditRows.push({
-        年会費更新履歴ID: Utilities.getUuid(),
-        年会費履歴ID: recordId,
-        会員ID: request.memberId,
-        対象年度: request.year,
-        操作種別: target ? 'UPDATE' : 'CREATE',
-        更新前JSON: beforeRecord ? JSON.stringify(beforeRecord) : '',
-        更新後JSON: JSON.stringify(afterRecord),
-        実行者メール: actorEmail,
-        実行日時: nowIso,
-      });
-      results.push(mapAnnualFeeAdminRecord_(afterRecord, memberRowObj, request.year, amountMap));
-    }
-    for (var pw = 0; pw < pendingWithdrawals.length; pw += 1) {
-      var w = pendingWithdrawals[pw];
-      updateMember_({
-        id: w.memberId,
-        status: 'WITHDRAWN',
-        withdrawnDate: w.withdrawnDate,
-        withdrawalProcessDate: w.withdrawalProcessDate,
-        midYearWithdrawal: false,
-      }, {
-        skipAdminCheck: true,
-        auditActor: actorEmail,
-        ss: ss,
-        skipCacheClear: true,
-      });
-      disableAuthAccountsByMemberId_(ss, w.memberId);
-    }
-    for (var ui = 0; ui < updatedSheetRows.length; ui += 1) {
-      var u = updatedSheetRows[ui];
-      feeSheet.getRange(u.rowNumber, 1, 1, u.data.length).setValues([u.data]);
-    }
-    if (appendRows.length > 0) {
-      var startRow = feeSheet.getLastRow() + 1;
-      feeSheet.getRange(startRow, 1, appendRows.length, appendRows[0].length).setValues(appendRows);
-    }
-    if (auditRows.length > 0) {
-      appendRowsByHeaders_(ss, 'T_年会費更新履歴', auditRows);
-    }
-    var yearSet = {};
-    for (var yi = 0; yi < requests.length; yi += 1) yearSet[requests[yi].year] = true;
-    for (var yearKey in yearSet) {
-      if (Object.prototype.hasOwnProperty.call(yearSet, yearKey)) clearAnnualFeeAdminCache_(yearKey);
-    }
-    clearAllDataCache_();
-    clearAdminDashboardCache_();
-    clearTrainingManagementCache_();
-    return { savedRecords: results, withdrawnMemberIds: withdrawnMemberIds };
-  } finally {
-    lock.releaseLock();
+  // 同じ会員・同じ年度、同じ会員の退会が 2 回入った保存は書かずに断る（以前は後の値が勝ち、追加の行では行番号がずれた）
+  var seenKeys = {};
+  var seenWithdraw = {};
+  for (var d = 0; d < requests.length; d += 1) {
+    var key = requests[d].memberId + '|' + requests[d].year;
+    if (seenKeys[key]) throw new Error('同じ会員・同じ年度が 2 回含まれています（会員ID ' + requests[d].memberId + '・年度 ' + requests[d].year + '）。');
+    seenKeys[key] = true;
+    if (requests[d].status !== 'WITHDRAW') continue;
+    if (seenWithdraw[requests[d].memberId]) throw new Error('同じ会員の前年度末退会が 2 回含まれています（会員ID ' + requests[d].memberId + '）。');
+    seenWithdraw[requests[d].memberId] = true;
   }
+  var actorEmail = String(Session.getActiveUser().getEmail() || '').toLowerCase();
+  var shown = { savedRecords: [], withdrawals: [] };
+  var outcome = runOfficerMoneyWrite_(payload, 'saveAnnualFeeRecordsBatch', function(tx, ss) {
+    var ctx = readAnnualFeeWriteContext_(tx, ss);
+    var nowIso = new Date().toISOString();
+    // 1) 全件を確かめる（1 件でも通らなければ何も書かない・W1）
+    var usedRows = {};
+    var items = requests.map(function(request) {
+      var member = annualFeeMemberForWrite_(ctx, request.memberId, '対象会員 ' + request.memberId + ' が見つかりません。');
+      assertAnnualFeeEligibleMemberForYear_(member, request.year);
+      var target = findAnnualFeeRowForWrite_(ss, ctx, request.memberId, request.year);
+      if (!target && request.id) target = findAnnualFeeRowById_(ss, ctx, request.id);
+      if (target) {
+        if (usedRows[target.index]) throw new Error('同じ年会費の行を 2 回変えようとしています（会員ID ' + request.memberId + '）。');
+        usedRows[target.index] = true;
+      }
+      return { request: request, member: member, target: target };
+    });
+    // 2) 計画に積む（退会は変更申請の退会の承認と同じく、会員の行と認証の停止を計画に渡す）
+    var withdrawnMemberIds = [];
+    items.forEach(function(item) {
+      var request = item.request;
+      var target = item.target;
+      if (request.status !== 'WITHDRAW') {
+        var planned = planAnnualFeeRecord_(tx, ctx, request, target, item.member, actorEmail, nowIso);
+        shown.savedRecords.push(mapAnnualFeeAdminRecord_(planned.afterRecord, item.member, request.year, ctx.amountMap));
+        return;
+      }
+      var withdrawnDate = getAnnualFeeFiscalYearPreviousEndDate_(request.year);
+      var withdrawalProcessDate = Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyyy-MM-dd');
+      var memberPlan = updateMember_({
+        id: request.memberId,
+        status: 'WITHDRAWN',
+        withdrawnDate: withdrawnDate,
+        withdrawalProcessDate: withdrawalProcessDate,
+        midYearWithdrawal: false,
+      }, { skipAdminCheck: true, auditActor: actorEmail, ss: ss, planTx: tx });
+      disableAuthAccountsByMemberId_(ss, request.memberId, tx);
+      if (target) txUpdateOfficerMoneyRow_(tx, ANNUAL_FEE_TABLE_, target, { '削除フラグ': true, '更新日時': nowIso });
+      txAppend_(tx, ANNUAL_FEE_LOG_TABLE_, {
+        '年会費更新履歴ID': Utilities.getUuid(),
+        '年会費履歴ID': target ? String(target.row['年会費履歴ID'] || '') : '',
+        '会員ID': request.memberId,
+        '対象年度': request.year,
+        '操作種別': 'WITHDRAW',
+        '更新前JSON': target ? JSON.stringify(annualFeeSheetRowToObject_(target.row, ctx.nameCols)) : '',
+        '更新後JSON': JSON.stringify({
+          memberStatus: 'WITHDRAWN',
+          withdrawnDate: withdrawnDate,
+          withdrawalProcessDate: withdrawalProcessDate,
+          annualFeeRecordDeleted: !!target,
+        }),
+        '実行者メール': actorEmail,
+        '実行日時': nowIso,
+      });
+      shown.withdrawals.push({ memberId: request.memberId, auditOperator: memberPlan && memberPlan.auditOperator || '', auditChanges: memberPlan && memberPlan.auditChanges || [] });
+      withdrawnMemberIds.push(request.memberId);
+    });
+    // 結果の要約（操作記録）は件数と会員ID だけ
+    return { savedCount: shown.savedRecords.length, withdrawnCount: withdrawnMemberIds.length, withdrawnMemberIds: withdrawnMemberIds };
+  });
+  if (outcome.alreadyApplied) return officerMoneyAnswer_(outcome);
+  var extra = { savedRecords: shown.savedRecords };
+  clearAnnualFeeWriteCaches_(requests.map(function(r) { return r.year; }));
+  // 退会の監査ログは別のスプレッドシート。書けた後に書き、書けなければ要確認で知らせる（保存は取り消さない・E2）
+  var ss = getOrCreateDatabase_();
+  shown.withdrawals.forEach(function(w) {
+    try {
+      appendAdminAuditLog_(ss, w.auditOperator, w.memberId, w.auditChanges);
+    } catch (eAudit) {
+      Logger.log('[saveAnnualFeeRecordsBatch] audit log failed: ' + eAudit.message);
+      extra.auditLogFailed = true;
+      notifyMembershipChatSafely_(ss, 'ANOMALY', {
+        '手続種別': '年会費の前年度末退会',
+        '異常内容': '前年度末退会の保存は済みましたが、監査ログ（会員状態・退会日の変更・会員ID ' + w.memberId + '）を書けませんでした。ログ用のスプレッドシートを確認してください。',
+      });
+    }
+  });
+  return officerMoneyAnswer_(outcome, extra);
 }
 
 function validateAnnualFeePayload_(payload) {
@@ -690,24 +668,6 @@ function buildColumnIndex_(sheet) {
   return cols;
 }
 
-function findAnnualFeeRowByMemberYear_(sheet, memberId, year) {
-  if (!sheet || sheet.getLastRow() < 2) return null;
-  var cols = buildColumnIndex_(sheet);
-  requireColumns_(cols, ['会員ID', '対象年度']);
-  var rows = sheet.getRange(2, 1, sheet.getLastRow() - 1, sheet.getLastColumn()).getValues();
-  for (var i = 0; i < rows.length; i += 1) {
-    var row = rows[i];
-    if (String(row[cols['会員ID']] || '') !== String(memberId || '')) continue;
-    if (Number(row[cols['対象年度']] || 0) !== Number(year || 0)) continue;
-    return {
-      rowNumber: i + 2,
-      row: row,
-      columns: cols,
-    };
-  }
-  return null;
-}
-
 function annualFeeSheetRowToObject_(row, cols) {
   return {
     id: String(row[cols['年会費履歴ID']] || ''),
@@ -719,16 +679,6 @@ function annualFeeSheetRowToObject_(row, cols) {
     note: String(row[cols['備考']] || ''),
     updatedAt: String(row[cols['更新日時']] || ''),
   };
-}
-
-function annualFeeMemberObject_(row, cols) {
-  var obj = {};
-  for (var key in cols) {
-    if (Object.prototype.hasOwnProperty.call(cols, key)) {
-      obj[key] = row[cols[key]];
-    }
-  }
-  return obj;
 }
 
 function buildAnnualFeeDisplayName_(memberRow) {
