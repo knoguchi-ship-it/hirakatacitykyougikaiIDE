@@ -2060,16 +2060,16 @@ function generateMailingListExcel_(payload) {
     var today    = Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyyy-MM-dd');
     var filename = '宛名リスト_' + filterLbl + '_' + today + '.xlsx';
 
-    return {
-      base64:   base64,
-      filename: filename,
-      counts: {
-        byType: Object.keys(rowsByType).reduce(function(acc, type) { acc[type] = rowsByType[type].length; return acc; }, {}),
-        invalid: rowsInvalid.length,
-        requested: requestedCount,
-        excluded: excludedCount,
-      },
+    var counts = {
+      byType: Object.keys(rowsByType).reduce(function(acc, type) { acc[type] = rowsByType[type].length; return acc; }, {}),
+      invalid: rowsInvalid.length,
+      requested: requestedCount,
+      excluded: excludedCount,
     };
+    var result = { base64: base64, filename: filename, counts: counts };
+    // 2026-12-20 operator 判断: 持ち出しの記録（監査ログ）。書けなくても出力は渡し、応答で分ける
+    if (!appendMailingListExportAuditLog_(p.__adminSession, filterType, counts)) result.auditLogFailed = true;
+    return result;
   } finally {
     // 一時ファイルを必ず削除
     try { DriveApp.getFileById(tempSsId).setTrashed(true); } catch (e) {}

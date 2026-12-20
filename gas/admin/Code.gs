@@ -1,4 +1,4 @@
-// BUILD_INPUT_SHA256: 337a41574f53bbf1dda0d6d329c5475d0a33663e8dda1486e9a9d2c58ebfaff8
+// BUILD_INPUT_SHA256: dac929778debd17911a42dcc9f8c4265901dea1f1c6d3dca575a0a5e7bc386c9
 // gas-src/00_core_env.gs — 環境（本番かどうか）・DB の ID・設定のキー。
 // build はこのフォルダの .gs を名前順につなげてから 3 つの split を作る（scripts/lib/gas-source.mjs）。
 
@@ -6963,6 +6963,7 @@ function saveAdminPermission_(payload) {
   if (!linkedAuthId) throw new Error('紐付け認証IDは必須です。');
   var id = String(payload.id || '').trim();
   var permissionLevel = String(payload.permissionLevel || 'ADMIN').trim();
+  var audit = [];
 
   var outcome = runSettingsWrite_(payload, 'saveAdminPermission', !id, function(tx, ss) {
     // 権限コード検証
@@ -7060,15 +7061,40 @@ function saveAdminPermission_(payload) {
       更新日時: nowIso,
       削除フラグ: false,
     };
+    // 監査ログの前の値は、書く計画に積む前に取る（計画に積むと手元の行が新しい値になる）
+    audit = adminPermissionAuditEntries_(callerEmail, existing ? 'ADMIN_PERMISSION_UPDATE' : 'ADMIN_PERMISSION_CREATE',
+      nextRow['ホワイトリストID'], existing ? existing.row : null, nextRow);
     if (existing) txUpdateSettingsRow_(tx, table, existing, nextRow);
     else txAppendSettingsRow_(tx, table, nextRow);
     // 記録にはメールを入れない（データ・IF §15.4）
     return { saved: true, id: nextRow['ホワイトリストID'] };
   });
 
+  if (outcome.alreadyApplied) return settingsWriteAnswer_(outcome);
+  // 2026-12-20 operator 判断: 誰に・どの権限を与えた／変えたかを監査ログに残す（書けた後・鍵の外・1 回）。
+  // 書けなくても保存は取り消さず、応答（auditLogFailed）と要確認通知で知らせる
+  var extra = {};
+  if (!appendSettingsAuditAfterCommit_(getOrCreateDatabase_(), audit, '管理者権限の保存')) extra.auditLogFailed = true;
   // ホワイトリスト変更時は権限解決キャッシュを両方無効化する（書けた後・鍵の外。同じ操作ID の 2 回目は書いていないので消さない）
-  if (!outcome.alreadyApplied) clearAdminPermissionCaches_();
-  return settingsWriteAnswer_(outcome);
+  clearAdminPermissionCaches_();
+  return settingsWriteAnswer_(outcome, extra);
+}
+
+// 管理者権限の監査ログ（T_監査ログ・op: ADMIN_PERMISSION_CREATE / UPDATE / DELETE）。
+// 作成は全項目、編集は変わった項目だけ、削除は誰の権限を外したか（Googleメール・権限コード・ロールID）を残す
+function adminPermissionAuditEntries_(adminEmail, op, recordId, oldRow, newRow) {
+  var fields = ['Googleメール', '権限コード', 'ロールID', '紐付け認証ID', '紐付け会員ID', '有効フラグ'];
+  var text = function(v) { return v === null || v === undefined ? '' : String(v); };
+  var entries = [];
+  fields.forEach(function(field) {
+    var oldValue = oldRow ? text(oldRow[field]) : '';
+    var newValue = newRow ? text(newRow[field]) : '';
+    if (op === 'ADMIN_PERMISSION_UPDATE' && oldValue === newValue) return;
+    if (op === 'ADMIN_PERMISSION_DELETE' && ['Googleメール', '権限コード', 'ロールID'].indexOf(field) < 0) return;
+    entries.push({ operatorEmail: adminEmail, operation: op, tableName: 'T_管理者Googleホワイトリスト',
+      recordId: recordId, fieldName: field, oldValue: oldValue, newValue: newValue });
+  });
+  return entries;
 }
 
 // 2026-12-20 docs/340 §14: 削除は状態を進めるので操作ID 必須（データ・IF §15.11）。最後のマスターの確かめと書き込みを同じ鍵の中で行う
@@ -7081,6 +7107,7 @@ function deleteAdminPermission_(payload) {
   var callerSession = payload.__adminSession || null;
   var callerEmail = callerSession ? String(callerSession.loginId || '') : String(Session.getActiveUser().getEmail() || '').toLowerCase();
 
+  var audit = [];
   var outcome = runSettingsWrite_(payload, 'deleteAdminPermission', true, function(tx, ss) {
     if (!ss.getSheetByName('T_管理者Googleホワイトリスト')) throw new Error('T_管理者Googleホワイトリスト シートが見つかりません。');
     var table = readSettingsTableForTx_(tx, 'T_管理者Googleホワイトリスト');
@@ -7105,12 +7132,17 @@ function deleteAdminPermission_(payload) {
     }
 
     var nowIso = new Date().toISOString();
+    audit = adminPermissionAuditEntries_(callerEmail, 'ADMIN_PERMISSION_DELETE', id, found.row, null);
     txUpdateSettingsRow_(tx, table, found, { '有効フラグ': false, '更新日時': nowIso, '削除フラグ': true, '変更者メール': callerEmail, '変更日時': nowIso });
     return { deleted: true, id: id };
   });
+  if (outcome.alreadyApplied) return settingsWriteAnswer_(outcome);
+  // 2026-12-20 operator 判断: 誰の権限を外したかを監査ログに残す（書けた後・鍵の外）
+  var extra = {};
+  if (!appendSettingsAuditAfterCommit_(getOrCreateDatabase_(), audit, '管理者権限の削除')) extra.auditLogFailed = true;
   // ホワイトリスト変更時は権限解決キャッシュを両方無効化する（書けた後・鍵の外）
-  if (!outcome.alreadyApplied) clearAdminPermissionCaches_();
-  return settingsWriteAnswer_(outcome);
+  clearAdminPermissionCaches_();
+  return settingsWriteAnswer_(outcome, extra);
 }
 
 // ─── docs/246 Phase 2-A: ロール CRUD ─────────────────────────────────
@@ -19394,16 +19426,16 @@ function generateMailingListExcel_(payload) {
     var today    = Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyyy-MM-dd');
     var filename = '宛名リスト_' + filterLbl + '_' + today + '.xlsx';
 
-    return {
-      base64:   base64,
-      filename: filename,
-      counts: {
-        byType: Object.keys(rowsByType).reduce(function(acc, type) { acc[type] = rowsByType[type].length; return acc; }, {}),
-        invalid: rowsInvalid.length,
-        requested: requestedCount,
-        excluded: excludedCount,
-      },
+    var counts = {
+      byType: Object.keys(rowsByType).reduce(function(acc, type) { acc[type] = rowsByType[type].length; return acc; }, {}),
+      invalid: rowsInvalid.length,
+      requested: requestedCount,
+      excluded: excludedCount,
     };
+    var result = { base64: base64, filename: filename, counts: counts };
+    // 2026-12-20 operator 判断: 持ち出しの記録（監査ログ）。書けなくても出力は渡し、応答で分ける
+    if (!appendMailingListExportAuditLog_(p.__adminSession, filterType, counts)) result.auditLogFailed = true;
+    return result;
   } finally {
     // 一時ファイルを必ず削除
     try { DriveApp.getFileById(tempSsId).setTrashed(true); } catch (e) {}
@@ -21029,6 +21061,24 @@ function appendExportAuditLog_(adminEmail, tableName, rowCount, includeDeleted, 
       fieldName: 'rowCount',
       newValue: JSON.stringify({ rows: rowCount, includeDeleted: !!includeDeleted, truncated: !!truncated }) }]);
   } catch (e) { /* schema 未整備時は silent skip */ }
+}
+
+// 2026-12-20 operator 判断: 宛名リスト（住所の持ち出し）の出力も T_監査ログ へ残す。
+// 誰が・どの条件（発送の区分）で・何件出したかだけ。住所・氏名は残さない。書けなければ false（出力は止めない）
+function appendMailingListExportAuditLog_(session, filterType, counts) {
+  var c = counts || {};
+  var byType = c.byType || {};
+  var rows = Object.keys(byType).reduce(function(sum, k) { return sum + Number(byType[k] || 0); }, 0);
+  try {
+    appendAuditLogEntries_([{ operatorEmail: String((session && session.loginId) || ''), operation: 'EXPORT_MAILING_LIST',
+      tableName: 'T_会員', fieldName: 'rowCount',
+      newValue: JSON.stringify({ filterType: String(filterType || ''), rows: rows, invalid: Number(c.invalid || 0),
+        requested: Number(c.requested || 0), excluded: Number(c.excluded || 0) }) }]);
+    return true;
+  } catch (e) {
+    Logger.log('[generateMailingListExcel] audit log failed: ' + (e && e.message ? e.message : e));
+    return false;
+  }
 }
 
 // 指定テーブルを CSV 文字列で返す。
@@ -22790,6 +22840,27 @@ function executeDeleteMember_(payload) {
 
   var targetKeys = normalizeDeleteTargetKeys_(payload);
   var ss = getOrCreateDatabase_();
+  initializeSchemaIfNeeded_(ss); // 同じ鍵を取るので、鍵より前に呼ぶ
+  // 2026-12-20 operator 判断（docs/340 §11.3）: 対象の確かめから行の移動までを 1 つの鍵の中で行う。
+  // 行を別の表へ移す途中に同じ表への別の書き込みが入ると、その書き込みが消えうるため。
+  // キャッシュの消去は鍵を放した後。途中で失敗しても鍵は放し、キャッシュは消さない
+  var lock = LockService.getScriptLock();
+  lock.waitLock(LOCK_WAIT_TIMEOUT_MS);
+  var result;
+  try {
+    result = executeDeleteMemberLocked_(ss, targetKeys);
+  } finally {
+    lock.releaseLock();
+  }
+
+  clearAllDataCache_();
+  clearAdminDashboardCache_();
+  clearTrainingManagementCache_();
+  return result;
+}
+
+// executeDeleteMember_ の鍵の中の本体（対象の確かめ・削除前の記録・行の移動）
+function executeDeleteMemberLocked_(ss, targetKeys) {
   var plan = buildLogicalDeletePlan_(ss, targetKeys);
   if (plan.targets.length === 0) throw new Error('対象が見つかりません。');
 
@@ -22846,10 +22917,6 @@ function executeDeleteMember_(payload) {
   // 削除バッチID = 削除ログの logId（復元は同一バッチの全行を戻す＝会員単位アトミック）。
   var nowIso = new Date().toISOString();
   var cascade = runDeleteCascade_(ss, memberIdSet, staffIdSet, logId, nowIso);
-
-  clearAllDataCache_();
-  clearAdminDashboardCache_();
-  clearTrainingManagementCache_();
 
   return {
     logId: logId,

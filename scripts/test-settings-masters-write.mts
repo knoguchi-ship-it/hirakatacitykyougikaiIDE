@@ -368,7 +368,7 @@ test('管理者権限の新規: 行と操作記録を 1 回で書き、記録に
   assert.deepEqual(summary, { saved: true, id: rows[2]['ホワイトリストID'] });
   assert.ok(!JSON.stringify(opRows(db)).includes('example.invalid".') && !String(opRows(db)[0]['結果JSON']).includes('new@'), '記録にメールを入れない');
   assert.equal(out.id, rows[2]['ホワイトリストID']);
-  assertAfterUnlock(deps, ['clearPermCache'], '新規');
+  assertAfterUnlock(deps, ['audit', 'clearPermCache'], '新規');
   assert.ok(db.fullReads['T_管理者Googleホワイトリスト'] <= 1, `ホワイトリストを ${db.fullReads['T_管理者Googleホワイトリスト']} 回読んだ（W8）`);
 });
 
@@ -391,7 +391,7 @@ test('管理者権限の編集（ID あり）: 操作ID なしで、変わった
   assert.equal(rows[1]['権限コード'], 'ADMIN');
   assert.equal(rows[1]['作成日時'], '2026-01-01T00:00:00.000Z', '作成日時は書き戻さない');
   assert.deepEqual({ saved: out.saved, id: out.id }, { saved: true, id: 'WL-2' });
-  assertAfterUnlock(deps, ['clearPermCache'], '編集');
+  assertAfterUnlock(deps, ['audit', 'clearPermCache'], '編集');
   assert.ok(db.fullReads['T_管理者Googleホワイトリスト'] <= 1, `ホワイトリストを ${db.fullReads['T_管理者Googleホワイトリスト']} 回読んだ（W8）`);
 });
 
@@ -410,8 +410,78 @@ test('管理者権限の削除: 最後のマスターは消せない（何も書
   assert.deepEqual([row['削除フラグ'], row['有効フラグ']], [true, false]);
   assert.deepEqual(recordOf(db, 'deleteAdminPermission'), { deleted: true, id: 'WL-2' });
   assert.equal(out.deleted, true);
-  assertAfterUnlock(deps, ['clearPermCache'], '削除');
+  assertAfterUnlock(deps, ['audit', 'clearPermCache'], '削除');
   assert.ok(db.fullReads['T_管理者Googleホワイトリスト'] <= 1, `ホワイトリストを ${db.fullReads['T_管理者Googleホワイトリスト']} 回読んだ（W8）`);
+});
+
+test('管理者権限の監査ログ（2026-12-20 operator 判断）: 誰に・どの権限を与えた／変えた／外したかを、書けた後に 1 回で残す', () => {
+  {
+    const db = newDb();
+    const { gas, deps } = load(db);
+    const out = gas.saveAdminPermission_(admin({ googleEmail: 'new@example.invalid', linkedAuthId: 'AU3', permissionLevel: 'ADMIN', operationId: opId() }));
+    assert.equal(kindsOf(deps).filter((k: string) => k === 'audit').length, 1, '監査ログは 1 回にまとめる');
+    assert.ok(deps.audit.length >= 1);
+    for (const a of deps.audit) {
+      assert.equal(a.operation, 'ADMIN_PERMISSION_CREATE');
+      assert.equal(a.tableName, 'T_管理者Googleホワイトリスト');
+      assert.equal(a.recordId, out.id);
+      assert.equal(a.operatorEmail, ADMIN);
+    }
+    const byField = Object.fromEntries(deps.audit.map((a: any) => [a.fieldName, a.newValue]));
+    assert.equal(byField['Googleメール'], 'new@example.invalid', '誰に与えたかを残す');
+    assert.equal(byField['権限コード'], 'ADMIN');
+  }
+  {
+    const db = newDb();
+    const { gas, deps } = load(db);
+    gas.saveAdminPermission_(admin({ id: 'WL-2', googleEmail: 'master2@example.invalid', linkedAuthId: 'AU2', permissionLevel: 'ADMIN' }));
+    assert.deepEqual(deps.audit.map((a: any) => [a.operation, a.fieldName, a.oldValue, a.newValue]),
+      [['ADMIN_PERMISSION_UPDATE', '権限コード', 'MASTER', 'ADMIN'], ['ADMIN_PERMISSION_UPDATE', 'ロールID', 'role-master', 'role-a'],
+        ['ADMIN_PERMISSION_UPDATE', '紐付け会員ID', 'M1', 'M2']], '編集は変わった項目だけを残す（Googleメール・紐付け認証ID・有効フラグは同じなので残さない）');
+  }
+  {
+    const db = newDb();
+    const { gas, deps } = load(db);
+    gas.deleteAdminPermission_(admin({ id: 'WL-2', operationId: opId() }));
+    assert.deepEqual(deps.audit.map((a: any) => [a.operation, a.recordId, a.fieldName, a.oldValue]),
+      [['ADMIN_PERMISSION_DELETE', 'WL-2', 'Googleメール', 'master2@example.invalid'], ['ADMIN_PERMISSION_DELETE', 'WL-2', '権限コード', 'MASTER'],
+        ['ADMIN_PERMISSION_DELETE', 'WL-2', 'ロールID', 'role-master']], '削除は誰の・どの権限を外したかを残す');
+  }
+  {
+    // 同じ操作ID の 2 回目は書かないので、監査ログも残さない
+    const db = newDb();
+    const { gas, deps } = load(db);
+    const id = opId();
+    gas.deleteAdminPermission_(admin({ id: 'WL-2', operationId: id }));
+    gas.deleteAdminPermission_(admin({ id: 'WL-2', operationId: id }));
+    assert.equal(kindsOf(deps).filter((k: string) => k === 'audit').length, 1, '2 回目は監査ログを書かない');
+  }
+  {
+    // 監査ログを書けなくても保存は取り消さず、応答と要確認通知で知らせる
+    const db = newDb();
+    const { gas, deps } = load(db, { auditFails: true });
+    const out = gas.deleteAdminPermission_(admin({ id: 'WL-2', operationId: opId() }));
+    assert.equal(out.deleted, true);
+    assert.equal(out.auditLogFailed, true);
+    assert.ok(deps.anomalies.length >= 1, '要確認通知を出す');
+  }
+});
+
+test('宛名リストの出力の監査ログ（2026-12-20 operator 判断）: 誰が・どの条件で・何件持ち出したかを残し、住所・氏名は残さない', () => {
+  const db = newDb();
+  const { gas, deps } = load(db);
+  const ok = gas.appendMailingListExportAuditLog_({ loginId: ADMIN }, 'KOHOUSHI', { byType: { INDIVIDUAL: 3, BUSINESS: 1 }, invalid: 2, requested: 7, excluded: 1 });
+  assert.equal(ok, true);
+  assert.equal(deps.audit.length, 1);
+  const a = deps.audit[0];
+  assert.equal(a.operation, 'EXPORT_MAILING_LIST');
+  assert.equal(a.operatorEmail, ADMIN);
+  assert.deepEqual(JSON.parse(a.newValue), { filterType: 'KOHOUSHI', rows: 4, invalid: 2, requested: 7, excluded: 1 });
+  const failing = load(newDb(), { auditFails: true });
+  assert.equal(failing.gas.appendMailingListExportAuditLog_({ loginId: ADMIN }, 'NOTICE', { byType: {}, invalid: 0, requested: 0, excluded: 0 }), false);
+  // 出力の関数が、ファイルを作った後（返す前）に必ずこれを呼ぶ
+  const mailing = fnOpt('generateMailingListExcel_');
+  assert.match(mailing, /appendMailingListExportAuditLog_\(/, '宛名リストの出力は持ち出しの記録を残す');
 });
 
 // ── 2. ロール ─────────────────────────────────────────────────────────────

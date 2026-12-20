@@ -699,3 +699,63 @@ test('配線: ボタンは送信中に止める（同期の印）。削除は通
   assert.ok(del.includes('isGasTransportError'), '通信の失敗を見分けていない');
   assert.ok(del.includes('削除ログ'), '削除ログを確かめるよう示していない');
 });
+
+// ── 会員の物理削除の鍵（2026-12-20 operator 判断「入れる」・docs/340 §11.3） ───────────────
+// 行を別の表へ移す途中に同じ表への別の書き込みが入ると、その書き込みが消えうる。
+// 実関数を取り出し、呼ぶ部品だけを偽物にして「対象の確かめから移動まで鍵の中」「失敗しても鍵を放す」を確かめる。
+function loadDeleteMember(opts: { cascadeThrows?: boolean } = {}) {
+  const events: string[] = [];
+  const lock = { held: false, acquired: 0 };
+  const deps: any = { events, lock, opts };
+  const body = `
+    var LOCK_WAIT_TIMEOUT_MS = 30000;
+    var LockService = { getScriptLock: function() { return {
+      waitLock: function() { deps.lock.held = true; deps.lock.acquired += 1; deps.events.push('lock'); },
+      tryLock: function() { deps.lock.held = true; deps.lock.acquired += 1; deps.events.push('lock'); return true; },
+      releaseLock: function() { deps.lock.held = false; deps.events.push('unlock'); },
+    }; } };
+    var Utilities = { getUuid: function() { return 'LOG-1'; } };
+    function mark(name) { deps.events.push(name + (deps.lock.held ? '@locked' : '@open')); }
+    function getOrCreateDatabase_() { return { getSheetByName: function() { return {}; } }; }
+    function initializeSchemaIfNeeded_() { mark('schema'); }
+    function normalizeDeleteTargetKeys_(p) { return p.targetKeys; }
+    function buildLogicalDeletePlan_(ss, keys) { mark('plan'); return { targets: keys, targetKeys: keys, memberIds: keys, staffIds: [], authIds: [], counts: {}, retainedCounts: {} }; }
+    function getRowsAsObjects_(ss, t) { mark('read'); return []; }
+    function addDeleteLogSheet_() {}
+    function checkAdminBySession_() { return { loginId: 'admin@example.invalid' }; }
+    function appendRowsByHeaders_() { mark('deleteLog'); }
+    function runDeleteCascade_() { mark('cascade'); if (deps.opts.cascadeThrows) throw new Error('cascade failed'); return { moved: 1 }; }
+    function clearAllDataCache_() { mark('clearCache'); }
+    function clearAdminDashboardCache_() { mark('clearCache'); }
+    function clearTrainingManagementCache_() { mark('clearCache'); }
+    ${fn('executeDeleteMember_')}
+    ${fn('executeDeleteMemberLocked_')}
+    return { executeDeleteMember_: executeDeleteMember_ };
+  `;
+  return { gas: new Function('deps', body)(deps), deps };
+}
+
+test('会員の物理削除: 対象の確かめ・削除ログ・行の移動を 1 つの鍵の中で行い、キャッシュの消去は鍵を放した後（operator 判断・docs/340 §11.3）', () => {
+  const { gas, deps } = loadDeleteMember();
+  const out = gas.executeDeleteMember_({ confirmText: '論理削除', targetKeys: ['M1'] });
+  assert.equal(out.logId, 'LOG-1');
+  assert.equal(deps.lock.acquired, 1, '鍵を 1 回取る');
+  for (const step of ['plan', 'read', 'deleteLog', 'cascade']) {
+    assert.ok(deps.events.includes(`${step}@locked`), `${step} を鍵の外で行っている: ${deps.events.join(' ')}`);
+  }
+  assert.ok(!deps.events.some((e: string) => e === 'clearCache@locked'), 'キャッシュの消去は鍵を放した後');
+  assert.ok(!deps.events.some((e: string) => e === 'schema@locked'), 'スキーマ整備は同じ鍵を取るので鍵の前');
+  assert.equal(deps.lock.held, false);
+});
+
+test('会員の物理削除: 途中で失敗しても鍵を放す。確認の文言が違えば鍵を取らずに断る', () => {
+  {
+    const { gas, deps } = loadDeleteMember({ cascadeThrows: true });
+    assert.throws(() => gas.executeDeleteMember_({ confirmText: '論理削除', targetKeys: ['M1'] }), /cascade failed/);
+    assert.equal(deps.lock.held, false, '失敗しても鍵を放す');
+    assert.ok(!deps.events.some((e: string) => e.startsWith('clearCache')), '失敗したらキャッシュを消さない（成功を装わない）');
+  }
+  const { gas, deps } = loadDeleteMember();
+  assert.throws(() => gas.executeDeleteMember_({ confirmText: 'ちがう', targetKeys: ['M1'] }), /確認テキスト/);
+  assert.equal(deps.lock.acquired, 0);
+});

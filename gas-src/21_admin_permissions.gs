@@ -45,6 +45,7 @@ function saveAdminPermission_(payload) {
   if (!linkedAuthId) throw new Error('紐付け認証IDは必須です。');
   var id = String(payload.id || '').trim();
   var permissionLevel = String(payload.permissionLevel || 'ADMIN').trim();
+  var audit = [];
 
   var outcome = runSettingsWrite_(payload, 'saveAdminPermission', !id, function(tx, ss) {
     // 権限コード検証
@@ -142,15 +143,40 @@ function saveAdminPermission_(payload) {
       更新日時: nowIso,
       削除フラグ: false,
     };
+    // 監査ログの前の値は、書く計画に積む前に取る（計画に積むと手元の行が新しい値になる）
+    audit = adminPermissionAuditEntries_(callerEmail, existing ? 'ADMIN_PERMISSION_UPDATE' : 'ADMIN_PERMISSION_CREATE',
+      nextRow['ホワイトリストID'], existing ? existing.row : null, nextRow);
     if (existing) txUpdateSettingsRow_(tx, table, existing, nextRow);
     else txAppendSettingsRow_(tx, table, nextRow);
     // 記録にはメールを入れない（データ・IF §15.4）
     return { saved: true, id: nextRow['ホワイトリストID'] };
   });
 
+  if (outcome.alreadyApplied) return settingsWriteAnswer_(outcome);
+  // 2026-12-20 operator 判断: 誰に・どの権限を与えた／変えたかを監査ログに残す（書けた後・鍵の外・1 回）。
+  // 書けなくても保存は取り消さず、応答（auditLogFailed）と要確認通知で知らせる
+  var extra = {};
+  if (!appendSettingsAuditAfterCommit_(getOrCreateDatabase_(), audit, '管理者権限の保存')) extra.auditLogFailed = true;
   // ホワイトリスト変更時は権限解決キャッシュを両方無効化する（書けた後・鍵の外。同じ操作ID の 2 回目は書いていないので消さない）
-  if (!outcome.alreadyApplied) clearAdminPermissionCaches_();
-  return settingsWriteAnswer_(outcome);
+  clearAdminPermissionCaches_();
+  return settingsWriteAnswer_(outcome, extra);
+}
+
+// 管理者権限の監査ログ（T_監査ログ・op: ADMIN_PERMISSION_CREATE / UPDATE / DELETE）。
+// 作成は全項目、編集は変わった項目だけ、削除は誰の権限を外したか（Googleメール・権限コード・ロールID）を残す
+function adminPermissionAuditEntries_(adminEmail, op, recordId, oldRow, newRow) {
+  var fields = ['Googleメール', '権限コード', 'ロールID', '紐付け認証ID', '紐付け会員ID', '有効フラグ'];
+  var text = function(v) { return v === null || v === undefined ? '' : String(v); };
+  var entries = [];
+  fields.forEach(function(field) {
+    var oldValue = oldRow ? text(oldRow[field]) : '';
+    var newValue = newRow ? text(newRow[field]) : '';
+    if (op === 'ADMIN_PERMISSION_UPDATE' && oldValue === newValue) return;
+    if (op === 'ADMIN_PERMISSION_DELETE' && ['Googleメール', '権限コード', 'ロールID'].indexOf(field) < 0) return;
+    entries.push({ operatorEmail: adminEmail, operation: op, tableName: 'T_管理者Googleホワイトリスト',
+      recordId: recordId, fieldName: field, oldValue: oldValue, newValue: newValue });
+  });
+  return entries;
 }
 
 // 2026-12-20 docs/340 §14: 削除は状態を進めるので操作ID 必須（データ・IF §15.11）。最後のマスターの確かめと書き込みを同じ鍵の中で行う
@@ -163,6 +189,7 @@ function deleteAdminPermission_(payload) {
   var callerSession = payload.__adminSession || null;
   var callerEmail = callerSession ? String(callerSession.loginId || '') : String(Session.getActiveUser().getEmail() || '').toLowerCase();
 
+  var audit = [];
   var outcome = runSettingsWrite_(payload, 'deleteAdminPermission', true, function(tx, ss) {
     if (!ss.getSheetByName('T_管理者Googleホワイトリスト')) throw new Error('T_管理者Googleホワイトリスト シートが見つかりません。');
     var table = readSettingsTableForTx_(tx, 'T_管理者Googleホワイトリスト');
@@ -187,12 +214,17 @@ function deleteAdminPermission_(payload) {
     }
 
     var nowIso = new Date().toISOString();
+    audit = adminPermissionAuditEntries_(callerEmail, 'ADMIN_PERMISSION_DELETE', id, found.row, null);
     txUpdateSettingsRow_(tx, table, found, { '有効フラグ': false, '更新日時': nowIso, '削除フラグ': true, '変更者メール': callerEmail, '変更日時': nowIso });
     return { deleted: true, id: id };
   });
+  if (outcome.alreadyApplied) return settingsWriteAnswer_(outcome);
+  // 2026-12-20 operator 判断: 誰の権限を外したかを監査ログに残す（書けた後・鍵の外）
+  var extra = {};
+  if (!appendSettingsAuditAfterCommit_(getOrCreateDatabase_(), audit, '管理者権限の削除')) extra.auditLogFailed = true;
   // ホワイトリスト変更時は権限解決キャッシュを両方無効化する（書けた後・鍵の外）
-  if (!outcome.alreadyApplied) clearAdminPermissionCaches_();
-  return settingsWriteAnswer_(outcome);
+  clearAdminPermissionCaches_();
+  return settingsWriteAnswer_(outcome, extra);
 }
 
 // ─── docs/246 Phase 2-A: ロール CRUD ─────────────────────────────────

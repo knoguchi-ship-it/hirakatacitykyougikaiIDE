@@ -487,6 +487,24 @@ function appendExportAuditLog_(adminEmail, tableName, rowCount, includeDeleted, 
   } catch (e) { /* schema 未整備時は silent skip */ }
 }
 
+// 2026-12-20 operator 判断: 宛名リスト（住所の持ち出し）の出力も T_監査ログ へ残す。
+// 誰が・どの条件（発送の区分）で・何件出したかだけ。住所・氏名は残さない。書けなければ false（出力は止めない）
+function appendMailingListExportAuditLog_(session, filterType, counts) {
+  var c = counts || {};
+  var byType = c.byType || {};
+  var rows = Object.keys(byType).reduce(function(sum, k) { return sum + Number(byType[k] || 0); }, 0);
+  try {
+    appendAuditLogEntries_([{ operatorEmail: String((session && session.loginId) || ''), operation: 'EXPORT_MAILING_LIST',
+      tableName: 'T_会員', fieldName: 'rowCount',
+      newValue: JSON.stringify({ filterType: String(filterType || ''), rows: rows, invalid: Number(c.invalid || 0),
+        requested: Number(c.requested || 0), excluded: Number(c.excluded || 0) }) }]);
+    return true;
+  } catch (e) {
+    Logger.log('[generateMailingListExcel] audit log failed: ' + (e && e.message ? e.message : e));
+    return false;
+  }
+}
+
 // 指定テーブルを CSV 文字列で返す。
 function exportTableCsv_(payload, session) {
   var name = String((payload && payload.tableName) || '').trim();

@@ -697,6 +697,27 @@ function executeDeleteMember_(payload) {
 
   var targetKeys = normalizeDeleteTargetKeys_(payload);
   var ss = getOrCreateDatabase_();
+  initializeSchemaIfNeeded_(ss); // 同じ鍵を取るので、鍵より前に呼ぶ
+  // 2026-12-20 operator 判断（docs/340 §11.3）: 対象の確かめから行の移動までを 1 つの鍵の中で行う。
+  // 行を別の表へ移す途中に同じ表への別の書き込みが入ると、その書き込みが消えうるため。
+  // キャッシュの消去は鍵を放した後。途中で失敗しても鍵は放し、キャッシュは消さない
+  var lock = LockService.getScriptLock();
+  lock.waitLock(LOCK_WAIT_TIMEOUT_MS);
+  var result;
+  try {
+    result = executeDeleteMemberLocked_(ss, targetKeys);
+  } finally {
+    lock.releaseLock();
+  }
+
+  clearAllDataCache_();
+  clearAdminDashboardCache_();
+  clearTrainingManagementCache_();
+  return result;
+}
+
+// executeDeleteMember_ の鍵の中の本体（対象の確かめ・削除前の記録・行の移動）
+function executeDeleteMemberLocked_(ss, targetKeys) {
   var plan = buildLogicalDeletePlan_(ss, targetKeys);
   if (plan.targets.length === 0) throw new Error('対象が見つかりません。');
 
@@ -753,10 +774,6 @@ function executeDeleteMember_(payload) {
   // 削除バッチID = 削除ログの logId（復元は同一バッチの全行を戻す＝会員単位アトミック）。
   var nowIso = new Date().toISOString();
   var cascade = runDeleteCascade_(ss, memberIdSet, staffIdSet, logId, nowIso);
-
-  clearAllDataCache_();
-  clearAdminDashboardCache_();
-  clearTrainingManagementCache_();
 
   return {
     logId: logId,
