@@ -28,6 +28,8 @@ import StaffDetailAdmin from './components/StaffDetailAdmin';
 import { AdminDashboardData, AdminDashboardMemberRow, AdminDashboardStaffRow, AdminPermissionData, AdminPermissionEntry, AdminPermissionLevel, Member, MemberType, Staff, StaffRole, SystemSettings, Training, TrainingFieldConfig, DEFAULT_FIELD_CONFIG, RoleDefinition, MenuRegistryEntry, Regulation, ScreenTextTemplate, ScreenTextTemplatePurpose } from './types';
 import { TRAINING_OPTIONAL_FIELD_DEFS } from './components/TrainingManagement';
 import { api, type AdminLoginResult, type MemberLoginResult, type MemberPortalLookup } from './services/api';
+import { useRetainedOperationIds, useSubmitGuard } from './shared/useSubmitGuard';
+import { createOperationIdKeeper } from './shared/operationOutcome';
 import ScreenTextTemplatePicker from './components/ScreenTextTemplatePicker';
 import { canAccessMenu, canUseLinePost, canManageLinePost } from './shared/rbac-util';
 import { callApi, setApiPreviewRole } from './shared/api-base';
@@ -575,6 +577,11 @@ const App: React.FC = () => {
   const [trainingDefaultFieldConfig, setTrainingDefaultFieldConfig] = useState<TrainingFieldConfig>({ ...DEFAULT_FIELD_CONFIG });
   const [trainingDefaultFieldConfigInput, setTrainingDefaultFieldConfigInput] = useState<TrainingFieldConfig>({ ...DEFAULT_FIELD_CONFIG });
   const [settingsBusy, setSettingsBusy] = useState(false);
+  // 2026-12-20 docs/340 §14: 設定の保存は同期の印で二重押しを止める（W4）。規程の一括保存は同じ内容の送り直しで同じ操作ID（W3）
+  const settingsSubmit = useSubmitGuard();
+  const regulationOpIdsRef = useRef<ReturnType<typeof createOperationIdKeeper> | null>(null);
+  if (!regulationOpIdsRef.current) regulationOpIdsRef.current = createOperationIdKeeper();
+  const regulationOpIds = regulationOpIdsRef.current;
   const [settingsIsDirty, setSettingsIsDirty] = useState(false);
   // v317: システム設定サブナビ
   const applyMemberTypeAnnualFeesToInputs = React.useCallback((fees: SystemSettings['memberTypeAnnualFees']) => {
@@ -2369,6 +2376,9 @@ const App: React.FC = () => {
     }));
   };
 
+  // 2026-12-20 docs/340 §14: 追加・削除は操作ID をつけて送り（送り直しは同じ操作ID）、送信中は同期の印で止める（W3・W4）
+  const adminPermissionSubmit = useSubmitGuard();
+  const adminPermissionOpIds = useRetainedOperationIds();
   const saveAdminPermission = async (payload: {
     id?: string;
     googleEmail: string;
@@ -2377,12 +2387,19 @@ const App: React.FC = () => {
     roleId?: string; // docs/246 Phase 2-C
     enabled: boolean;
   }) => {
-    await api.saveAdminPermission(payload);
+    if (payload.id) {
+      await api.saveAdminPermission(payload);
+    } else {
+      await api.saveAdminPermission({ ...payload, operationId: adminPermissionOpIds.idFor('add') });
+      adminPermissionOpIds.done('add');
+    }
     await loadAdminPermissionData({ force: true });
   };
 
   const deleteAdminPermission = async (id: string) => {
-    await api.deleteAdminPermission(id);
+    const key = `delete:${id}`;
+    await api.deleteAdminPermission(id, adminPermissionOpIds.idFor(key));
+    adminPermissionOpIds.done(key);
     await loadAdminPermissionData({ force: true });
   };
 
@@ -2558,9 +2575,9 @@ const App: React.FC = () => {
           <button
             type="button"
             className="px-4 py-2 rounded bg-slate-800 text-white disabled:opacity-50"
-            disabled={missingNewAdminFields.length > 0}
+            disabled={missingNewAdminFields.length > 0 || adminPermissionSubmit.busy}
             aria-describedby={missingNewAdminFields.length > 0 ? `${uid}-new-admin-required` : undefined}
-            onClick={async () => {
+            onClick={() => void adminPermissionSubmit.run(async () => {
               try {
                 await saveAdminPermission({
                   googleEmail: newAdminPermission.googleEmail.trim(),
@@ -2581,9 +2598,9 @@ const App: React.FC = () => {
               } catch (error) {
                 alert(error instanceof Error ? error.message : '管理者権限の追加に失敗しました。');
               }
-            }}
+            })}
           >
-            管理者権限を追加
+            {adminPermissionSubmit.busy ? '送信中…' : '管理者権限を追加'}
           </button>
         </div>
         {missingNewAdminFields.length > 0 && (
@@ -2844,8 +2861,8 @@ const App: React.FC = () => {
                                 <button
                                   type="button"
                                   className="px-4 py-2 rounded bg-slate-800 text-white text-sm disabled:opacity-50"
-                                  disabled={!draft.googleEmail.trim() || !draft.linkedAuthId}
-                                  onClick={async () => {
+                                  disabled={!draft.googleEmail.trim() || !draft.linkedAuthId || adminPermissionSubmit.busy}
+                                  onClick={() => void adminPermissionSubmit.run(async () => {
                                     try {
                                       await saveAdminPermission({
                                         id: entry.id,
@@ -2860,14 +2877,15 @@ const App: React.FC = () => {
                                     } catch (error) {
                                       alert(error instanceof Error ? error.message : '管理者権限の更新に失敗しました。');
                                     }
-                                  }}
+                                  })}
                                 >
                                   変更を保存
                                 </button>
                                 <button
                                   type="button"
-                                  className="px-4 py-2 rounded border border-red-300 text-red-700 bg-red-50 text-sm"
-                                  onClick={async () => {
+                                  className="px-4 py-2 rounded border border-red-300 text-red-700 bg-red-50 text-sm disabled:opacity-50"
+                                  disabled={adminPermissionSubmit.busy}
+                                  onClick={() => void adminPermissionSubmit.run(async () => {
                                     if (!confirm(`管理者権限 ${entry.googleEmail} を削除しますか？`)) return;
                                     try {
                                       await deleteAdminPermission(entry.id);
@@ -2876,7 +2894,7 @@ const App: React.FC = () => {
                                     } catch (error) {
                                       alert(error instanceof Error ? error.message : '管理者権限の削除に失敗しました。');
                                     }
-                                  }}
+                                  })}
                                 >
                                   削除
                                 </button>
@@ -5837,8 +5855,8 @@ const App: React.FC = () => {
                 </span>
                 <button
                   type="button"
-                  disabled={settingsBusy || !systemSettingsLoaded || !settingsIsDirty}
-                  onClick={async () => {
+                  disabled={settingsBusy || settingsSubmit.busy || !systemSettingsLoaded || !settingsIsDirty}
+                  onClick={() => void settingsSubmit.run(async () => {
                     try {
                       setSettingsBusy(true);
                       const candidate: SystemSettings = {
@@ -6070,7 +6088,10 @@ const App: React.FC = () => {
                           }));
                         const deletes = regulationsDeleted.map((id) => ({ op: 'delete' as const, item: { id } }));
                         const changes = [...upserts, ...deletes];
-                        if (changes.length > 0) await api.saveRegulationsBatch(changes);
+                        if (changes.length > 0) {
+                          await api.saveRegulationsBatch(changes, regulationOpIds.idFor(JSON.stringify(changes)));
+                          regulationOpIds.reset();
+                        }
                         discardRegulationChanges();
                         await loadRegulations();
                       }
@@ -6081,7 +6102,7 @@ const App: React.FC = () => {
                     } finally {
                       setSettingsBusy(false);
                     }
-                  }}
+                  })}
                   className="px-8 py-2.5 rounded-xl bg-primary-600 hover:bg-primary-700 active:bg-primary-800 text-white font-semibold text-base disabled:opacity-50 transition-colors shadow-sm"
                 >{settingsBusy ? '保存中...' : settingsIsDirty ? '設定を保存' : '変更なし'}</button>
               </div>

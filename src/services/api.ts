@@ -159,8 +159,8 @@ export interface ApiClient {
     permissionLevel: AdminPermissionLevel;
     roleId?: string; // docs/246 Phase 2-A: 新 RBAC ロールID（後方互換）
     enabled: boolean;
-  }): Promise<void>;
-  deleteAdminPermission(id: string): Promise<void>;
+  } & RecordedWriteInput): Promise<{ saved: boolean; id: string } & RecordedWriteOutput>;
+  deleteAdminPermission(id: string, operationId?: string): Promise<{ deleted: boolean; id: string } & RecordedWriteOutput>;
   // docs/246 Phase 2-A: ロール CRUD
   listRoles(): Promise<{ roles: RoleDefinition[]; menuRegistry: MenuRegistryEntry[] }>;
   saveRole(payload: {
@@ -169,9 +169,9 @@ export interface ApiClient {
     description?: string;
     allowedMenus: string[];
     trainingEditScope: 'ALL' | 'OWN';
-  }): Promise<{ saved: true; roleId: string; isNew: boolean }>;
-  deleteRole(roleId: string): Promise<{ deleted: true; roleId: string }>;
-  duplicateRole(payload: { sourceRoleId: string; newRoleName?: string }): Promise<{ saved: true; roleId: string; isNew: boolean }>;
+  } & RecordedWriteInput): Promise<{ saved: true; roleId: string; isNew: boolean; auditLogFailed?: boolean } & RecordedWriteOutput>;
+  deleteRole(roleId: string, operationId?: string): Promise<{ deleted: true; roleId: string; auditLogFailed?: boolean } & RecordedWriteOutput>;
+  duplicateRole(payload: { sourceRoleId: string; newRoleName?: string } & RecordedWriteInput): Promise<{ saved: true; roleId: string; isNew: boolean; auditLogFailed?: boolean } & RecordedWriteOutput>;
   saveTraining(training: Training): Promise<Training>;
   // v376.7: 研修 soft delete / restore
   softDeleteTraining(trainingId: string): Promise<{ trainingId: string; applicantCount: number; deleted: true; alreadyDeleted?: boolean }>;
@@ -248,13 +248,14 @@ export interface ApiClient {
   exportTableCsv(tableName: string, includeDeleted: boolean): Promise<{ tableName: string; filename: string; csv: string; rowCount: number; skippedDeleted: number; truncated: boolean; maxRows: number }>;
   // v376.65: 規程・重要事項マスタ
   listRegulations(): Promise<import('../types').Regulation[]>;
-  saveRegulation(payload: Partial<import('../types').Regulation>): Promise<{ id: string; version: number; created: boolean }>;
+  saveRegulation(payload: Partial<import('../types').Regulation> & RecordedWriteInput): Promise<{ id: string; version: number; created: boolean } & RecordedWriteOutput>;
   // v376.86: 設定画面の一括保存（追加・更新・削除・並べ替えを 1 往復で反映する）
-  saveRegulationsBatch(changes: Array<{ op: 'upsert' | 'delete'; item: Partial<import('../types').Regulation> }>): Promise<{ applied: number; items: Array<{ id: string; op: string }> }>;
-  deleteRegulation(id: string): Promise<{ id: string; deleted: boolean }>;
-  // 2026-10-25 docs/313: 公開ポータルの案内文の定型文。結果には保存後の一覧が入る
-  saveScreenTextTemplate(payload: { id?: string; purpose: import('../types').ScreenTextTemplatePurpose; name: string; body: string; sortOrder?: number }): Promise<{ id: string; templates: import('../types').ScreenTextTemplate[] }>;
-  deleteScreenTextTemplate(id: string): Promise<{ id: string; deleted: boolean; templates: import('../types').ScreenTextTemplate[] }>;
+  // 2026-12-20 docs/340 §14: 追加・削除を含むので操作ID をつけて送る（送り直しは同じ操作ID・データ・IF §15.11）
+  saveRegulationsBatch(changes: Array<{ op: 'upsert' | 'delete'; item: Partial<import('../types').Regulation> }>, operationId?: string): Promise<{ applied: number; items: Array<{ id: string; op: string }> } & RecordedWriteOutput>;
+  deleteRegulation(id: string, operationId?: string): Promise<{ id: string; deleted: boolean } & RecordedWriteOutput>;
+  // 2026-10-25 docs/313: 公開ポータルの案内文の定型文。結果には保存後の一覧が入る（新規と削除は操作ID つき・2026-12-20 docs/340 §14）
+  saveScreenTextTemplate(payload: { id?: string; purpose: import('../types').ScreenTextTemplatePurpose; name: string; body: string; sortOrder?: number } & RecordedWriteInput): Promise<{ id: string; templates: import('../types').ScreenTextTemplate[] } & RecordedWriteOutput>;
+  deleteScreenTextTemplate(id: string, operationId?: string): Promise<{ id: string; deleted: boolean; templates: import('../types').ScreenTextTemplate[] } & RecordedWriteOutput>;
   listMailTemplates(category: string): Promise<{ templates: import('../types').EmailTemplate[] }>;
   saveMailTemplate(payload: { id?: string; category: string; name: string; subject: string; body: string }): Promise<import('../types').EmailTemplate>;
   deleteMailTemplate(id: string): Promise<{ deletedId: string }>;
@@ -321,7 +322,7 @@ export interface ApiClient {
   loadRosterTemplatesV2(): Promise<{ templates: import('../types').RosterTemplateV2[] }>;
   saveRosterTemplateV2(template: import('../types').RosterTemplateV2): Promise<{ ok: boolean; templates: import('../types').RosterTemplateV2[] }>;
   deleteRosterTemplateV2(id: string): Promise<{ ok: boolean; templates: import('../types').RosterTemplateV2[] }>;
-  duplicateRosterTemplateV2(id: string): Promise<{ ok: boolean; templates: import('../types').RosterTemplateV2[] }>;
+  duplicateRosterTemplateV2(id: string, operationId?: string): Promise<{ ok: boolean; id?: string; templates: import('../types').RosterTemplateV2[] } & RecordedWriteOutput>;
   // 2026-12-19 操作ID の結果の照会（読むだけ・通信が失敗したときだけ呼ぶ・データ・IF §15.3）
   getOperationResult(operationId: string): Promise<OperationLookup<Record<string, unknown>>>;
   // v374.1: 公式LINE投稿依頼。2026-12-19: 新規・状態の変更・削除は操作ID をつけて送る（データ・IF §15.5・docs/340 §8）
@@ -837,13 +838,16 @@ class GasApiClient implements ApiClient {
     googleEmail: string;
     linkedAuthId: string;
     permissionLevel: AdminPermissionLevel;
+    roleId?: string;
     enabled: boolean;
-  }): Promise<void> {
-    return this.callAction('saveAdminPermission', payload);
+  } & RecordedWriteInput): Promise<{ saved: boolean; id: string } & RecordedWriteOutput> {
+    // 2026-12-20 docs/340 §14: 新規（ID なし・サーバーが行を足す）は操作ID つき。ID ありの保存は 1 行の上書きなので今の送り方（データ・IF §15.11）
+    if (payload.id) return this.callAction('saveAdminPermission', payload);
+    return this.submitRecordedWrite('saveAdminPermission', payload, false);
   }
 
-  async deleteAdminPermission(id: string): Promise<void> {
-    return this.callAction('deleteAdminPermission', { id });
+  async deleteAdminPermission(id: string, operationId?: string): Promise<{ deleted: boolean; id: string } & RecordedWriteOutput> {
+    return this.submitRecordedWrite('deleteAdminPermission', { id, operationId }, false);
   }
 
   // docs/246 Phase 2-A: ロール CRUD（汎用 dispatcher で簡潔に）
@@ -862,16 +866,18 @@ class GasApiClient implements ApiClient {
     description?: string;
     allowedMenus: string[];
     trainingEditScope: 'ALL' | 'OWN';
-  }): Promise<{ saved: true; roleId: string; isNew: boolean }> {
-    return this.runAction('saveRole', payload);
+  } & RecordedWriteInput): Promise<{ saved: true; roleId: string; isNew: boolean; auditLogFailed?: boolean } & RecordedWriteOutput> {
+    // 2026-12-20 docs/340 §14: 新規は操作ID つき。更新（roleId あり）は 1 行の上書きなので今の送り方
+    if (payload.roleId) return this.runAction('saveRole', payload);
+    return this.submitRecordedWrite('saveRole', payload, false);
   }
 
-  async deleteRole(roleId: string): Promise<{ deleted: true; roleId: string }> {
-    return this.runAction('deleteRole', { roleId });
+  async deleteRole(roleId: string, operationId?: string): Promise<{ deleted: true; roleId: string; auditLogFailed?: boolean } & RecordedWriteOutput> {
+    return this.submitRecordedWrite('deleteRole', { roleId, operationId }, false);
   }
 
-  async duplicateRole(payload: { sourceRoleId: string; newRoleName?: string }): Promise<{ saved: true; roleId: string; isNew: boolean }> {
-    return this.runAction('duplicateRole', payload);
+  async duplicateRole(payload: { sourceRoleId: string; newRoleName?: string } & RecordedWriteInput): Promise<{ saved: true; roleId: string; isNew: boolean; auditLogFailed?: boolean } & RecordedWriteOutput> {
+    return this.submitRecordedWrite('duplicateRole', payload, false);
   }
 
   async saveTraining(training: Training): Promise<Training> {
@@ -1191,24 +1197,38 @@ class GasApiClient implements ApiClient {
     return this.callAction('listRegulations', {});
   }
 
-  async saveRegulation(payload: Partial<import('../types').Regulation>): Promise<{ id: string; version: number; created: boolean }> {
-    return this.callAction('saveRegulation', payload);
+  async saveRegulation(payload: Partial<import('../types').Regulation> & RecordedWriteInput): Promise<{ id: string; version: number; created: boolean } & RecordedWriteOutput> {
+    // 2026-12-20 docs/340 §14: 新規は操作ID つき。更新（id あり）は 1 行の上書きなので今の送り方
+    if (payload.id) return this.callAction('saveRegulation', payload);
+    return this.submitRecordedWrite('saveRegulation', payload, false);
   }
 
-  async saveRegulationsBatch(changes: Array<{ op: 'upsert' | 'delete'; item: Partial<import('../types').Regulation> }>): Promise<{ applied: number; items: Array<{ id: string; op: string }> }> {
-    return this.callAction('saveRegulationsBatch', { changes });
+  async saveRegulationsBatch(changes: Array<{ op: 'upsert' | 'delete'; item: Partial<import('../types').Regulation> }>, operationId?: string): Promise<{ applied: number; items: Array<{ id: string; op: string }> } & RecordedWriteOutput> {
+    // 照会で戻ったとき（記録に items がある）もそのまま返す。画面は保存の後に一覧を読み直す
+    return this.submitRecordedWrite('saveRegulationsBatch', { changes, operationId }, false);
   }
 
-  async deleteRegulation(id: string): Promise<{ id: string; deleted: boolean }> {
-    return this.callAction('deleteRegulation', { id });
+  async deleteRegulation(id: string, operationId?: string): Promise<{ id: string; deleted: boolean } & RecordedWriteOutput> {
+    return this.submitRecordedWrite('deleteRegulation', { id, operationId }, false);
   }
 
-  async saveScreenTextTemplate(payload: { id?: string; purpose: import('../types').ScreenTextTemplatePurpose; name: string; body: string; sortOrder?: number }): Promise<{ id: string; templates: import('../types').ScreenTextTemplate[] }> {
-    return this.callAction('saveScreenTextTemplate', payload);
+  // 照会で戻ったとき（記録に一覧が無い）は、設定から定型文の一覧を読み直して返す（2026-12-20 docs/340 §14）
+  private async withScreenTextTemplates<R extends { templates?: import('../types').ScreenTextTemplate[] }>(result: R): Promise<R & { templates: import('../types').ScreenTextTemplate[] }> {
+    if (Array.isArray(result.templates)) return result as R & { templates: import('../types').ScreenTextTemplate[] };
+    const settings = await this.getSystemSettings();
+    return { ...result, templates: settings.screenTextTemplates ?? [] };
   }
 
-  async deleteScreenTextTemplate(id: string): Promise<{ id: string; deleted: boolean; templates: import('../types').ScreenTextTemplate[] }> {
-    return this.callAction('deleteScreenTextTemplate', { id });
+  async saveScreenTextTemplate(payload: { id?: string; purpose: import('../types').ScreenTextTemplatePurpose; name: string; body: string; sortOrder?: number } & RecordedWriteInput): Promise<{ id: string; templates: import('../types').ScreenTextTemplate[] } & RecordedWriteOutput> {
+    // 新規（id なし）は操作ID つき。編集は 1 行の上書きなので今の送り方
+    if (payload.id) return this.callAction('saveScreenTextTemplate', payload);
+    const raw = await this.submitRecordedWrite<typeof payload, { id: string; templates?: import('../types').ScreenTextTemplate[] } & RecordedWriteOutput>('saveScreenTextTemplate', payload, false);
+    return this.withScreenTextTemplates(raw);
+  }
+
+  async deleteScreenTextTemplate(id: string, operationId?: string): Promise<{ id: string; deleted: boolean; templates: import('../types').ScreenTextTemplate[] } & RecordedWriteOutput> {
+    const raw = await this.submitRecordedWrite<{ id: string; operationId?: string }, { id: string; deleted: boolean; templates?: import('../types').ScreenTextTemplate[] } & RecordedWriteOutput>('deleteScreenTextTemplate', { id, operationId }, false);
+    return this.withScreenTextTemplates(raw);
   }
 
   async listMailTemplates(category: string): Promise<{ templates: import('../types').EmailTemplate[] }> {
@@ -1444,8 +1464,12 @@ class GasApiClient implements ApiClient {
     return this.callAction('deleteRosterTemplateV2', { id });
   }
 
-  async duplicateRosterTemplateV2(id: string): Promise<{ ok: boolean; templates: import('../types').RosterTemplateV2[] }> {
-    return this.callAction('duplicateRosterTemplateV2', { id });
+  async duplicateRosterTemplateV2(id: string, operationId?: string): Promise<{ ok: boolean; id?: string; templates: import('../types').RosterTemplateV2[] } & RecordedWriteOutput> {
+    // 2026-12-20 docs/340 §14: 複製は書式を 1 つ足すので操作ID つき。照会で戻ったとき（記録に一覧が無い）は一覧を読み直す
+    const raw = await this.submitRecordedWrite<{ id: string; operationId?: string }, { ok: boolean; id?: string; templates?: import('../types').RosterTemplateV2[] } & RecordedWriteOutput>('duplicateRosterTemplateV2', { id, operationId }, false);
+    if (Array.isArray(raw.templates)) return { ...raw, templates: raw.templates };
+    const loaded = await this.loadRosterTemplatesV2();
+    return { ...raw, templates: loaded.templates };
   }
 
   // v374.1: 公式LINE投稿依頼

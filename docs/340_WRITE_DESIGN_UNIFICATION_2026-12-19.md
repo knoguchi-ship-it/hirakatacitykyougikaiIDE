@@ -386,3 +386,73 @@ operator の指摘（2026-12-19）: **ここまで改修した機能と未改修
 - 承認・却下の `承認者メール` は今どおり `Session.getActiveUser().getEmail()`。管理者セッションのログインID（`AGENTS.md` L2.1）に寄せるかは未判断
 - 口座・請求の変更は直す前も監査ログを書いていない。足すかは段 5 で決める
 - ステージング・本番では未確認
+
+## 14. 設定・権限・マスタ・名簿の書式の書き込み（段 6）（2026-12-20・ローカル・未リリース）
+
+対象は管理の 17 本: `updateSystemSettings`・`saveScreenTextTemplate`・`deleteScreenTextTemplate`・`saveAdminPermission`・`deleteAdminPermission`・`saveRole`・`deleteRole`・`duplicateRole`・`saveRegulation`・`saveRegulationsBatch`・`deleteRegulation`・`saveSharedMemo`・`saveRosterTemplateV2`・`deleteRosterTemplateV2`・`duplicateRosterTemplateV2`・`exportTableCsv`・`generateMailingListExcel`。
+コードは `gas-src/04_core_settings.gs`（設定と共通の部品）・`21_admin_permissions.gs`・`50_public_portal.gs`（定型文の 2 本だけ）・`62_roster_designer.gs`・`63_admin_misc.gs`。画面は `App.tsx`（システム設定・管理者権限）・`RoleManagementPanel.tsx`・`ScreenTextTemplatePicker.tsx`・`RosterDesigner.tsx`・`SharedMemoPanel.tsx`。
+§4 の表の「設定・権限・マスタ」と「名簿の書式・出力」の行のうち、`savePaymentType`・`deletePaymentType`・`saveWorkCategory`・`deleteWorkCategory` はこの段の担当に含めていない（未）。
+
+### 14.1 直す前の事実（コードを読んで確かめた）
+
+| action | 鍵 | 書き方 | 読む回数・そのほか |
+|---|---|---|---|
+| `updateSystemSettings` | あり（書く部分だけ） | 年会費（`M_会員種別` の全行の `setValues`）→ 設定（`T_システム設定` の全行の `setValues`）→ 無いキーを 1 行ずつ `appendRowsByHeaders_` → Script Properties、と**別々に書く**。途中で失敗すると年会費だけ・一部の設定だけが変わる | `T_システム設定` を 3 回全件読む（確かめる前・書く前・応答）。定型文の表は用途ごとに読む |
+| `saveScreenTextTemplate`・`deleteScreenTextTemplate` | あり | 1 行（追加は `appendRowsByHeaders_`、更新・削除は行全体の `setValues`）。書いた後に**同じ実行で一覧を読み直して返す** | 定型文の表を 2〜3 回読む |
+| `saveAdminPermission` | **なし** | 1 行（追加・更新）。新規は ID をサーバーが採番する | ホワイトリストを 2 回全件読む。**同じメールの確かめと追加の間に鍵が無い**ので、2 回届くと同じメールの行が 2 つできうる |
+| `deleteAdminPermission` | **なし** | 削除フラグの行全体を `setValues` | 「最後のマスター」の確かめと書き込みの間に鍵が無く、**2 人が別のマスターを同時に消すとマスターが 0 人になりうる** |
+| `saveRole`・`deleteRole`・`duplicateRole` | **なし** | 1 行。監査ログ（`T_監査ログ`）を**変わった項目ごとに 1 回ずつ**書き、失敗は黙って捨てる。複製は作成を呼んでから別に複製の監査ログを書く | ロールの表を 2 回全件読む。応答が届かず押し直すと、複製は同じ名前なら「同名」で止まり、名前を変えれば 2 つできる |
+| `saveRegulation`・`deleteRegulation` | **なし** | 表の**全行**を `setValues`（更新・削除）、または 1 行追加 | 画面からは使っていない（一括保存だけ）。正規表現のリテラルを関数の中で使っていた |
+| `saveRegulationsBatch` | あり | 全行の `setValues` と追加の行を**別々に書く**（追加で失敗すると変更だけ残る） | — |
+| `saveSharedMemo` | **なし** | 1 行。版（バージョン）の確かめと書き込みの間に鍵が無く、**2 人が同じ版から保存すると後の保存が前の保存を黙って消す** | 毎回見出しを書き直しうる（`writeSheetHeaders_`） |
+| `saveRosterTemplateV2`・`deleteRosterTemplateV2`・`duplicateRosterTemplateV2` | **なし** | 書式の一覧は `T_システム設定` の 1 セル（JSON）。読んで変えて全体を書く。**2 人が別の書式を同時に保存すると後の保存が前の書式を一覧から消す**。複製は ID をサーバーが作るので 2 回届くと 2 つできる | `T_システム設定` を 2 回全件読む |
+| `exportTableCsv` | — | **DB に書かない**。監査ログ（別のスプレッドシート）に 1 行 | 読み取り |
+| `generateMailingListExcel` | — | **DB に書かない**。Drive に一時のスプレッドシートを作り、Excel にして返し、`finally` でゴミ箱へ移す | 読み取り（`gas-src/60_mail.gs`・担当外のファイル） |
+
+画面: 送信中の判定はすべて `useState`（再描画頼み）。管理者権限の追加・保存・削除とシステム設定の保存は二重押しを同期で止めていなかった。ロールの削除・複製、書式の複製・削除は送信中も押せた。
+
+監査ログ: **ロールの作成・更新・削除・複製と CSV の出力だけ**が監査ログを書く。**管理者権限（ホワイトリスト）の追加・変更・削除、システム設定、定型文、規程、共有メモ、名簿の書式は書いていない**。宛名リストの出力（個人の住所の持ち出し）も書いていない。
+
+### 14.2 方針（D4・D5 に当てはめた）
+
+| action | 操作ID（W3） | 一括書き込み（W2） | 外への作用（W5） | 画面（W4） |
+|---|---|---|---|---|
+| `updateSystemSettings` | **当てない**。キーごとの上書きで、無いキーは足すが 2 回目は同じ行を同じ値にする（D4 の対象外） | 年会費と設定（更新と追加）を 1 回で | キャッシュの消去・Script Properties は書けた後・鍵の外 | 保存ボタンを同期の印で止める |
+| `saveScreenTextTemplate` | 新規（ID なし・サーバーが採番）は**必須**。編集は当てない（1 行の上書き） | 1 回 | 設定のキャッシュの消去は書けた後・鍵の外 | 定型文の欄（選択・入力・保存・削除）を止める |
+| `deleteScreenTextTemplate` | **必須**（削除） | 1 回 | 同上 | 同上 |
+| `saveAdminPermission` | 新規（ID なし）は**必須**。ID を指定した保存は当てない（2 回届いても同じ行を同じ内容にする。保守ツールの ID 指定の作成もこちら） | 1 回 | 権限のキャッシュの消去は書けた後・鍵の外 | 追加・保存・削除を止める |
+| `deleteAdminPermission` | **必須** | 1 回。最後のマスターの確かめと同じ鍵の中 | 同上 | 同上 |
+| `saveRole` | 新規は**必須**。更新は当てない | 1 回 | 監査ログは書けた後・鍵の外で **1 回にまとめて**。書けなければ要確認通知・応答に `auditLogFailed: true`（業務の書き込みは取り消さない・E2） | 編集の欄全体（閉じる・キャンセル・入力）と一覧の編集・複製・削除を止める |
+| `deleteRole`・`duplicateRole` | **必須** | 1 回（複製は作成と同じ計画を使い、行 1 つと記録） | 同上 | 同上 |
+| `saveRegulation`・`deleteRegulation` | 新規・削除は**必須**。更新は当てない（同じ内容なら版数も上がらない） | 1 回 | — | 画面からは使っていない |
+| `saveRegulationsBatch` | **必須**（追加・削除を含む） | 変更・追加・削除をまとめて 1 回 | 全データのキャッシュの消去は書けた後・鍵の外（今どおり） | 設定の保存と一緒に止める。同じ内容の送り直しは同じ操作ID |
+| `saveSharedMemo` | **当てない**。1 行の上書きで、同じ内容の送り直しは版の確かめで「競合」として止まり 2 回書かない | 版の確かめと書き込みを鍵の中の 1 回で | — | 保存・上書き保存を止める |
+| `saveRosterTemplateV2` | **当てない**。書式の ID は画面が作る（新しい書式も）ので、2 回届いても同じ書式を同じ内容にする | 一覧の読みと書き込みを鍵の中の 1 回で | 設定のキャッシュの消去は書けた後・鍵の外 | 保存・新規・複製・削除・選択を止める |
+| `deleteRosterTemplateV2` | **当てない**。一覧から外すだけで、2 回目は何もしない（結果が同じ） | 同上 | 同上 | 同上 |
+| `duplicateRosterTemplateV2` | **必須**（サーバーが ID を作って足す） | 同上 | 同上 | 同上 |
+| `exportTableCsv` | 当てない（**読み取り**。2 回押せば 2 回の出力として記録するのが正しい） | — | 監査ログ（持ち出しの記録）は今どおり | 今どおり |
+| `generateMailingListExcel` | 当てない（**読み取り**。Drive の一時ファイルは同じ実行の中で作って消す・DB に書かない） | — | — | 今どおり |
+
+共通（W1・W6・W7・W8）:
+- 部品は `runSettingsWrite_`（`gas-src/04_core_settings.gs`）。鍵（`LockService.getScriptLock`）の中で、表を 1 回だけ読む（`readSettingsTableForTx_`）→ 確かめる → 書く計画（差分セルだけ `txUpdateSettingsRow_`、行の追加 `txAppendSettingsRow_`）→ 1 回の一括書き込み。記録つきは `runRecordedOperation_`、記録なしは `commitUnrecordedWrite_`
+- 書く列が表に無い・同じ ID が 2 行ある（管理者権限・規程）ときは 1 セルも書かずに止める。列の欠けは要確認通知（`ANOMALY`）に出す
+- 応答に入れる一覧（定型文・書式）と設定は、**書く計画に使った表から作る**（一括書き込みの後の SpreadsheetApp は古い内容を返す・TRD §3.3 W2）。設定の保存は、書いた後の設定を `primeSystemSettingsMemo_` で同じ実行の読みへ渡し、表を読み直さない
+- 同じ操作ID の 2 回目は書かず、キャッシュの消去・監査ログもしない。一覧を返す action（定型文・書式の複製）は、2 回目はこの実行で書いていないので一覧を読んで返す
+- 鍵はプロジェクトごとだが、この 17 本はすべて管理のプロジェクトなので、確かめと書き込みが同じ鍵で並ぶ（最後のマスター・同じメール・共有メモの版・書式の一覧の取りこぼしが起きない）
+
+### 14.3 したこと
+
+- サーバー: 上の表のとおり。`saveRegulation`・`saveRegulationsBatch`・`deleteRegulation` は 1 つの計画（`planRegulationChanges_`）を共有し、規程ID の採番の正規表現リテラルをやめた（`regulationSeqOf_`）。ロールの作成と複製は 1 つの計画（`planRoleSave_`）を共有する
+- 画面: `api.ts` は、記録つきの action を `submitRecordedWrite`（`submitWithOutcomeCheck`）で送る。新規だけ記録つきの 3 本（管理者権限・ロール・定型文）は、ID ありの保存を今の送り方のまま。照会で戻った（`recovered`）とき一覧が無いもの（定型文・書式の複製）は一覧を読み直して返す。各画面は `useSubmitGuard` と `useRetainedOperationIds`（操作ごとに送り直しで同じ操作ID）。規程の一括保存は内容ごとに同じ操作ID（`createOperationIdKeeper`）
+- 監査ログ: ロールの 3 本は、書けた後・鍵の外で 1 回にまとめて書き、失敗したら要確認通知と `auditLogFailed: true`（以前は黙って捨てた）
+- 検査: `npm run test:settings-masters-write`（28 本。直す前の gas-src で動かすと 22 本が落ちる。通る 6 本は、直す前から守れていた確かめ（同じメール・定型文の確かめ・規程の途中の誤り・設定の確かめ）・出力が DB に書かないこと・画面の配線（画面は直した後のもので読む。画面を直す前は落ちることを確かめた））。`test:screen-text-templates` の書き込みの 5 本（定型文の保存・削除の確かめ、設定の保存の順番）は、偽の表が一括書き込みに対応しないので、本物の書き込みの部品で動かすこの検査へ移した。`test:regulations` は計画の関数（`planRegulationChanges_`・`runRegulationChanges_`）を見るように直した
+
+### 14.4 残したこと・未確認
+
+- **operator の判断待ち: 管理者権限（ホワイトリスト）の追加・変更・削除に監査ログを足すか**。権限の付け外しは特権の変更で、ロールの変更は記録しているのに、誰に権限を与えたかは記録していない。**推奨: 足す**（ロールと同じく書けた後・鍵の外で 1 回、失敗は要確認通知）。**実装はしていない**（記録する範囲・項目を operator が決めてから）
+- operator の判断待ち: 宛名リストの出力（`generateMailingListExcel`・個人の住所の持ち出し）に、CSV の出力と同じ持ち出しの記録を残すか。推奨: 残す。実装はしていない（`gas-src/60_mail.gs` は担当外）
+- システム設定の保存は、`T_システム設定` を 2 回全件読む（鍵の外の確かめ用と、鍵の中の書く計画用。鍵の中で読み直さないと、確かめた後の他の保存の行の位置を見誤る）。定型文の選択の確かめ（`validateScreenTextTemplateSelection_`・`50_public_portal.gs` の担当外の部分）は用途ごとに定型文の表を読むまま（W8 の残り）
+- システム設定の画面は保存ボタンだけを止め、入力欄は止めていない（設定の画面は 1 つの大きな画面で、入力欄を囲む範囲が広い）。保存中に入力欄を変えても、送った内容には入らない
+- 管理者権限の画面は追加・保存・削除のボタンを止め、入力欄は止めていない
+- `savePaymentType`・`deletePaymentType`・`saveWorkCategory`・`deleteWorkCategory`（§4 の同じ行）はこの段の担当外で、まだ見ていない
+- ステージング・本番では未確認

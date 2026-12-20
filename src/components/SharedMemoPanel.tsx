@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiClient } from '../services/api';
+import { useSubmitGuard } from '../shared/useSubmitGuard';
 import { AdminPermissionLevel, SharedMemo } from '../types';
 
 const MEMO_KEY = 'ANNUAL_FEE_BOARD';
@@ -35,7 +36,8 @@ const SharedMemoPanel: React.FC<Props> = ({ api, adminPermissionLevel, sticky = 
   const [draft, setDraft] = useState('');
   const [isDirty, setIsDirty] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
-  const [saving, setSaving] = useState(false);
+  // 2026-12-20 docs/340 §14: 保存中の二重押しは同期の印で止める（W4）。共有メモは版の確かめがあるので操作ID は当てない（データ・IF §15.11）
+  const { busy: saving, run } = useSubmitGuard();
   const [saveMessage, setSaveMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [conflict, setConflict] = useState<SharedMemo | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -112,15 +114,14 @@ const SharedMemoPanel: React.FC<Props> = ({ api, adminPermissionLevel, sticky = 
     saveMessageTimer.current = setTimeout(() => setSaveMessage(null), 4000);
   };
 
-  const handleSave = async () => {
+  const handleSave = () => {
     if (!canWrite || saving) return;
-    setSaving(true);
+    void run(async () => {
     try {
       const currentVersion = memo?.version ?? 0;
       const result = await api.saveSharedMemo(MEMO_KEY, draft, currentVersion);
       if (result.conflict && result.current) {
         setConflict(result.current);
-        setSaving(false);
         return;
       }
       const saved: SharedMemo = {
@@ -138,9 +139,8 @@ const SharedMemoPanel: React.FC<Props> = ({ api, adminPermissionLevel, sticky = 
       showSaveMessage('success', '保存しました');
     } catch {
       showSaveMessage('error', '保存に失敗しました。再度お試しください。');
-    } finally {
-      setSaving(false);
     }
+    });
   };
 
   const handleAcceptServer = () => {
@@ -149,16 +149,16 @@ const SharedMemoPanel: React.FC<Props> = ({ api, adminPermissionLevel, sticky = 
     setConflict(null);
   };
 
-  const handleForceOverwrite = async () => {
+  const handleForceOverwrite = () => {
     if (!conflict) return;
+    const target = conflict;
+    void run(async () => {
     setConflict(null);
     // バージョンをサーバーに合わせて上書き保存
-    setSaving(true);
     try {
-      const result = await api.saveSharedMemo(MEMO_KEY, draft, conflict.version);
+      const result = await api.saveSharedMemo(MEMO_KEY, draft, target.version);
       if (result.conflict && result.current) {
         setConflict(result.current);
-        setSaving(false);
         return;
       }
       const saved: SharedMemo = {
@@ -167,7 +167,7 @@ const SharedMemoPanel: React.FC<Props> = ({ api, adminPermissionLevel, sticky = 
         updatedByEmail: result.updatedByEmail ?? '',
         updatedByName: result.updatedByName ?? '',
         updatedAt: result.updatedAt ?? '',
-        version: result.version ?? (conflict.version + 1),
+        version: result.version ?? (target.version + 1),
       };
       setMemo(saved);
       setDraft(saved.content);
@@ -175,9 +175,8 @@ const SharedMemoPanel: React.FC<Props> = ({ api, adminPermissionLevel, sticky = 
       showSaveMessage('success', '上書き保存しました');
     } catch {
       showSaveMessage('error', '保存に失敗しました。再度お試しください。');
-    } finally {
-      setSaving(false);
     }
+    });
   };
 
   const metaText = memo?.updatedByName

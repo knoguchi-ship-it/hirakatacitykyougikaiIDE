@@ -11,6 +11,7 @@
 
 import { useEffect, useId, useMemo, useState } from 'react';
 import { api } from '../services/api';
+import { useRetainedOperationIds, useSubmitGuard } from '../shared/useSubmitGuard';
 import { RoleDefinition, MenuRegistryEntry, AdminPermissionLevel } from '../types';
 
 interface Props {
@@ -41,7 +42,9 @@ export function RoleManagementPanel({ initialRoles, initialMenuRegistry, current
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [editor, setEditor] = useState<EditorState | null>(null);
-  const [saving, setSaving] = useState(false);
+  // 2026-12-20 docs/340 §14: 作成・削除・複製は操作ID つき（送り直しは同じ操作ID）。送信中は同期の印で止める（W3・W4）
+  const { busy: saving, run } = useSubmitGuard();
+  const opIds = useRetainedOperationIds();
 
   const isMasterCaller = currentPermissionLevel === 'MASTER';
 
@@ -98,30 +101,33 @@ export function RoleManagementPanel({ initialRoles, initialMenuRegistry, current
     });
   }
 
-  async function handleSave() {
+  function handleSave() {
     if (!editor) return;
     if (!editor.roleName.trim()) {
       setError('ロール名は必須です。');
       return;
     }
-    setSaving(true);
-    setError(null);
-    try {
-      await api.saveRole({
-        roleId: editor.mode === 'edit' ? editor.roleId : undefined,
-        roleName: editor.roleName.trim(),
-        description: editor.description.trim(),
-        allowedMenus: Array.from(editor.allowedMenus),
-        trainingEditScope: editor.trainingEditScope,
-      });
-      setEditor(null);
-      await refresh();
-      onChanged?.();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'ロール保存に失敗しました。');
-    } finally {
-      setSaving(false);
-    }
+    const isCreate = editor.mode !== 'edit';
+    void run(async () => {
+      setError(null);
+      try {
+        const result = await api.saveRole({
+          roleId: isCreate ? undefined : editor.roleId,
+          roleName: editor.roleName.trim(),
+          description: editor.description.trim(),
+          allowedMenus: Array.from(editor.allowedMenus),
+          trainingEditScope: editor.trainingEditScope,
+          operationId: isCreate ? opIds.idFor('create') : undefined,
+        });
+        if (isCreate) opIds.done('create');
+        setEditor(null);
+        if (result.auditLogFailed) setError('ロールは保存しましたが、監査ログを書けませんでした（事務局に知らせました）。');
+        await refresh();
+        onChanged?.();
+      } catch (e) {
+        setError(e instanceof Error ? e.message : 'ロール保存に失敗しました。');
+      }
+    });
   }
 
   async function handleDelete(role: RoleDefinition) {
@@ -131,25 +137,35 @@ export function RoleManagementPanel({ initialRoles, initialMenuRegistry, current
       return;
     }
     if (!confirm(`ロール「${role.roleName}」を削除しますか？この操作は取り消せません。`)) return;
-    try {
-      await api.deleteRole(role.roleId);
-      await refresh();
-      onChanged?.();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'ロール削除に失敗しました。');
-    }
+    const key = `delete:${role.roleId}`;
+    await run(async () => {
+      try {
+        const result = await api.deleteRole(role.roleId, opIds.idFor(key));
+        opIds.done(key);
+        if (result.auditLogFailed) setError('ロールは削除しましたが、監査ログを書けませんでした（事務局に知らせました）。');
+        await refresh();
+        onChanged?.();
+      } catch (e) {
+        setError(e instanceof Error ? e.message : 'ロール削除に失敗しました。');
+      }
+    });
   }
 
   async function handleDuplicate(role: RoleDefinition) {
     const newName = prompt(`「${role.roleName}」を複製します。新しいロール名を入力してください。`, role.roleName + ' (コピー)');
     if (!newName || !newName.trim()) return;
-    try {
-      await api.duplicateRole({ sourceRoleId: role.roleId, newRoleName: newName.trim() });
-      await refresh();
-      onChanged?.();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'ロール複製に失敗しました。');
-    }
+    const key = `duplicate:${role.roleId}:${newName.trim()}`;
+    await run(async () => {
+      try {
+        const result = await api.duplicateRole({ sourceRoleId: role.roleId, newRoleName: newName.trim(), operationId: opIds.idFor(key) });
+        opIds.done(key);
+        if (result.auditLogFailed) setError('ロールは複製しましたが、監査ログを書けませんでした（事務局に知らせました）。');
+        await refresh();
+        onChanged?.();
+      } catch (e) {
+        setError(e instanceof Error ? e.message : 'ロール複製に失敗しました。');
+      }
+    });
   }
 
   // 編集・削除ボタンが押せない理由（行ごと）。マスター以外の場合は画面上部の注意書きで伝えているので出さない
@@ -229,19 +245,19 @@ export function RoleManagementPanel({ initialRoles, initialMenuRegistry, current
                     <button
                       type="button"
                       className="px-2 py-1 text-xs border border-slate-300 rounded hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed"
-                      disabled={role.isBuiltIn || !isMasterCaller}
+                      disabled={role.isBuiltIn || !isMasterCaller || saving}
                       onClick={() => openEdit(role)}
                     >編集</button>
                     <button
                       type="button"
                       className="px-2 py-1 text-xs border border-slate-300 rounded hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed"
-                      disabled={!isMasterCaller}
+                      disabled={!isMasterCaller || saving}
                       onClick={() => handleDuplicate(role)}
                     >複製</button>
                     <button
                       type="button"
                       className="px-2 py-1 text-xs border border-red-300 text-red-700 rounded hover:bg-red-50 disabled:opacity-40 disabled:cursor-not-allowed"
-                      disabled={role.isBuiltIn || role.assignedCount > 0 || !isMasterCaller}
+                      disabled={role.isBuiltIn || role.assignedCount > 0 || !isMasterCaller || saving}
                       onClick={() => handleDelete(role)}
                       title={role.assignedCount > 0 ? `${role.assignedCount} 件に割当中のため削除不可` : ''}
                       aria-describedby={rowLockReason(role) ? `${uid}-lock-${role.roleId}` : undefined}
@@ -266,9 +282,9 @@ export function RoleManagementPanel({ initialRoles, initialMenuRegistry, current
               <h4 className="text-lg font-bold text-slate-800">
                 {editor.mode === 'create' ? '新規ロール作成' : `ロール編集: ${editor.roleName || '(無題)'}`}
               </h4>
-              <button type="button" className="text-slate-500 hover:text-slate-700" onClick={() => setEditor(null)}>✕</button>
+              <button type="button" className="text-slate-500 hover:text-slate-700 disabled:opacity-40" onClick={() => setEditor(null)} disabled={saving} aria-label="閉じる">✕</button>
             </div>
-            <div className="px-6 py-4 space-y-4">
+            <fieldset disabled={saving} className="min-w-0 px-6 py-4 space-y-4">
               <div>
                 <label htmlFor={`${uid}-f1`} className="block text-sm font-medium text-slate-700 mb-1">ロール名 <span className="text-red-500">*</span></label>
                 <input
@@ -347,7 +363,7 @@ export function RoleManagementPanel({ initialRoles, initialMenuRegistry, current
                   ))}
                 </div>
               </div>
-            </div>
+            </fieldset>
             <div className="px-6 py-4 border-t border-slate-200 flex justify-end gap-2">
               <button
                 type="button"

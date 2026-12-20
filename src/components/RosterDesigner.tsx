@@ -20,6 +20,7 @@ import {
 } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
 import { ApiClient } from '../services/api';
+import { useRetainedOperationIds, useSubmitGuard } from '../shared/useSubmitGuard';
 import {
   ConditionalRule,
   RosterColumnDef,
@@ -489,7 +490,9 @@ const RosterDesigner: React.FC<RosterDesignerProps> = ({ api }) => {
   const [selectedTemplateId, setSelectedTemplateId] = useState<string>('');
   const [working, setWorking] = useState<RosterTemplateV2>(emptyTemplate);
   const [dirty, setDirty] = useState(false);
-  const [saving, setSaving] = useState(false);
+  // 2026-12-20 docs/340 §14: 書式の保存・複製・削除は同期の印で二重押しを止め（W4）、複製は操作ID をつけて送る（W3）
+  const { busy: saving, run } = useSubmitGuard();
+  const opIds = useRetainedOperationIds();
   const [bootError, setBootError] = useState<string | null>(null);
 
   // フィルタ
@@ -792,47 +795,54 @@ const RosterDesigner: React.FC<RosterDesignerProps> = ({ api }) => {
     setWorking(init);
     setDirty(true);
   };
-  const saveTemplate = async () => {
+  const saveTemplate = () => {
     if (!working.name.trim()) { alert('テンプレート名を入力してください。'); return; }
     if (working.columns.length === 0) { alert('列を1つ以上追加してください。'); return; }
-    setSaving(true);
-    try {
-      const next: RosterTemplateV2 = { ...working, id: working.id || genId() };
-      const r = await api.saveRosterTemplateV2(next);
-      setTemplates(r.templates);
-      setSelectedTemplateId(next.id);
-      setWorking(JSON.parse(JSON.stringify(next)));
-      setDirty(false);
-      alert('テンプレートを保存しました。');
-    } catch (e) {
-      alert(e instanceof Error ? e.message : 'テンプレートの保存に失敗しました。');
-    } finally { setSaving(false); }
+    void run(async () => {
+      try {
+        const next: RosterTemplateV2 = { ...working, id: working.id || genId() };
+        const r = await api.saveRosterTemplateV2(next);
+        setTemplates(r.templates);
+        setSelectedTemplateId(next.id);
+        setWorking(JSON.parse(JSON.stringify(next)));
+        setDirty(false);
+        alert('テンプレートを保存しました。');
+      } catch (e) {
+        alert(e instanceof Error ? e.message : 'テンプレートの保存に失敗しました。');
+      }
+    });
   };
-  const duplicateTemplate = async () => {
+  const duplicateTemplate = () => {
     if (!selectedTemplateId) { alert('複製対象を選択してください。'); return; }
     if (dirty && !confirm('未保存の変更があります。破棄して複製しますか？')) return;
-    try {
-      const r = await api.duplicateRosterTemplateV2(selectedTemplateId);
-      setTemplates(r.templates);
-      const newest = r.templates[r.templates.length - 1];
-      setSelectedTemplateId(newest.id);
-      setWorking(normalizeTemplate_(JSON.parse(JSON.stringify(newest))));
-      setDirty(false);
-    } catch (e) { alert(e instanceof Error ? e.message : '複製に失敗しました。'); }
+    const key = `duplicate:${selectedTemplateId}`;
+    void run(async () => {
+      try {
+        const r = await api.duplicateRosterTemplateV2(selectedTemplateId, opIds.idFor(key));
+        opIds.done(key);
+        setTemplates(r.templates);
+        const newest = (r.id && r.templates.find((t) => t.id === r.id)) || r.templates[r.templates.length - 1];
+        setSelectedTemplateId(newest.id);
+        setWorking(normalizeTemplate_(JSON.parse(JSON.stringify(newest))));
+        setDirty(false);
+      } catch (e) { alert(e instanceof Error ? e.message : '複製に失敗しました。'); }
+    });
   };
-  const deleteTemplate = async () => {
+  const deleteTemplate = () => {
     if (!selectedTemplateId) return;
     if (!confirm(`テンプレート「${working.name}」を削除しますか？`)) return;
-    try {
-      const r = await api.deleteRosterTemplateV2(selectedTemplateId);
-      setTemplates(r.templates);
-      const def = r.templates.find((t) => t.isDefault) ?? r.templates[0];
-      if (def) {
-        setSelectedTemplateId(def.id);
-        setWorking(normalizeTemplate_(JSON.parse(JSON.stringify(def))));
-      } else newTemplate();
-      setDirty(false);
-    } catch (e) { alert(e instanceof Error ? e.message : '削除に失敗しました。'); }
+    void run(async () => {
+      try {
+        const r = await api.deleteRosterTemplateV2(selectedTemplateId);
+        setTemplates(r.templates);
+        const def = r.templates.find((t) => t.isDefault) ?? r.templates[0];
+        if (def) {
+          setSelectedTemplateId(def.id);
+          setWorking(normalizeTemplate_(JSON.parse(JSON.stringify(def))));
+        } else newTemplate();
+        setDirty(false);
+      } catch (e) { alert(e instanceof Error ? e.message : '削除に失敗しました。'); }
+    });
   };
 
   // 値抽出
@@ -966,7 +976,7 @@ const RosterDesigner: React.FC<RosterDesignerProps> = ({ api }) => {
           <section className="rounded-xl border border-slate-200 bg-white p-5 space-y-3">
             <h3 className="text-base font-semibold text-slate-700">テンプレート</h3>
             <div className="flex flex-wrap gap-2 items-center">
-              <select aria-label="テンプレート" className={inputCls + ' max-w-xs'} value={selectedTemplateId}
+              <select aria-label="テンプレート" className={inputCls + ' max-w-xs'} value={selectedTemplateId} disabled={saving}
                 onChange={(e) => selectTemplate(e.target.value)}>
                 <option value="">(新規・未保存)</option>
                 {templates.map((t) => (
@@ -974,11 +984,11 @@ const RosterDesigner: React.FC<RosterDesignerProps> = ({ api }) => {
                 ))}
               </select>
               <button className={`${btnCls} border border-slate-300 bg-white text-slate-700 hover:bg-slate-50`}
-                onClick={newTemplate}>+ 新規</button>
+                disabled={saving} onClick={newTemplate}>+ 新規</button>
               <button className={`${btnCls} border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-50`}
-                disabled={!selectedTemplateId} onClick={duplicateTemplate}>複製</button>
+                disabled={!selectedTemplateId || saving} onClick={duplicateTemplate}>複製</button>
               <button className={`${btnCls} border border-rose-300 bg-white text-rose-700 hover:bg-rose-50 disabled:opacity-50`}
-                disabled={!selectedTemplateId} onClick={deleteTemplate}>削除</button>
+                disabled={!selectedTemplateId || saving} onClick={deleteTemplate}>削除</button>
             </div>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               <div>

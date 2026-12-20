@@ -309,6 +309,31 @@ function loadRosterTemplatesV2_() {
   return { templates: list };
 }
 
+var ROSTER_TEMPLATE_LIBRARY_KEY_ = 'ROSTER_TEMPLATE_LIBRARY_V2';
+
+// 2026-12-20 docs/340 §14: 書式の一覧は T_システム設定 の 1 セル（JSON）。鍵の中で 1 回読み、変えた一覧を 1 回の一括書き込みで書く。
+// 以前は鍵が無く、2 人が別の書式を同時に保存すると、後の保存が前の保存の書式を一覧から消した（読んでから書くまでの間の取りこぼし）。
+// changeFn(一覧) は新しい一覧を返す（確かめて断るときは例外）。返すもの: 書いた後の一覧
+function planRosterTemplateLibrary_(tx, ss, changeFn) {
+  var table = readSettingsTableForTx_(tx, 'T_システム設定');
+  assertSettingsColumns_(ss, table, ['設定キー', '設定値']);
+  var raw = '[]';
+  for (var i = 0; i < table.rows.length; i += 1) {
+    if (String(table.rows[i].row['設定キー'] || '') === ROSTER_TEMPLATE_LIBRARY_KEY_) { raw = String(table.rows[i].row['設定値'] || '[]'); break; }
+  }
+  var list = [];
+  try { list = JSON.parse(raw); } catch (e) { list = []; }
+  if (!Array.isArray(list)) list = [];
+  var next = changeFn(list);
+  txUpsertSystemSettings_(ss, tx, table, [{
+    key: ROSTER_TEMPLATE_LIBRARY_KEY_,
+    value: JSON.stringify(next),
+    description: '名簿テンプレートライブラリ V2（Visual Designer 用）',
+  }], new Date().toISOString());
+  return next;
+}
+
+// 書式の保存。ID は画面が作る（新しい書式も画面が ID を付けて送る）ので、2 回届いても同じ書式を同じ内容にする。操作ID は当てない（データ・IF §15.11）
 function saveRosterTemplateV2_(payload) {
   var p = payload || {};
   var template = p.template;
@@ -316,12 +341,18 @@ function saveRosterTemplateV2_(payload) {
   if (!template.id || typeof template.id !== 'string') throw new Error('テンプレートIDが必要です。');
   if (!template.name || typeof template.name !== 'string') throw new Error('テンプレート名が必要です。');
   if (!Array.isArray(template.columns)) throw new Error('columns 配列が必要です。');
+  var outcome = runSettingsWrite_(p, 'saveRosterTemplateV2', false, function(tx, ss) {
+    return { ok: true, templates: planRosterTemplateLibrary_(tx, ss, function(list) { return rosterTemplatesWith_(list, template); }) };
+  });
+  invalidateSettingsCache_(); // 書けた後・鍵の外（設定の表を書いたため）
+  return settingsWriteAnswer_(outcome);
+}
 
-  var ss = getOrCreateDatabase_();
-  var current = loadRosterTemplatesV2_().templates;
+// 一覧に書式を入れる（同じ ID があれば置き換え、無ければ足す）。既定（isDefault）は 1 つだけ
+function rosterTemplatesWith_(list, template) {
   var now = new Date().toISOString();
   var found = false;
-  current = current.map(function(t) {
+  var current = list.map(function(t) {
     if (t.id === template.id) {
       found = true;
       return Object.assign({}, t, template, { updatedAt: now });
@@ -329,9 +360,10 @@ function saveRosterTemplateV2_(payload) {
     return t;
   });
   if (!found) {
-    template.createdAt = template.createdAt || now;
-    template.updatedAt = now;
-    current.push(template);
+    var added = Object.assign({}, template);
+    added.createdAt = added.createdAt || now;
+    added.updatedAt = now;
+    current.push(added);
   }
   // isDefault 排他処理
   if (template.isDefault) {
@@ -339,38 +371,43 @@ function saveRosterTemplateV2_(payload) {
       return Object.assign({}, t, { isDefault: t.id === template.id });
     });
   }
-  batchUpsertSystemSettings_(ss, [{
-    key: 'ROSTER_TEMPLATE_LIBRARY_V2',
-    value: JSON.stringify(current),
-    description: '名簿テンプレートライブラリ V2（Visual Designer 用）',
-  }]);
-  return { ok: true, templates: current };
+  return current;
 }
 
+// 書式の削除。一覧から外すだけで、2 回届いても結果は同じ（無い ID は何もしない）なので操作ID は当てない（データ・IF §15.11）
 function deleteRosterTemplateV2_(payload) {
   var id = String((payload || {}).id || '').trim();
   if (!id) throw new Error('テンプレートIDが必要です。');
-  var ss = getOrCreateDatabase_();
-  var current = loadRosterTemplatesV2_().templates.filter(function(t){ return t.id !== id; });
-  batchUpsertSystemSettings_(ss, [{
-    key: 'ROSTER_TEMPLATE_LIBRARY_V2',
-    value: JSON.stringify(current),
-    description: '名簿テンプレートライブラリ V2（Visual Designer 用）',
-  }]);
-  return { ok: true, templates: current };
+  var outcome = runSettingsWrite_(payload || {}, 'deleteRosterTemplateV2', false, function(tx, ss) {
+    return { ok: true, templates: planRosterTemplateLibrary_(tx, ss, function(list) { return list.filter(function(t) { return t.id !== id; }); }) };
+  });
+  invalidateSettingsCache_(); // 書けた後・鍵の外
+  return settingsWriteAnswer_(outcome);
 }
 
+// 書式の複製。新しい ID をサーバーが作って足すので、2 回届くと 2 つできる。操作ID 必須（データ・IF §15.11）。
+// 記録には新しい書式の ID だけを入れる（一覧・書式の中身を入れない）。同じ操作ID の 2 回目は今の一覧を読んで返す
 function duplicateRosterTemplateV2_(payload) {
   var id = String((payload || {}).id || '').trim();
   if (!id) throw new Error('テンプレートIDが必要です。');
-  var current = loadRosterTemplatesV2_().templates;
-  var src = current.filter(function(t){ return t.id === id; })[0];
-  if (!src) throw new Error('テンプレートが見つかりません。');
-  var copy = JSON.parse(JSON.stringify(src));
-  copy.id = Utilities.getUuid();
-  copy.name = (src.name || '名前なし') + ' (コピー)';
-  copy.isDefault = false;
-  copy.createdAt = new Date().toISOString();
-  copy.updatedAt = copy.createdAt;
-  return saveRosterTemplateV2_({ template: copy });
+  var templates = null;
+  var outcome = runSettingsWrite_(payload || {}, 'duplicateRosterTemplateV2', true, function(tx, ss) {
+    var copyId = '';
+    templates = planRosterTemplateLibrary_(tx, ss, function(list) {
+      var src = list.filter(function(t){ return t.id === id; })[0];
+      if (!src) throw new Error('テンプレートが見つかりません。');
+      var copy = JSON.parse(JSON.stringify(src));
+      copy.id = Utilities.getUuid();
+      copy.name = (src.name || '名前なし') + ' (コピー)';
+      copy.isDefault = false;
+      copy.createdAt = new Date().toISOString();
+      copy.updatedAt = copy.createdAt;
+      copyId = copy.id;
+      return rosterTemplatesWith_(list, copy);
+    });
+    return { ok: true, id: copyId };
+  });
+  if (outcome.alreadyApplied) return settingsWriteAnswer_(outcome, { templates: loadRosterTemplatesV2_().templates });
+  invalidateSettingsCache_(); // 書けた後・鍵の外
+  return settingsWriteAnswer_(outcome, { templates: templates });
 }

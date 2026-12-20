@@ -229,6 +229,17 @@ function seedScreenTextTemplates_(ss) {
   invalidateSettingsCache_(); // docs/330 §4.2: 書いた後に設定のキャッシュを捨てる
 }
 
+// 書く計画に使った表から、書いた後の定型文の一覧を作る（一括書き込みの後に読み直すと古い内容が返る・TRD §3.3 W2）。
+// 並びと絞り込みは一覧の読み（listScreenTextTemplates_）と同じ
+function screenTextTemplatesFromTable_(table) {
+  return table.rows.map(function(found) { return found.row; })
+    .filter(function(row) { return String(row['テンプレートID'] || '') && !toBoolean_(row['削除フラグ']); })
+    .map(screenTextTemplateRowToObject_)
+    .sort(function(a, b) { return a.sortOrder - b.sortOrder || (a.id < b.id ? -1 : 1); });
+}
+
+// 2026-12-20 docs/340 §14: 鍵の中で読む → 確かめる → 1 回の一括書き込み。新規（サーバーが採番して行を足す）は操作ID 必須、
+// 編集は 1 行の上書きなので対象外（データ・IF §15.11）。設定のキャッシュの消去は書けた後・鍵の外（W5）
 function saveScreenTextTemplate_(payload) {
   payload = payload || {};
   var purpose = findScreenTextTemplatePurpose_(payload.purpose);
@@ -241,57 +252,57 @@ function saveScreenTextTemplate_(payload) {
   if (body.length > 2000) throw new Error('定型文の本文は 2000 文字以内で入力してください。');
   var sortOrder = Number(payload.sortOrder || 0);
   if (!isFinite(sortOrder) || sortOrder < 0 || sortOrder > 999) sortOrder = 0;
+  var id = String(payload.id || '').trim();
 
-  var ss = getOrCreateDatabase_();
-  initializeSchemaIfNeeded_(ss);
-  var sheet = ss.getSheetByName('T_画面文テンプレート');
-  if (!sheet) throw new Error('T_画面文テンプレート が初期化されていません。');
-  // 2026-10-26: 削除・設定の保存と食い違わないよう、確かめてから書くまでをロックの中で行う（initializeSchemaIfNeeded_ も同じロックを取るので、その後に取る）
-  var lock = LockService.getScriptLock();
-  lock.waitLock(LOCK_WAIT_TIMEOUT_MS);
-  try {
+  var templates = null;
+  // 2026-10-26: 削除・設定の保存と食い違わないよう、確かめてから書くまでをロックの中で行う
+  var outcome = runSettingsWrite_(payload, 'saveScreenTextTemplate', !id, function(tx, ss) {
+    if (!ss.getSheetByName('T_画面文テンプレート')) throw new Error('T_画面文テンプレート が初期化されていません。');
+    var table = readSettingsTableForTx_(tx, 'T_画面文テンプレート');
+    assertSettingsColumns_(ss, table, ['テンプレートID', '用途コード', '名前', '本文', '表示順', '更新日時', '削除フラグ']);
     var now = new Date().toISOString();
-    var id = String(payload.id || '').trim();
     // 選ぶときに見分けられるよう、同じ用途の中で同じ名前は付けない
-    var sameName = listScreenTextTemplates_(ss).some(function(t) { return t.purpose === purpose.code && t.id !== id && t.name.trim() === name; });
+    var sameName = screenTextTemplatesFromTable_(table).some(function(t) { return t.purpose === purpose.code && t.id !== id && t.name.trim() === name; });
     if (sameName) throw new Error('この用途には「' + name + '」という名前の定型文がすでにあります。別の名前にしてください。');
     if (!id) {
-      id = 'STT-' + Utilities.getUuid().substring(0, 8);
-      appendRowsByHeaders_(ss, 'T_画面文テンプレート', [{ 'テンプレートID': id, '用途コード': purpose.code, '名前': name, '本文': body,
-        '表示順': sortOrder, '作成日時': now, '更新日時': now, '削除フラグ': false }]);
-      invalidateSettingsCache_(); // docs/330 §4.2: 書いた後に設定のキャッシュを捨てる
-      return { id: id, created: true, templates: listScreenTextTemplates_(ss) };
+      var newId = 'STT-' + Utilities.getUuid().substring(0, 8);
+      txAppendSettingsRow_(tx, table, { 'テンプレートID': newId, '用途コード': purpose.code, '名前': name, '本文': body,
+        '表示順': sortOrder, '作成日時': now, '更新日時': now, '削除フラグ': false });
+      templates = screenTextTemplatesFromTable_(table);
+      return { id: newId, created: true }; // 記録に名前・本文を入れない
     }
-    var found = findRowByColumnValue_(sheet, 'テンプレートID', id);
-    if (!found || toBoolean_(found.row[found.columns['削除フラグ']])) throw new Error('対象の定型文が見つかりません。');
-    if (String(found.row[found.columns['用途コード']] || '') !== purpose.code) throw new Error('定型文の用途は変えられません。');
-    var row = found.row.slice();
-    row[found.columns['名前']] = name;
-    row[found.columns['本文']] = body;
-    row[found.columns['表示順']] = sortOrder;
-    row[found.columns['更新日時']] = now;
-    sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
-    invalidateSettingsCache_(); // docs/330 §4.2: 書いた後に設定のキャッシュを捨てる
-    return { id: id, updated: true, templates: listScreenTextTemplates_(ss) };
-  } finally {
-    lock.releaseLock();
-  }
+    var found = null;
+    for (var f = 0; f < table.rows.length; f += 1) {
+      if (String(table.rows[f].row['テンプレートID'] || '') === id) { found = table.rows[f]; break; }
+    }
+    if (!found || toBoolean_(found.row['削除フラグ'])) throw new Error('対象の定型文が見つかりません。');
+    if (String(found.row['用途コード'] || '') !== purpose.code) throw new Error('定型文の用途は変えられません。');
+    txUpdateSettingsRow_(tx, table, found, { '名前': name, '本文': body, '表示順': sortOrder, '更新日時': now });
+    templates = screenTextTemplatesFromTable_(table);
+    return { id: id, updated: true };
+  });
+  // 同じ操作ID の 2 回目はこの実行で書いていないので、一覧はそのまま読める
+  if (outcome.alreadyApplied) return settingsWriteAnswer_(outcome, { templates: listScreenTextTemplates_(getOrCreateDatabase_()) });
+  invalidateSettingsCache_(); // docs/330 §4.2: 書いた後に設定のキャッシュを捨てる（鍵の外）
+  return settingsWriteAnswer_(outcome, { templates: templates });
 }
 
+// 2026-12-20 docs/340 §14: 削除は状態を進めるので操作ID 必須（データ・IF §15.11）。確かめてから書くまでを鍵の中で 1 回の一括書き込み
 function deleteScreenTextTemplate_(payload) {
   var id = String((payload && payload.id) || '').trim();
   if (!id) throw new Error('定型文の ID が空です。');
-  var ss = getOrCreateDatabase_();
-  initializeSchemaIfNeeded_(ss);
-  var sheet = ss.getSheetByName('T_画面文テンプレート');
-  if (!sheet) throw new Error('T_画面文テンプレート が初期化されていません。');
+  var templates = null;
   // 2026-10-26: 2 人が同じ用途の別の定型文を同時に消して 0 件になる・設定の保存と同時に選ばれた定型文を消す、を防ぐ
-  var lock = LockService.getScriptLock();
-  lock.waitLock(LOCK_WAIT_TIMEOUT_MS);
-  try {
-    var found = findRowByColumnValue_(sheet, 'テンプレートID', id);
-    if (!found || toBoolean_(found.row[found.columns['削除フラグ']])) throw new Error('対象の定型文が見つかりません。');
-    var purpose = findScreenTextTemplatePurpose_(found.row[found.columns['用途コード']]);
+  var outcome = runSettingsWrite_(payload, 'deleteScreenTextTemplate', true, function(tx, ss) {
+    if (!ss.getSheetByName('T_画面文テンプレート')) throw new Error('T_画面文テンプレート が初期化されていません。');
+    var table = readSettingsTableForTx_(tx, 'T_画面文テンプレート');
+    assertSettingsColumns_(ss, table, ['テンプレートID', '用途コード', '更新日時', '削除フラグ']);
+    var found = null;
+    for (var f = 0; f < table.rows.length; f += 1) {
+      if (String(table.rows[f].row['テンプレートID'] || '') === id) { found = table.rows[f]; break; }
+    }
+    if (!found || toBoolean_(found.row['削除フラグ'])) throw new Error('対象の定型文が見つかりません。');
+    var purpose = findScreenTextTemplatePurpose_(found.row['用途コード']);
     var map = getSystemSettingMap_(ss);
     // 書き込む前に止める: 選ばれている定型文・その用途の最後の 1 件
     for (var i = 0; i < SCREEN_TEXT_TEMPLATE_PURPOSES_.length; i += 1) {
@@ -299,17 +310,15 @@ function deleteScreenTextTemplate_(payload) {
         throw new Error('この定型文は「' + SCREEN_TEXT_TEMPLATE_PURPOSES_[i].label + '」で使われています。先に別の定型文を選んで保存してください。');
       }
     }
-    var sameKind = listScreenTextTemplates_(ss).filter(function(t) { return purpose && t.purpose === purpose.code; });
+    var sameKind = screenTextTemplatesFromTable_(table).filter(function(t) { return purpose && t.purpose === purpose.code; });
     if (sameKind.length <= 1) throw new Error('この用途の定型文は最後の 1 件なので削除できません。');
-    var row = found.row.slice();
-    row[found.columns['削除フラグ']] = true;
-    row[found.columns['更新日時']] = new Date().toISOString();
-    sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
-    invalidateSettingsCache_(); // docs/330 §4.2: 書いた後に設定のキャッシュを捨てる
-    return { id: id, deleted: true, templates: listScreenTextTemplates_(ss) };
-  } finally {
-    lock.releaseLock();
-  }
+    txUpdateSettingsRow_(tx, table, found, { '削除フラグ': true, '更新日時': new Date().toISOString() });
+    templates = screenTextTemplatesFromTable_(table);
+    return { id: id, deleted: true };
+  });
+  if (outcome.alreadyApplied) return settingsWriteAnswer_(outcome, { templates: listScreenTextTemplates_(getOrCreateDatabase_()) });
+  invalidateSettingsCache_(); // docs/330 §4.2: 書いた後に設定のキャッシュを捨てる（鍵の外）
+  return settingsWriteAnswer_(outcome, { templates: templates });
 }
 
 // 設定の保存で、選んだ定型文の ID を確かめる（存在する・削除済みでない・同じ用途）
