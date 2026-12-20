@@ -71,10 +71,17 @@ test('受付・確定・要確認の各通知が会員手続きの正本フロ�
   assert.match(extractFunction(gas, 'changeRequestFinishMemberApplicationApproval_'), /notifyMembershipChatForMember_\(ss, 'FINAL'/);
   assert.match(extractFunction(gas, 'updateMemberSelfByPrincipal_'), /notifyMembershipChatForMember_/);
   assert.match(extractFunction(gas, 'withdrawSelfByPrincipal_'), /notifyMembershipChatForMember_/);
+  // 2026-12-20（docs/340 §11）: 管理画面の会員・職員の書き込みの確定通知は、入口ではなく関数の中で書けた後・新しく書いたときだけ出す
+  assert.match(extractFunction(gas, 'notifyMemberWriteChat_'), /notifyMembershipChatForMember_\(ss, eventType, memberId/);
+  for (const name of ['adminUpdateMember_', 'adminRemoveStaffFromOffice_', 'withdrawMember_']) {
+    assert.match(extractFunction(gas, name), /if \(!outcome\.alreadyApplied\)[\s\S]*notifyMemberWriteChat_\([\s\S]*?'FINAL'/, name);
+  }
+  // memberId は更新済み職員レコードから確定した値を使う（payload の任意項目に依存しない）
+  assert.match(extractFunction(gas, 'adminUpdateStaff_'), /notifyMemberWriteChat_\([\s\S]*?'FINAL', outcome\.result\.memberId/);
   const dispatch = extractFunction(gas, 'processApiRequest');
-  assert.match(dispatch, /action === 'updateMember'[\s\S]*notifyMembershipChatForMember_/);
-  assert.match(dispatch, /action === 'updateStaff'[\s\S]*updateStaffResult\.memberId/);
-  assert.match(dispatch, /action === 'removeStaffFromOffice'[\s\S]*notifyMembershipChatForMember_/);
+  assert.match(dispatch, /action === 'updateMember'\) \{\s*return JSON\.stringify\(\{ success: true, data: adminUpdateMember_\(parsedPayload\)/);
+  assert.match(dispatch, /action === 'updateStaff'\) \{\s*return JSON\.stringify\(\{ success: true, data: adminUpdateStaff_\(parsedPayload\)/);
+  assert.match(dispatch, /action === 'removeStaffFromOffice'\) \{\s*return JSON\.stringify\(\{ success: true, data: adminRemoveStaffFromOffice_\(parsedPayload\)/);
 });
 
 test('通知障害は会員手続きを失敗させない', () => {

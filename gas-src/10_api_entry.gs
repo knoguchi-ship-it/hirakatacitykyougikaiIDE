@@ -681,43 +681,18 @@ function processApiRequest(action, payload) {
       return JSON.stringify({ success: true, data: removeClaimAttachment_(parsedPayload) });
     }
 
+    // 2026-12-20（docs/340 §11・データ・IF §15.8）: 会員・職員の管理の書き込みは操作ID 必須・1 回の一括書き込み。
+    // Chat の確定通知は関数の中で、書けた後・新しく書いたときだけ出す（同じ操作ID の 2 回目に出さない）
     if (action === 'updateMember') {
-      // v143: 管理者用 allowlist でサニタイズしてから委譲
-      var sanitizedMemberPayload = sanitizeAdminMemberPayload_(parsedPayload);
-      sanitizedMemberPayload.__adminSession = parsedPayload.__adminSession;
-      var adminUpdateResult = updateMember_(sanitizedMemberPayload);
-      notifyMembershipChatForMember_(getOrCreateDatabase_(), 'FINAL', sanitizedMemberPayload.id, {
-        '手続種別': '会員情報変更（管理者操作）',
-        '申請ID': '',
-        '変更内容': '管理画面から会員情報が更新されました。',
-        '異常内容': '',
-      });
-      return JSON.stringify({
-        success: true,
-        data: adminUpdateResult,
-      });
+      return JSON.stringify({ success: true, data: adminUpdateMember_(parsedPayload) });
     }
 
     if (action === 'withdrawMember') {
-      var adminWithdrawalResult = withdrawMember_(parsedPayload);
-      notifyMembershipChatForMember_(getOrCreateDatabase_(), 'FINAL', parsedPayload.memberId, {
-        '手続種別': '退会（管理者処理）',
-        '申請ID': '',
-        '変更内容': '管理画面から会員を退会処理しました。',
-        '異常内容': '',
-      });
-      return JSON.stringify({ success: true, data: adminWithdrawalResult });
+      return JSON.stringify({ success: true, data: withdrawMember_(parsedPayload) });
     }
 
     if (action === 'removeStaffFromOffice') {
-      var removeStaffResult = removeStaffFromOffice_(parsedPayload);
-      notifyMembershipChatForMember_(getOrCreateDatabase_(), 'FINAL', parsedPayload.memberId, {
-        '手続種別': '職員除籍（管理者操作）',
-        '申請ID': '',
-        '変更内容': '管理画面から職員を除籍しました。',
-        '異常内容': '',
-      });
-      return JSON.stringify({ success: true, data: removeStaffResult });
+      return JSON.stringify({ success: true, data: adminRemoveStaffFromOffice_(parsedPayload) });
     }
 
     if (action === 'getAdminPersonList') {
@@ -746,15 +721,7 @@ function processApiRequest(action, payload) {
     }
 
     if (action === 'updateStaff') {
-      var updateStaffResult = updateStaff_(parsedPayload);
-      // memberId は更新済み職員レコードから確定した値を使う。呼出しpayloadの任意項目に依存しない。
-      notifyMembershipChatForMember_(getOrCreateDatabase_(), 'FINAL', updateStaffResult.memberId, {
-        '手続種別': '職員情報変更（管理者操作）',
-        '申請ID': '',
-        '変更内容': '管理画面から職員情報が更新されました。',
-        '異常内容': '',
-      });
-      return JSON.stringify({ success: true, data: updateStaffResult });
+      return JSON.stringify({ success: true, data: adminUpdateStaff_(parsedPayload) });
     }
 
     if (action === 'submitMemberApplication') {

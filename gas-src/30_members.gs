@@ -1294,38 +1294,106 @@ function collectExistingLoginIds_(ss) {
     .filter(Boolean);
 }
 
-// ── 退会処理 ──────────────────────────────────────────
-function withdrawMember_(payload) {
-  if (!payload || !payload.memberId) throw new Error('会員IDが未指定です。');
+// ── 会員・職員の管理の書き込み（2026-12-20・docs/340 §11・データ・IF §15.8・TRD §3.3 W1〜W3・W5）──────────
+// 管理画面の会員・職員の書き込みと、会員本人の退会の取消が共有する部品。
+// 操作ID を確かめ、鍵（スクリプトの鍵）の中で操作記録を確かめてから計画（planFn(tx, ss)）を作り、本体の行と操作記録を 1 回の一括書き込みで書く。
+// 計画は DB に直接書かない（確かめて書き込み計画に積むだけ）。キャッシュの消去・監査ログ・Chat は呼ぶ側が鍵を手放してから、新しく書いたときだけ出す。
+function runMemberRecordedWrite_(payload, actionName, planFn) {
+  var operationId = normalizeOperationId_(payload && payload.operationId);
+  var actorId = operationActorOf_(payload);
   var ss = getOrCreateDatabase_();
-  var sheet = ss.getSheetByName('T_会員');
-  if (!sheet) throw new Error('T_会員 シートが見つかりません。');
+  var lock = LockService.getScriptLock();
+  lock.waitLock(LOCK_WAIT_TIMEOUT_MS);
+  try {
+    return runRecordedOperation_({
+      ss: ss, operationId: operationId, actionName: actionName, boundary: APP_SECURITY_BOUNDARY, actorId: actorId,
+    }, function(tx) { return planFn(tx, ss); });
+  } finally {
+    lock.releaseLock();
+  }
+}
 
-  var found = findRowByColumnValue_(sheet, '会員ID', String(payload.memberId));
-  if (!found) throw new Error('対象会員が見つかりません。');
+// 応答: 結果の要約 + 書けた後の作用の結果 + operationId・alreadyApplied（データ・IF §15.8）
+function memberRecordedAnswer_(outcome, extra) {
+  var answer = {};
+  Object.keys(outcome.result || {}).forEach(function(k) { answer[k] = outcome.result[k]; });
+  Object.keys(extra || {}).forEach(function(k) { answer[k] = extra[k]; });
+  answer.operationId = outcome.operationId;
+  answer.alreadyApplied = !!outcome.alreadyApplied;
+  return answer;
+}
 
-  var cols = found.columns;
-  var row = found.row.slice();
-
-  var currentStatus = String(row[cols['会員状態コード']] || 'ACTIVE');
-  if (currentStatus === 'WITHDRAWN') throw new Error('この会員は既に退会済みです。');
-
-  var withdrawnDate = normalizeDateInput_(payload.withdrawnDate) || Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyyy-MM-dd');
-  row[cols['会員状態コード']] = 'WITHDRAWN';
-  row[cols['退会日']] = withdrawnDate;
-  var midYear = payload.midYearWithdrawal === true;
-  row[cols['削除フラグ']] = midYear;
-  row[cols['更新日時']] = new Date().toISOString();
-
-  sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
-
-  // v125: 退会時に関連する T_認証アカウント の有効フラグも false にする
-  disableAuthAccountsByMemberId_(ss, String(payload.memberId));
-
+// 会員・職員の保存が消していたキャッシュ（書けた後・鍵の外で 1 回）
+function clearMemberWriteCaches_() {
   clearAllDataCache_();
   clearAdminDashboardCache_();
   clearTrainingManagementCache_();
-  return { withdrawn: true, memberId: String(payload.memberId), withdrawnDate: withdrawnDate };
+}
+
+// 書けた後の監査ログ（別のスプレッドシート・TRD §3.3 E2）。書けなければ Chat の要確認で知らせ、answer.auditLogFailed を立てる（保存は取り消さない）
+function appendMemberAuditAfterWrite_(ss, operator, memberId, changes, answer, label) {
+  if (!operator || !changes || !changes.length) return;
+  try {
+    appendAdminAuditLog_(ss, operator, memberId, changes);
+  } catch (eAudit) {
+    Logger.log('[' + label + '] audit log failed: ' + eAudit.message);
+    answer.auditLogFailed = true;
+    notifyMemberWriteChat_(ss, 'ANOMALY', memberId, label,
+      '保存は済みましたが、監査ログ（会員状態・日付の変更）を書けませんでした。ログ用のスプレッドシートを確認してください。');
+  }
+}
+
+// 書けた後の Chat（失敗しても保存は取り消さない・W5）
+function notifyMemberWriteChat_(ss, eventType, memberId, label, text) {
+  try {
+    notifyMembershipChatForMember_(ss, eventType, memberId, {
+      '手続種別': label,
+      '申請ID': '',
+      '変更内容': eventType === 'ANOMALY' ? '' : text,
+      '異常内容': eventType === 'ANOMALY' ? text : '',
+    });
+  } catch (eChat) {
+    Logger.log('[' + label + '] chat failed: ' + eChat.message);
+  }
+}
+
+// 会員の行を読んで、書く列がそろっているかを確かめる（無ければ 1 セルも書かずに止める・W1）
+function memberAdminFindMemberRow_(ss, memberId, requiredColumns) {
+  var sheet = ss.getSheetByName('T_会員');
+  if (!sheet) throw new Error('T_会員 シートが見つかりません。');
+  var found = findRowByColumnValue_(sheet, '会員ID', String(memberId));
+  if (!found) throw new Error('対象会員が見つかりません。');
+  requireColumns_(found.columns, requiredColumns);
+  return found;
+}
+
+// ── 退会処理（管理画面の即時退会）──────────────────────────────────────────
+// 2026-12-20（docs/340 §11）: 操作ID 必須。会員の行の差分セル（会員状態・退会日・削除フラグ・更新日時。値は以前と同じ）と
+// 認証アカウントの停止・操作記録を 1 回の一括書き込みで書く。以前は会員の行全体と認証を別々にその場で書いていた
+function withdrawMember_(payload) {
+  if (!payload || !payload.memberId) throw new Error('会員IDが未指定です。');
+  var memberId = String(payload.memberId);
+  var outcome = runMemberRecordedWrite_(payload, 'withdrawMember', function(tx, ss) {
+    var found = memberAdminFindMemberRow_(ss, memberId, ['会員状態コード', '退会日', '削除フラグ', '更新日時']);
+    var cols = found.columns;
+    var row = found.row.slice();
+    var currentStatus = String(row[cols['会員状態コード']] || 'ACTIVE');
+    if (currentStatus === 'WITHDRAWN') throw new Error('この会員は既に退会済みです。');
+    var withdrawnDate = normalizeDateInput_(payload.withdrawnDate) || Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyyy-MM-dd');
+    row[cols['会員状態コード']] = 'WITHDRAWN';
+    row[cols['退会日']] = withdrawnDate;
+    row[cols['削除フラグ']] = payload.midYearWithdrawal === true;
+    row[cols['更新日時']] = planTxNowIso_(tx);
+    txUpdateRow_(tx, 'T_会員', found.rowNumber, found.row, row);
+    // v125: 退会時に関連する T_認証アカウント の有効フラグも false にする（同じ一括書き込み）
+    disableAuthAccountsByMemberId_(ss, memberId, tx);
+    return { withdrawn: true, memberId: memberId, withdrawnDate: withdrawnDate };
+  });
+  if (!outcome.alreadyApplied) {
+    clearMemberWriteCaches_();
+    notifyMemberWriteChat_(getOrCreateDatabase_(), 'FINAL', memberId, '退会（管理者処理）', '管理画面から会員を退会処理しました。');
+  }
+  return memberRecordedAnswer_(outcome);
 }
 
 // 書き込み計画の中で使う更新日時（2026-12-20・docs/340 §9.5・段 4 の 5 回目）。計画が無ければ今の時刻。
@@ -1402,6 +1470,19 @@ function removeStaffFromOffice_(payload, planTx) {
   return removed;
 }
 
+// 管理画面の職員の除籍（2026-12-20・docs/340 §11）: 操作ID 必須。除籍の計画（変更申請の承認と同じ確認・同じ値）を
+// 操作記録と 1 回の一括書き込みで書く。キャッシュの消去と Chat は書けた後・鍵の外・新しく書いたときだけ
+function adminRemoveStaffFromOffice_(payload) {
+  var outcome = runMemberRecordedWrite_(payload, 'removeStaffFromOffice', function(tx) {
+    return removeStaffFromOffice_(payload, tx);
+  });
+  if (!outcome.alreadyApplied) {
+    clearMemberWriteCaches_();
+    notifyMemberWriteChat_(getOrCreateDatabase_(), 'FINAL', outcome.result.memberId, '職員除籍（管理者操作）', '管理画面から職員を除籍しました。');
+  }
+  return memberRecordedAnswer_(outcome);
+}
+
 // ── 会員IDに紐づく全認証アカウントの有効フラグを false にする ──
 // docs/307 S42（2026-10-24）: シートや列が無ければ止め、無効にした件数を返す。
 // 以前は黙って戻り、退会・削除なのにログインが有効なまま「完了」になりえた。
@@ -1424,7 +1505,8 @@ function disableAuthAccountsByMemberId_(ss, memberId, planTx) {
     if (String(data[r][cols['会員ID']] || '') === memberId) {
       var nextAuthRow = data[r].slice();
       nextAuthRow[cols['アカウント有効フラグ']] = false;
-      if (cols['更新日時'] != null) nextAuthRow[cols['更新日時']] = new Date().toISOString();
+      // 計画のときは計画の中で同じ時刻（同じセルに違う値を積まない）
+      if (cols['更新日時'] != null) nextAuthRow[cols['更新日時']] = planTx ? planTxNowIso_(planTx) : new Date().toISOString();
       if (planTx) txUpdateRow_(planTx, 'T_認証アカウント', r + 2, data[r], nextAuthRow);
       else authSheet.getRange(r + 2, 1, 1, nextAuthRow.length).setValues([nextAuthRow]);
       disabled++;
@@ -1554,7 +1636,8 @@ function disableAuthAccountsByStaffId_(ss, staffId, planTx) {
 }
 
 // ── v127: 職員IDに紐づく認証アカウントの有効フラグを true に復旧する ──
-function enableAuthAccountsByStaffId_(ss, staffId) {
+// 2026-12-20（docs/340 §11）: planTx（書き込み計画）を渡すと、その場で書かずに差分セルを計画に積む（管理画面の職員の保存）
+function enableAuthAccountsByStaffId_(ss, staffId, planTx) {
   var authSheet = ss.getSheetByName('T_認証アカウント');
   if (!authSheet || authSheet.getLastRow() < 2) return;
   var headers = authSheet.getRange(1, 1, 1, authSheet.getLastColumn()).getValues()[0];
@@ -1565,76 +1648,59 @@ function enableAuthAccountsByStaffId_(ss, staffId) {
   var data = authSheet.getRange(2, 1, authSheet.getLastRow() - 1, authSheet.getLastColumn()).getValues();
   for (var r = 0; r < data.length; r++) {
     if (String(data[r][cols['職員ID']] || '') === staffId) {
-      data[r][cols['アカウント有効フラグ']] = true;
-      data[r][cols['更新日時']] = new Date().toISOString();
-      authSheet.getRange(r + 2, 1, 1, data[r].length).setValues([data[r]]);
+      var nextAuthRow = data[r].slice();
+      nextAuthRow[cols['アカウント有効フラグ']] = true;
+      nextAuthRow[cols['更新日時']] = planTxNowIso_(planTx);
+      if (planTx) txUpdateRow_(planTx, 'T_認証アカウント', r + 2, data[r], nextAuthRow);
+      else authSheet.getRange(r + 2, 1, 1, nextAuthRow.length).setValues([nextAuthRow]);
     }
   }
 }
 
 // ── v126: 事業所会員の予約退会（Scheduled Cancellation）──
-// 翌年度4/1に退会を予約する。退会日まではサービス完全利用可能。
+// 翌年度4/1に退会を予約する。退会日まではサービス完全利用可能（アカウントは無効化しない）。
+// 2026-12-20（docs/340 §11）: 操作ID 必須。会員の行の差分セル（会員状態・退会日・更新日時）と操作記録を 1 回の一括書き込みで書く
 function scheduleWithdrawMember_(payload) {
   if (!payload || !payload.memberId) throw new Error('会員IDが未指定です。');
-  var ss = getOrCreateDatabase_();
-  var sheet = ss.getSheetByName('T_会員');
-  if (!sheet) throw new Error('T_会員 シートが見つかりません。');
-
-  var found = findRowByColumnValue_(sheet, '会員ID', String(payload.memberId));
-  if (!found) throw new Error('対象会員が見つかりません。');
-
-  var cols = found.columns;
-  var row = found.row.slice();
-
-  var currentStatus = String(row[cols['会員状態コード']] || 'ACTIVE');
-  if (currentStatus === 'WITHDRAWN') throw new Error('この会員は既に退会済みです。');
-  if (currentStatus === 'WITHDRAWAL_SCHEDULED') throw new Error('この会員は既に退会予定です。');
-
-  // 翌年度4/1を算出
-  var nextFyStart = getNextFiscalYearStart_(new Date());
-  var withdrawnDate = Utilities.formatDate(nextFyStart, 'Asia/Tokyo', 'yyyy-MM-dd');
-
-  row[cols['会員状態コード']] = 'WITHDRAWAL_SCHEDULED';
-  row[cols['退会日']] = withdrawnDate;
-  row[cols['更新日時']] = new Date().toISOString();
-  sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
-
-  // 注: アカウントは無効化しない（退会日まで利用可能）
-  clearAllDataCache_();
-  clearAdminDashboardCache_();
-  clearTrainingManagementCache_();
-  return {
-    scheduled: true,
-    memberId: String(payload.memberId),
-    withdrawnDate: withdrawnDate,
-  };
+  var memberId = String(payload.memberId);
+  var outcome = runMemberRecordedWrite_(payload, 'scheduleWithdrawMember', function(tx, ss) {
+    var found = memberAdminFindMemberRow_(ss, memberId, ['会員状態コード', '退会日', '更新日時']);
+    var cols = found.columns;
+    var row = found.row.slice();
+    var currentStatus = String(row[cols['会員状態コード']] || 'ACTIVE');
+    if (currentStatus === 'WITHDRAWN') throw new Error('この会員は既に退会済みです。');
+    if (currentStatus === 'WITHDRAWAL_SCHEDULED') throw new Error('この会員は既に退会予定です。');
+    // 翌年度4/1を算出
+    var withdrawnDate = Utilities.formatDate(getNextFiscalYearStart_(new Date()), 'Asia/Tokyo', 'yyyy-MM-dd');
+    row[cols['会員状態コード']] = 'WITHDRAWAL_SCHEDULED';
+    row[cols['退会日']] = withdrawnDate;
+    row[cols['更新日時']] = planTxNowIso_(tx);
+    txUpdateRow_(tx, 'T_会員', found.rowNumber, found.row, row);
+    return { scheduled: true, memberId: memberId, withdrawnDate: withdrawnDate };
+  });
+  if (!outcome.alreadyApplied) clearMemberWriteCaches_();
+  return memberRecordedAnswer_(outcome);
 }
 
 // ── v126: 予約退会のキャンセル ──
+// 2026-12-20（docs/340 §11）: 操作ID 必須。会員の行の差分セルと操作記録を 1 回の一括書き込みで書く
 function cancelScheduledWithdraw_(payload) {
   if (!payload || !payload.memberId) throw new Error('会員IDが未指定です。');
-  var ss = getOrCreateDatabase_();
-  var sheet = ss.getSheetByName('T_会員');
-  if (!sheet) throw new Error('T_会員 シートが見つかりません。');
-
-  var found = findRowByColumnValue_(sheet, '会員ID', String(payload.memberId));
-  if (!found) throw new Error('対象会員が見つかりません。');
-
-  var cols = found.columns;
-  var row = found.row.slice();
-
-  var currentStatus = String(row[cols['会員状態コード']] || 'ACTIVE');
-  if (currentStatus !== 'WITHDRAWAL_SCHEDULED') throw new Error('この会員は退会予定ではありません。');
-
-  row[cols['会員状態コード']] = 'ACTIVE';
-  row[cols['退会日']] = '';
-  row[cols['更新日時']] = new Date().toISOString();
-  sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
-
-  clearAllDataCache_();
-  clearAdminDashboardCache_();
-  clearTrainingManagementCache_();
-  return { cancelled: true, memberId: String(payload.memberId) };
+  var memberId = String(payload.memberId);
+  var outcome = runMemberRecordedWrite_(payload, 'cancelScheduledWithdraw', function(tx, ss) {
+    var found = memberAdminFindMemberRow_(ss, memberId, ['会員状態コード', '退会日', '更新日時']);
+    var cols = found.columns;
+    var row = found.row.slice();
+    var currentStatus = String(row[cols['会員状態コード']] || 'ACTIVE');
+    if (currentStatus !== 'WITHDRAWAL_SCHEDULED') throw new Error('この会員は退会予定ではありません。');
+    row[cols['会員状態コード']] = 'ACTIVE';
+    row[cols['退会日']] = '';
+    row[cols['更新日時']] = planTxNowIso_(tx);
+    txUpdateRow_(tx, 'T_会員', found.rowNumber, found.row, row);
+    return { cancelled: true, memberId: memberId };
+  });
+  if (!outcome.alreadyApplied) clearMemberWriteCaches_();
+  return memberRecordedAnswer_(outcome);
 }
 
 // ── v127: 職員個別更新（status/role 変更対応拡張）──
@@ -1643,10 +1709,13 @@ function cancelScheduledWithdraw_(payload) {
 // 計画では氏名・フリガナ・メール・介護支援専門員番号・日付・メール配信だけを扱い、権限（role）・状態（status）の変更は受け付けない
 // （権限の変更は旧代表者の行を、状態の変更は認証アカウントの停止・復旧と役員の自動退任 autoRetireOfficerByStaffId_ を書くため。承認は送らない）。
 // 同じ計画で除籍を積んだ職員・もう変更を積んだ職員も受け付けない（同じ行を 2 回変える計画にしない）。
-// 検証はすべて計画に積む前に済ませるので、止まったときは何も積まれていない。渡さなければ今までどおりその場で書く（管理画面の職員の保存）。
-function updateStaff_(payload, planTx) {
+// 検証はすべて計画に積む前に済ませるので、止まったときは何も積まれていない。渡さなければ今までどおりその場で書く。
+// 2026-12-20（docs/340 §11）: opts.allowRoleStatusChange（管理画面の職員の保存）なら、計画でも権限・状態の変更を受け付け、
+// 旧代表者の降格・認証アカウントの停止と復旧・役員の自動退任も同じ計画に積む（以前はそれぞれその場で書き、旧代表者を降格した後で確認に落ちることがあった）
+function updateStaff_(payload, planTx, opts) {
   if (!payload || !payload.staffId) throw new Error('職員IDが未指定です。');
-  if (planTx && (payload.role != null || payload.status != null)) {
+  var allowRoleStatusInPlan = !!(opts && opts.allowRoleStatusChange);
+  if (planTx && !allowRoleStatusInPlan && (payload.role != null || payload.status != null)) {
     throw new Error('職員の権限・状態の変更は書き込み計画に積めません。');
   }
   var plannedStaffUpdates = planTx ? (planTx.plannedStaffUpdates || (planTx.plannedStaffUpdates = {})) : null;
@@ -1748,9 +1817,11 @@ function updateStaff_(payload, planTx) {
             && String(sr[cols['職員ID']] || '') !== String(payload.staffId)
             && String(sr[cols['職員状態コード']] || '') === 'ENROLLED'
             && normalizeBusinessStaffRole_(sr[cols['職員権限コード']]) === 'REPRESENTATIVE') {
-            sr[cols['職員権限コード']] = 'ADMIN';
-            sr[cols['更新日時']] = new Date().toISOString();
-            staffSheet.getRange(ri + 2, 1, 1, sr.length).setValues([sr]);
+            var demotedRow = sr.slice();
+            demotedRow[cols['職員権限コード']] = 'ADMIN';
+            demotedRow[cols['更新日時']] = nowIso;
+            if (planTx) txUpdateRow_(planTx, 'T_事業所職員', ri + 2, sr, demotedRow);
+            else staffSheet.getRange(ri + 2, 1, 1, demotedRow.length).setValues([demotedRow]);
           }
         }
       }
@@ -1814,6 +1885,22 @@ function updateStaff_(payload, planTx) {
   if (planTx) {
     txUpdateRow_(planTx, 'T_事業所職員', found.rowNumber, found.row, row);
     plannedStaffUpdates[String(payload.staffId)] = true;
+  } else {
+    staffSheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
+  }
+
+  // ── status 変更時の認証アカウント連動（計画ならその計画に積む）──
+  if (statusChanged) {
+    var newStatus2 = String(row[cols['職員状態コード']]);
+    if (newStatus2 === 'LEFT') {
+      disableAuthAccountsByStaffId_(ss, String(payload.staffId), planTx);
+      // v297: 退職時に現職の役員レコードを自動退任
+      autoRetireOfficerByStaffId_(ss, String(payload.staffId), nowIso, planTx);
+    } else {
+      enableAuthAccountsByStaffId_(ss, String(payload.staffId), planTx);
+    }
+  }
+  if (planTx) {
     return {
       updated: true,
       planned: true,
@@ -1822,19 +1909,6 @@ function updateStaff_(payload, planTx) {
       status: String(row[cols['職員状態コード']] || ''),
       role: String(row[cols['職員権限コード']] || ''),
     };
-  }
-  staffSheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
-
-  // ── status 変更時の認証アカウント連動 ──
-  if (statusChanged) {
-    var newStatus2 = String(row[cols['職員状態コード']]);
-    if (newStatus2 === 'LEFT') {
-      disableAuthAccountsByStaffId_(ss, String(payload.staffId));
-      // v297: 退職時に現職の役員レコードを自動退任
-      autoRetireOfficerByStaffId_(ss, String(payload.staffId), nowIso);
-    } else {
-      enableAuthAccountsByStaffId_(ss, String(payload.staffId));
-    }
   }
 
   clearAllDataCache_();
@@ -1847,6 +1921,21 @@ function updateStaff_(payload, planTx) {
     status: String(row[cols['職員状態コード']] || ''),
     role: String(row[cols['職員権限コード']] || ''),
   };
+}
+
+// 管理画面の職員の保存（2026-12-20・docs/340 §11・データ・IF §15.8）: 操作ID 必須。本人の行・旧代表者の降格・認証の停止と復旧・
+// 役員の自動退任・操作記録を 1 回の一括書き込みで書く。キャッシュの消去と Chat は書けた後・鍵の外・新しく書いたときだけ
+function adminUpdateStaff_(payload) {
+  var outcome = runMemberRecordedWrite_(payload, 'updateStaff', function(tx) {
+    var planned = updateStaff_(payload, tx, { allowRoleStatusChange: true });
+    return { updated: true, staffId: planned.staffId, memberId: planned.memberId, status: planned.status, role: planned.role };
+  });
+  if (!outcome.alreadyApplied) {
+    clearMemberWriteCaches_();
+    // memberId は職員の行から確定した値を使う（payload の任意項目に依存しない）
+    notifyMemberWriteChat_(getOrCreateDatabase_(), 'FINAL', outcome.result.memberId, '職員情報変更（管理者操作）', '管理画面から職員情報が更新されました。');
+  }
+  return memberRecordedAnswer_(outcome);
 }
 
 // ── v126: 翌年度の4月1日を返す ──
@@ -2896,6 +2985,10 @@ function memberSelfPlanWithdrawal_(tx, ss, memberId, staffId) {
 
 // ── 退会申請取り消し（年度末前のセルフ取り消し）──────────────
 // パスワード再認証 → WITHDRAWAL_SCHEDULED を ACTIVE に戻す → 退会日クリア
+// 2026-12-20（docs/340 §11・データ・IF §15.8・TRD §3.3 W1〜W3・W5）: 操作ID 必須（退会申請 withdrawSelf_ と同じ形）。
+// パスワードの再確認は鍵の前。鍵の中で操作記録を確かめてから会員の状態・代表者を確かめ、会員の行の差分セルと操作記録を
+// 1 回の一括書き込みで書く（以前は行全体をその場で上書きしていた）。同じ操作ID の 2 回目は「退会申請中ではありません」で断らずに最初の結果を返す。
+// キャッシュの消去は鍵を手放して書けた後、新しく書いたときだけ
 function cancelWithdrawalSelf_(payload) {
   if (!payload || !payload.loginId || !payload.password || !payload.memberId) {
     throw new Error('取り消しに必要な情報が不足しています。');
@@ -2904,6 +2997,8 @@ function cancelWithdrawalSelf_(payload) {
   var loginId = String(payload.loginId).trim();
   var password = String(payload.password);
   var memberId = String(payload.memberId).trim();
+  var operationId = normalizeOperationId_(payload.operationId);
+  var actorId = operationActorOf_(payload);
 
   // ── パスワード再認証 ──
   var ss = getOrCreateDatabase_();
@@ -2927,7 +3022,26 @@ function cancelWithdrawalSelf_(payload) {
 
   var infoVerify = verifyPassword_(password, storedSalt, storedHash);
   if (!infoVerify.match) throw new Error('パスワードが正しくありません。');
+  var cancelStaffId = String(authRow[authCols['職員ID']] || '').trim();
 
+  var outcome;
+  var lock = LockService.getScriptLock();
+  lock.waitLock(LOCK_WAIT_TIMEOUT_MS);
+  try {
+    outcome = runRecordedOperation_({
+      ss: ss, operationId: operationId, actionName: 'cancelWithdrawalSelf', boundary: APP_SECURITY_BOUNDARY, actorId: actorId,
+    }, function(tx) {
+      return memberSelfPlanCancelWithdrawal_(tx, ss, memberId, cancelStaffId);
+    });
+  } finally {
+    lock.releaseLock();
+  }
+  if (!outcome.alreadyApplied) clearMemberWriteCaches_();
+  return memberRecordedAnswer_(outcome);
+}
+
+// 本人の退会申請の取消の計画（鍵の中で読んで確かめ、会員の行の差分セルを書き込み計画に積む。DB に直接書かない）
+function memberSelfPlanCancelWithdrawal_(tx, ss, memberId, cancelStaffId) {
   // ── 会員状態チェック ──
   var memberSheet = ss.getSheetByName('T_会員');
   if (!memberSheet) throw new Error('T_会員 シートが見つかりません。');
@@ -2946,7 +3060,6 @@ function cancelWithdrawalSelf_(payload) {
   // 2026-10-13: 事業所会員の退会の取り消しも代表者のみ（退会申請 withdrawSelf_ と同じ規則・BR-11）。
   // 以前は検査が無く、一般職員でも事業所の退会予約を取り消せた。確かめられなければ止める（fail-closed）。
   if (String(mRow[mCols['会員種別コード']] || '') === 'BUSINESS') {
-    var cancelStaffId = String(authRow[authCols['職員ID']] || '').trim();
     var cancelStaffSheet = ss.getSheetByName('T_事業所職員');
     var cancelStaffFound = (cancelStaffId && cancelStaffSheet) ? findRowByColumnValue_(cancelStaffSheet, '職員ID', cancelStaffId) : null;
     if (!cancelStaffFound || String(cancelStaffFound.row[cancelStaffFound.columns['職員権限コード']] || '') !== 'REPRESENTATIVE') {
@@ -2954,15 +3067,12 @@ function cancelWithdrawalSelf_(payload) {
     }
   }
 
-  // ── T_会員 更新（ACTIVE に戻す）──
+  // ── T_会員 更新（ACTIVE に戻す・差分セルだけ）──
+  requireColumns_(mCols, ['会員状態コード', '退会日', '更新日時']);
   mRow[mCols['会員状態コード']] = 'ACTIVE';
   mRow[mCols['退会日']] = '';
-  mRow[mCols['更新日時']] = new Date().toISOString();
-
-  memberSheet.getRange(memberFound.rowNumber, 1, 1, mRow.length).setValues([mRow]);
-  clearAllDataCache_();
-  clearAdminDashboardCache_();
-  clearTrainingManagementCache_();
+  mRow[mCols['更新日時']] = planTxNowIso_(tx);
+  txUpdateRow_(tx, 'T_会員', memberFound.rowNumber, memberFound.row, mRow);
 
   return {
     canceled: true,
@@ -3270,6 +3380,10 @@ var ADMIN_BATCH_PERSON_WRITABLE_STAFF_ = [
   'email', 'status', 'joinedDate', 'withdrawnDate',
 ];
 
+// 2026-12-20（docs/340 §11・データ・IF §15.8・TRD §3.3 W1〜W3・W5・E2）: 操作ID 必須。全員分の会員の行・職員の行・認証アカウントの停止を
+// 1 つの書き込み計画に積み、操作記録と 1 回の一括書き込みで書く。以前は 1 人ずつその場で書き、途中で止まるとそれより前の人が保存済みで残った。
+// 1 人でも確認に落ちたら 1 セルも書かない。同じ人が 2 回あれば断る。監査ログ（会員の状態・日付の変更）とキャッシュの消去は書けた後・鍵の外。
+// 応答は { updatedCount }（以前の 1 人ずつの結果の配列は画面が読んでいなかった）
 function updatePersonsBatch_(payload) {
   if (!payload || !Array.isArray(payload.records) || payload.records.length === 0) {
     throw new Error('保存対象のデータがありません。');
@@ -3279,118 +3393,145 @@ function updatePersonsBatch_(payload) {
   }
 
   var adminSession = checkAdminBySession_();
-  var ss = getOrCreateDatabase_();
-  var lock = LockService.getScriptLock();
-  lock.waitLock(15000);
-  try {
-    var results = [];
-    // 2026-10-13: 書き込む前に全件の形を確かめる（途中で止まって一部だけ保存されるのを減らす）。
-    for (var pi = 0; pi < payload.records.length; pi++) {
-      var pre = payload.records[pi];
-      if (!pre || !pre.personKey || !pre.personType) {
-        throw new Error('レコード ' + (pi + 1) + ': personKey または personType が未指定です。');
-      }
-      var preType = String(pre.personType);
-      if (preType !== 'INDIVIDUAL' && preType !== 'SUPPORT' && preType !== 'OFFICE_STAFF') {
-        throw new Error('レコード ' + (pi + 1) + ': 不明な personType: ' + preType);
-      }
-      if (preType === 'OFFICE_STAFF') {
-        if (!String(pre.staffId || '')) throw new Error('レコード ' + (pi + 1) + ': staffId が未指定です。');
-        // 以前は不正な状態値を黙って ENROLLED（在籍）に書き換えて成功と返していた。
-        if (Object.prototype.hasOwnProperty.call(pre, 'status') && !hasMasterOption_(null, 'M_職員状態', pre.status)) {
-          throw new Error('レコード ' + (pi + 1) + ': 職員の状態の値が不正です（' + String(pre.status || '空') + '）。');
-        }
+  // 2026-10-13: 書き込む前に全件の形を確かめる。2026-12-20: 同じ人が 2 回あれば断る（同じ行を 2 回積めないため）
+  var seenPersons = {};
+  for (var pi = 0; pi < payload.records.length; pi++) {
+    var pre = payload.records[pi];
+    if (!pre || !pre.personKey || !pre.personType) {
+      throw new Error('レコード ' + (pi + 1) + ': personKey または personType が未指定です。');
+    }
+    var preType = String(pre.personType);
+    if (preType !== 'INDIVIDUAL' && preType !== 'SUPPORT' && preType !== 'OFFICE_STAFF') {
+      throw new Error('レコード ' + (pi + 1) + ': 不明な personType: ' + preType);
+    }
+    if (preType === 'OFFICE_STAFF') {
+      if (!String(pre.staffId || '')) throw new Error('レコード ' + (pi + 1) + ': staffId が未指定です。');
+      // 以前は不正な状態値を黙って ENROLLED（在籍）に書き換えて成功と返していた。
+      if (Object.prototype.hasOwnProperty.call(pre, 'status') && !hasMasterOption_(null, 'M_職員状態', pre.status)) {
+        throw new Error('レコード ' + (pi + 1) + ': 職員の状態の値が不正です（' + String(pre.status || '空') + '）。');
       }
     }
-    for (var i = 0; i < payload.records.length; i++) {
-      var rec = payload.records[i];
-      try {
-      if (!rec || !rec.personKey || !rec.personType) {
-        throw new Error('レコード ' + (i + 1) + ': personKey または personType が未指定です。');
-      }
-      var personType = String(rec.personType);
-
-      if (personType === 'INDIVIDUAL' || personType === 'SUPPORT') {
-        // T_会員 を更新
-        var memberSanitized = { id: String(rec.memberId || rec.personKey) };
-        for (var mi = 0; mi < ADMIN_BATCH_PERSON_WRITABLE_INDIVIDUAL_.length; mi++) {
-          var mk = ADMIN_BATCH_PERSON_WRITABLE_INDIVIDUAL_[mi];
-          if (Object.prototype.hasOwnProperty.call(rec, mk)) {
-            memberSanitized[mk] = rec[mk];
-          }
-        }
-        results.push(updateMember_(memberSanitized, {
-          skipAdminCheck: true,
-          adminSession: adminSession,
-          ss: ss,
-          skipCacheClear: true,
-        }));
-
-        // status を WITHDRAWN にした場合、認証アカウントも無効化
-        if (String(rec.status) === 'WITHDRAWN') {
-          disableAuthAccountsByMemberId_(ss, memberSanitized.id);
-        }
-
-      } else if (personType === 'OFFICE_STAFF') {
-        // T_事業所職員 を更新
-        var staffId = String(rec.staffId || '');
-        if (!staffId) throw new Error('レコード ' + (i + 1) + ': staffId が未指定です。');
-
-        var staffSheet = ss.getSheetByName('T_事業所職員');
-        if (!staffSheet) throw new Error('T_事業所職員 シートが見つかりません。');
-        var staffFound = findRowByColumnValue_(staffSheet, '職員ID', staffId);
-        if (!staffFound) throw new Error('レコード ' + (i + 1) + ': 職員ID ' + staffId + ' が見つかりません。');
-
-        var sCols = staffFound.columns;
-        var sRow = staffFound.row.slice();
-        var disableStaffAuthAfterWrite = false;
-        var nowIso = new Date().toISOString();
-
-        // Allowlist でフィルタして更新
-        for (var si = 0; si < ADMIN_BATCH_PERSON_WRITABLE_STAFF_.length; si++) {
-          var sk = ADMIN_BATCH_PERSON_WRITABLE_STAFF_[si];
-          if (!Object.prototype.hasOwnProperty.call(rec, sk)) continue;
-
-          if (sk === 'email' && sCols['メールアドレス'] != null) {
-            sRow[sCols['メールアドレス']] = String(rec.email || '');
-          } else if (sk === 'status' && sCols['職員状態コード'] != null) {
-            var newStatus = String(rec.status || 'ENROLLED');
-            sRow[sCols['職員状態コード']] = newStatus;
-            // LEFT にした場合は退会日を自動セット + 認証アカウント無効化（無効化は行を書いた後）
-            if (newStatus === 'LEFT') {
-              if (!normalizeDateInput_(sRow[sCols['退会日']])) {
-                sRow[sCols['退会日']] = Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyyy-MM-dd');
-              }
-              disableStaffAuthAfterWrite = true;
-            }
-          } else if (sk === 'joinedDate' && sCols['入会日'] != null) {
-            sRow[sCols['入会日']] = normalizeDateInput_(rec.joinedDate) || '';
-          } else if (sk === 'withdrawnDate' && sCols['退会日'] != null) {
-            sRow[sCols['退会日']] = normalizeDateInput_(rec.withdrawnDate) || '';
-          }
-        }
-
-        sRow[sCols['更新日時']] = nowIso;
-        staffSheet.getRange(staffFound.rowNumber, 1, 1, sRow.length).setValues([sRow]);
-        if (disableStaffAuthAfterWrite) disableAuthAccountsByStaffId_(ss, staffId);
-        results.push({ updated: true, staffId: staffId });
-
-      } else {
-        throw new Error('レコード ' + (i + 1) + ': 不明な personType: ' + personType);
-      }
-      } catch (personErr) {
-        // 1 件ずつ書くため、途中で失敗するとそれより前は保存済みになる。件数を伝える。
-        throw new Error((i + 1) + ' 件目で保存できませんでした: ' + personErr.message + '（それより前の ' + i + ' 件は保存済みです）');
-      }
+    var personRef = preType === 'OFFICE_STAFF' ? 'staff:' + String(pre.staffId) : 'member:' + String(pre.memberId || pre.personKey);
+    if (seenPersons[personRef]) {
+      throw new Error((pi + 1) + ' 件目を保存できませんでした: 同じ人が ' + seenPersons[personRef] + ' 件目にもあります。（どの行も保存していません）');
     }
-    return results;
-  } finally {
-    // 途中で失敗しても、保存済みの分が画面に反映されるようにキャッシュを消す
-    clearAllDataCache_();
-    clearAdminDashboardCache_();
-    clearTrainingManagementCache_();
-    lock.releaseLock();
+    seenPersons[personRef] = pi + 1;
   }
+
+  var audits = [];
+  var outcome = runMemberRecordedWrite_(payload, 'updatePersonsBatch', function(tx, ss) {
+    audits = [];
+    for (var i = 0; i < payload.records.length; i++) {
+      try {
+        updatePersonsBatchPlanOne_(tx, ss, payload.records[i], i, adminSession, audits);
+      } catch (personErr) {
+        // 1 つの計画に積むため、止まったときは誰の行も書いていない
+        throw new Error((i + 1) + ' 件目を保存できませんでした: ' + personErr.message + '（どの行も保存していません）');
+      }
+    }
+    return { updatedCount: payload.records.length };
+  });
+  var answer = memberRecordedAnswer_(outcome);
+  if (!outcome.alreadyApplied) {
+    var ss = getOrCreateDatabase_();
+    clearMemberWriteCaches_();
+    var auditEntries = [];
+    audits.forEach(function(a) {
+      (a.changes || []).forEach(function(c) {
+        auditEntries.push({ operatorEmail: a.operator, operation: 'ADMIN_EDIT', tableName: 'T_会員',
+          recordId: a.memberId, fieldName: c.field, oldValue: c.oldValue, newValue: c.newValue });
+      });
+    });
+    if (auditEntries.length) {
+      try {
+        appendAuditLogEntries_(auditEntries);
+      } catch (eAudit) {
+        Logger.log('[updatePersonsBatch_] audit log failed: ' + eAudit.message);
+        answer.auditLogFailed = true;
+        try {
+          notifyMembershipChatSafely_(ss, 'ANOMALY', {
+            '手続種別': '一括編集（管理者操作）', '申請ID': '', '変更内容': '',
+            '異常内容': '保存は済みましたが、監査ログ（会員状態・日付の変更）を書けませんでした。ログ用のスプレッドシートを確認してください。',
+          });
+        } catch (eChat) {
+          Logger.log('[updatePersonsBatch_] chat failed: ' + eChat.message);
+        }
+      }
+    }
+  }
+  return answer;
+}
+
+// 一括編集の 1 人分の計画（鍵の中で読んで確かめ、書き込み計画に積む。DB に直接書かない）
+function updatePersonsBatchPlanOne_(tx, ss, rec, i, adminSession, audits) {
+  var personType = String(rec.personType);
+
+  if (personType === 'INDIVIDUAL' || personType === 'SUPPORT') {
+    // T_会員 を更新
+    var memberSanitized = { id: String(rec.memberId || rec.personKey) };
+    for (var mi = 0; mi < ADMIN_BATCH_PERSON_WRITABLE_INDIVIDUAL_.length; mi++) {
+      var mk = ADMIN_BATCH_PERSON_WRITABLE_INDIVIDUAL_[mi];
+      if (Object.prototype.hasOwnProperty.call(rec, mk)) {
+        memberSanitized[mk] = rec[mk];
+      }
+    }
+    var planned = updateMember_(memberSanitized, {
+      skipAdminCheck: true,
+      adminSession: adminSession,
+      ss: ss,
+      planTx: tx,
+    });
+    if (planned && planned.auditOperator && planned.auditChanges && planned.auditChanges.length) {
+      audits.push({ operator: planned.auditOperator, memberId: memberSanitized.id, changes: planned.auditChanges });
+    }
+
+    // status を WITHDRAWN にした場合、認証アカウントも無効化（同じ計画）
+    if (String(rec.status) === 'WITHDRAWN') {
+      disableAuthAccountsByMemberId_(ss, memberSanitized.id, tx);
+    }
+    return;
+  }
+
+  // OFFICE_STAFF: T_事業所職員 を更新
+  var staffId = String(rec.staffId || '');
+  if (!staffId) throw new Error('レコード ' + (i + 1) + ': staffId が未指定です。');
+
+  var staffSheet = ss.getSheetByName('T_事業所職員');
+  if (!staffSheet) throw new Error('T_事業所職員 シートが見つかりません。');
+  var staffFound = findRowByColumnValue_(staffSheet, '職員ID', staffId);
+  if (!staffFound) throw new Error('レコード ' + (i + 1) + ': 職員ID ' + staffId + ' が見つかりません。');
+
+  var sCols = staffFound.columns;
+  var sRow = staffFound.row.slice();
+  var disableStaffAuth = false;
+
+  // Allowlist でフィルタして更新
+  for (var si = 0; si < ADMIN_BATCH_PERSON_WRITABLE_STAFF_.length; si++) {
+    var sk = ADMIN_BATCH_PERSON_WRITABLE_STAFF_[si];
+    if (!Object.prototype.hasOwnProperty.call(rec, sk)) continue;
+
+    if (sk === 'email' && sCols['メールアドレス'] != null) {
+      sRow[sCols['メールアドレス']] = String(rec.email || '');
+    } else if (sk === 'status' && sCols['職員状態コード'] != null) {
+      var newStatus = String(rec.status || 'ENROLLED');
+      sRow[sCols['職員状態コード']] = newStatus;
+      // LEFT にした場合は退会日を自動セット + 認証アカウント無効化（同じ計画）
+      if (newStatus === 'LEFT') {
+        if (!normalizeDateInput_(sRow[sCols['退会日']])) {
+          sRow[sCols['退会日']] = Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyyy-MM-dd');
+        }
+        disableStaffAuth = true;
+      }
+    } else if (sk === 'joinedDate' && sCols['入会日'] != null) {
+      sRow[sCols['入会日']] = normalizeDateInput_(rec.joinedDate) || '';
+    } else if (sk === 'withdrawnDate' && sCols['退会日'] != null) {
+      sRow[sCols['退会日']] = normalizeDateInput_(rec.withdrawnDate) || '';
+    }
+  }
+
+  sRow[sCols['更新日時']] = planTxNowIso_(tx);
+  txUpdateRow_(tx, 'T_事業所職員', staffFound.rowNumber, staffFound.row, sRow);
+  if (disableStaffAuth) disableAuthAccountsByStaffId_(ss, staffId, tx);
 }
 
 // 2026-12-20（docs/340 §9.5・段 4 の 6 回目・TRD §3.3 W1〜W3・W5・データ・IF §15.6）: 操作ID 必須。
@@ -3597,6 +3738,30 @@ function memberSelfPlanUpdate_(tx, ss, payload) {
     planTx: tx,
   });
   return { updated: true, memberId: String(payload.id) };
+}
+
+// 管理画面の会員の保存（2026-12-20・docs/340 §11・データ・IF §15.8・TRD §3.3 W1〜W3・W5・E2）: 操作ID 必須。
+// 管理者用の許可リストで絞ってから、会員の行・職員の行（事業所会員）・ログインID の付け替えを計画に積み、操作記録と 1 回の一括書き込みで書く。
+// 以前は会員の行・職員の行を 1 行ずつその場で書き、途中で止まると一部だけ残った。
+// 書けた後・鍵の外・新しく書いたときだけ: キャッシュの消去 → 監査ログ（書けなければ auditLogFailed と Chat の要確認）→ Chat の確定通知
+function adminUpdateMember_(payload) {
+  // v143: 管理者用 allowlist でサニタイズしてから委譲
+  var sanitizedMemberPayload = sanitizeAdminMemberPayload_(payload);
+  sanitizedMemberPayload.__adminSession = payload.__adminSession;
+  var adminSession = checkAdminBySession_();
+  var planned = null;
+  var outcome = runMemberRecordedWrite_(payload, 'updateMember', function(tx, ss) {
+    planned = updateMember_(sanitizedMemberPayload, { adminSession: adminSession, ss: ss, planTx: tx });
+    return { updated: true, memberId: String(sanitizedMemberPayload.id) };
+  });
+  var answer = memberRecordedAnswer_(outcome);
+  if (!outcome.alreadyApplied) {
+    var ss = getOrCreateDatabase_();
+    clearMemberWriteCaches_();
+    if (planned) appendMemberAuditAfterWrite_(ss, planned.auditOperator, outcome.result.memberId, planned.auditChanges, answer, '会員情報変更（管理者操作）');
+    notifyMemberWriteChat_(ss, 'FINAL', outcome.result.memberId, '会員情報変更（管理者操作）', '管理画面から会員情報が更新されました。');
+  }
+  return answer;
 }
 
 function updateMember_(payload, options) {

@@ -48,7 +48,7 @@
 |---|:--:|:--:|:--:|---|
 | `getMemberPortalData` |  | ● |  | `getMemberPortalData_` |
 | `updateMemberSelf` |  | ● |  | `updateMemberSelfByPrincipal_` |
-| `updateMember` |  |  | ● | `sanitizeAdminMemberPayload_`<br>`updateMember_`<br>`notifyMembershipChatForMember_` |
+| `updateMember` |  |  | ● | `adminUpdateMember_` |
 | `fetchAllData` |  |  | ● | `fetchAllDataFromDb_` |
 | `getAdminPersonList` |  |  | ● | `getAdminPersonList_` |
 | `updatePersonsBatch` |  |  | ● | `updatePersonsBatch_` |
@@ -65,7 +65,7 @@
 |---|:--:|:--:|:--:|---|
 | `withdrawSelf` |  | ● |  | `withdrawSelfByPrincipal_` |
 | `cancelWithdrawalSelf` |  | ● |  | `cancelWithdrawalSelfByPrincipal_` |
-| `withdrawMember` |  |  | ● | `withdrawMember_`<br>`notifyMembershipChatForMember_` |
+| `withdrawMember` |  |  | ● | `withdrawMember_` |
 | `scheduleWithdrawMember` |  |  | ● | `scheduleWithdrawMember_` |
 | `cancelScheduledWithdraw` |  |  | ● | `cancelScheduledWithdraw_` |
 
@@ -73,8 +73,8 @@
 
 | action | 公開 | 会員 | 管理 | GAS 実装 |
 |---|:--:|:--:|:--:|---|
-| `updateStaff` |  |  | ● | `updateStaff_`<br>`notifyMembershipChatForMember_` |
-| `removeStaffFromOffice` |  |  | ● | `removeStaffFromOffice_`<br>`notifyMembershipChatForMember_` |
+| `updateStaff` |  |  | ● | `adminUpdateStaff_` |
+| `removeStaffFromOffice` |  |  | ● | `adminRemoveStaffFromOffice_` |
 | `checkPublicStaffMatch` | ● |  |  | `checkPublicStaffMatch_` |
 | `repairDuplicateStaffRecords` |  |  | ● | `repairDuplicateStaffRecords_` |
 

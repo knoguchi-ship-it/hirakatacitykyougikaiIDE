@@ -390,7 +390,7 @@ operator の指摘（2026-12-19）: **ここまで改修した機能と未改修
 ## 11. 会員・職員の管理の書き込み（段 5）（2026-12-20・ローカル・未リリース）
 
 対象は管理の `updateMember`・`updateStaff`・`updatePersonsBatch`・`removeStaffFromOffice`・`withdrawMember`・`scheduleWithdrawMember`・`cancelScheduledWithdraw`・`executeDeleteMember`・`adminResetMemberPassword`・`adminUnlockMemberAccount`・`adminIssueMemberCredential` と、会員の `cancelWithdrawalSelf`（§9.2 の残り）。
-コードは `gas-src/30_members.gs`・`gas-src/20_auth.gs`・`gas-src/80_data_lifecycle.gs`、画面は `MemberDetailAdmin.tsx`・`StaffDetailAdmin.tsx`・`MemberBatchEditor.tsx`・`MemberDeleteConsole.tsx`・`MemberForm.tsx`（退会の取消）・`App.tsx`（一覧の退会・職員の一括保存）。
+コードは `gas-src/30_members.gs`・`gas-src/20_auth.gs`・`gas-src/80_data_lifecycle.gs`、画面は `MemberDetailAdmin.tsx`・`StaffDetailAdmin.tsx`・`MemberBatchEditor.tsx`・`MemberDeleteConsole.tsx`・`MemberForm.tsx`（退会の取消）・`App.tsx`（職員の一覧の保存）。
 
 ### 11.1 直す前の事実（コードを読んで確かめた）
 
@@ -418,7 +418,7 @@ operator の指摘（2026-12-19）: **ここまで改修した機能と未改修
 | `updateStaff` | **必須**（状態・権限を変えると複数の表。画面は常に状態・権限を送るので、変わらないときも同じ経路で記録する。§10 の口座の上書きと同じ） | 本人の行・旧代表者の降格（代表者にしたとき）・認証アカウントの停止／復旧（状態を変えたとき）・役員の自動退任（退職にしたとき・`T_役員`）・操作記録を 1 回で | 書けた後・鍵の外: キャッシュの消去 → Chat の確定通知 | 保存・状態と権限の選択・戻るを止める |
 | `updatePersonsBatch` | **必須**（複数の行・表） | 全員分の会員の行・職員の行・認証の停止（退会・退職にしたとき）・操作記録を 1 回で。**全部か無しか**（以前は途中まで保存された） | 書けた後: キャッシュの消去 → 監査ログ（会員ごと。失敗は `auditLogFailed`） | 保存・入力を止める |
 | `removeStaffFromOffice` | **必須**（状態を進める・複数の表） | 職員の行と認証アカウントの停止（§9.5 の 3 回目の計画をそのまま）・操作記録を 1 回で | 書けた後: キャッシュの消去 → Chat の確定通知 | 会員詳細の操作を止める |
-| `withdrawMember` | **必須**（状態を進める・複数の表） | 会員の行の差分セル（会員状態・退会日・削除フラグ・更新日時。値は以前と同じ）と認証アカウントの停止・操作記録を 1 回で | 書けた後: キャッシュの消去 → Chat の確定通知 | 会員詳細・会員一覧の退会を止める |
+| `withdrawMember` | **必須**（状態を進める・複数の表） | 会員の行の差分セル（会員状態・退会日・削除フラグ・更新日時。値は以前と同じ）と認証アカウントの停止・操作記録を 1 回で | 書けた後: キャッシュの消去 → Chat の確定通知 | 会員詳細の退会を止める（`App.tsx` の `handleWithdrawMember` はどこからも呼ばれていないので触っていない） |
 | `scheduleWithdrawMember`・`cancelScheduledWithdraw` | **必須**（状態を進める） | 会員の行の差分セル（会員状態・退会日・更新日時）と操作記録を 1 回で | 書けた後: キャッシュの消去 | 会員詳細の操作を止める |
 | `cancelWithdrawalSelf`（会員） | **必須**（§9.2。状態を戻す操作） | パスワードの再確認は鍵の前。会員の行の差分セル（会員状態 `ACTIVE`・退会日・更新日時）と操作記録を 1 回で（`withdrawSelf` と同じ形） | 書けた後: キャッシュの消去（Chat は以前も出していない） | `createSubmitGuard`（退会申請と同じ）。入力欄も止める |
 | `executeDeleteMember` | **当てない**（11.3） | 対象外（今のまま） | 今のまま | 実行・戻るを止める。通信が途切れたら「削除できたかを確認できませんでした。削除ログで確かめる」と示す |
@@ -452,7 +452,7 @@ operator の指摘（2026-12-19）: **ここまで改修した機能と未改修
 
 - 11.2 の表のとおり。`updateStaff_` は書き込み計画に積むとき、呼ぶ側が許したとき（管理画面の職員の保存）だけ権限・状態の変更を受け付ける（変更申請の承認は今どおり受け付けない・§9.5 の 5 回目）。旧代表者の降格・認証の停止と復旧・役員の自動退任も同じ計画に積む（`enableAuthAccountsByStaffId_`・`autoRetireOfficerByStaffId_` に計画を渡せるようにした。後者は `gas-src/70_officers_claims.gs` の最小の変更）
 - 計画を渡さない `updateStaff_`・`removeStaffFromOffice_` は残した（承認の検査が使う。本番の画面からはもう呼ばない）
-- 画面: `api.ts` の 8 本は `submitWithOutcomeCheck`（通信が失敗したときだけ `getOperationResult` で照会）と、送り直しに同じ操作ID を使う入れ物（`createOperationIdKeeper`。中身か対象が同じ間は同じ操作ID）。ボタンは `useSubmitGuard`／`createSubmitGuard` で止める
+- 画面: `api.ts` の 8 本は `submitWithOutcomeCheck`（通信が失敗したときだけ `getOperationResult` で照会）と、送り直しに同じ操作ID を使う入れ物（`createOperationIdsByAction` を action と送る内容で引く。同じ内容の送り直しは同じ操作ID、受け付けられたら捨てる。退会の取消はパスワードを鍵に入れない）。ボタンは `useSubmitGuard`／`createSubmitGuard` で止める（会員詳細・職員詳細・一括編集・削除・退会の取消・職員の一覧の保存）。パスワードの再発行の結果が不明なときは「新しいパスワードはお知らせできません。もう一度再発行してください」と示す
 - 応答の形: 8 本とも以前の `data` に `operationId`・`alreadyApplied` を足した（`updatePersonsBatch` だけは配列から `{ updatedCount }` に変えた。画面は戻り値を読んでいない）。データ・IF §15.8
 
 ### 11.6 残したこと・未確認・operator の判断待ち
@@ -461,6 +461,7 @@ operator の指摘（2026-12-19）: **ここまで改修した機能と未改修
 - **operator の判断待ち（実装は止めた）**: `executeDeleteMember` にスクリプトの鍵をかけるか。行を移す `takeRowsByMatch_` は「表を読む → 消す → 残す行を書き戻す」なので、その間に同じ表へ別の書き込み（同じ管理プロジェクトの、鍵を取る書き込みを含む）が入ると、その書き込みが消えうる。推奨は「鍵を取る」（管理プロジェクトの鍵を取る書き込みとは並ぶ。会員・公開のプロジェクトとは並ばない）。不可逆な操作の挙動を変えるので、承認を待つ
 - 職員の除籍（`removeStaffFromOffice`）で役員を自動退任させるか（§9.5 の 3 回目から持ち越し・今どおり退任させない）
 - 一括編集（`updatePersonsBatch`）は、会員 1 人ごとに `saveMemberCore_` が `T_会員` と `T_認証アカウント` を読む（W8 に合っていない。直す前と同じ。最大 100 件）
+- 職員の一覧の保存（`App.tsx` の `saveBusinessStaffDrafts`）は、変えた職員ごとに `updateStaff` を 1 本ずつ送る（1 人ごとに操作ID と 1 回の一括書き込み）。途中で止まると前の人は保存済みで、画面は今どおり保存できた件数を示す（全員を 1 回にするなら一括編集と同じ形の action が要る）
 - 書けた後の Chat は `T_会員` を読み直して会員名を作る（一括書き込みの後なので古い内容が見えうる・TRD §3.3 W2・§9.5 と同じ）
 - `adminUnlockMemberAccount` は今も 3〜4 セルを別々に書く（上書きなので途中で止まっても押し直せば同じ結果）
 - 計画なしの `updateMembersBatch_` はどの action からも呼ばれていない（消すかは別に決める）

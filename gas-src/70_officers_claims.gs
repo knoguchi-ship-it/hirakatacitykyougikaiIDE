@@ -1519,7 +1519,8 @@ function updateOfficerLinkage_(payload) {
  * 職員が退職（LEFT）になった時に現職の役員レコードを自動退任させる。
  * updateStaff_ から呼び出される。
  */
-function autoRetireOfficerByStaffId_(ss, staffId, nowIso) {
+// 2026-12-20（docs/340 §11）: planTx（書き込み計画）を渡すと、その場で書かずに差分セルを計画に積む（管理画面の職員の保存が 1 回の一括書き込みで書く）
+function autoRetireOfficerByStaffId_(ss, staffId, nowIso, planTx) {
   var officerSheet = ss.getSheetByName('T_役員');
   if (!officerSheet) return;
   var activeOfficers = getRowsAsObjects_(ss, 'T_役員').filter(function(r) {
@@ -1533,7 +1534,8 @@ function autoRetireOfficerByStaffId_(ss, staffId, nowIso) {
       var row = found.row.slice();
       row[found.columns['退任日']]  = nowIso.substring(0, 10);
       row[found.columns['更新日時']] = nowIso;
-      officerSheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
+      if (planTx) txUpdateRow_(planTx, 'T_役員', found.rowNumber, found.row, row);
+      else officerSheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
     }
   });
 }
