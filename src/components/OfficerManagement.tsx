@@ -160,6 +160,15 @@ const OfficerListTab: React.FC<{
   api: ApiClient;
   onRefresh: () => Promise<void>;
 }> = ({ officerData, api, onRefresh }) => {
+  // 2026-12-20 docs/340 §12（TRD §3.3 W4）: 割当て・退任・編集・紐づけ変更は 1 つの印で止める。送信中は一覧の操作・
+  // 各フォームの入力欄・キャンセルも止める（下の fieldset）。pendingAction は「何を送っているか」の表示だけ
+  const { busy, run } = useSubmitGuard();
+  const [pendingAction, setPendingAction] = useState<'assign' | 'resign' | 'edit' | 'linkage' | null>(null);
+  const assignSaving = pendingAction === 'assign';
+  const resignSaving = pendingAction === 'resign';
+  const editSaving = pendingAction === 'edit';
+  const linkageSaving = pendingAction === 'linkage';
+
   // フィルター
   const [filterOrg, setFilterOrg] = useState('');
   const [filterRole, setFilterRole] = useState('');
@@ -169,19 +178,16 @@ const OfficerListTab: React.FC<{
   const [assignVisible, setAssignVisible] = useState(false);
   const [assignForm, setAssignForm] = useState<AssignFormState>(ASSIGN_INITIAL);
   const [assignErrors, setAssignErrors] = useState<Partial<AssignFormState>>({});
-  const [assignSaving, setAssignSaving] = useState(false);
   const [assignServerError, setAssignServerError] = useState<string | null>(null);
 
   // 退任フォーム
   const [resignTarget, setResignTarget] = useState<OfficerRecord | null>(null);
   const [resignDate, setResignDate] = useState('');
   const [resignDateError, setResignDateError] = useState('');
-  const [resignSaving, setResignSaving] = useState(false);
 
   const [editTarget, setEditTarget] = useState<OfficerRecord | null>(null);
   const [editForm, setEditForm] = useState<OfficerEditFormState>({ roleCode: '', status: 'ACTIVE', appointedDate: '', resignationDate: '', note: '' });
   const [editErrors, setEditErrors] = useState<Partial<Record<keyof OfficerEditFormState, string>>>({});
-  const [editSaving, setEditSaving] = useState(false);
   const [editServerError, setEditServerError] = useState<string | null>(null);
 
   // ラベル・エラー文と入力欄を結び付ける id
@@ -226,7 +232,6 @@ const OfficerListTab: React.FC<{
   const [linkageTarget, setLinkageTarget] = useState<OfficerRecord | null>(null);
   const [linkageSearch, setLinkageSearch] = useState('');
   const [linkageSelected, setLinkageSelected] = useState<OfficerCandidate | null>(null);
-  const [linkageSaving, setLinkageSaving] = useState(false);
   const [linkageError, setLinkageError] = useState<string | null>(null);
 
   // 割当て・退任・編集・紐づけ変更のフォームは一覧の「上」に開く。一覧の下の方の行で押すと
@@ -249,23 +254,25 @@ const OfficerListTab: React.FC<{
 
   const handleLinkageUpdate = async () => {
     if (!linkageTarget || !linkageSelected) { setLinkageError('新しい担当者を選択してください。'); return; }
-    setLinkageSaving(true);
-    setLinkageError(null);
-    try {
-      await api.updateOfficerLinkage({
-        officerId: linkageTarget.役員ID,
-        newMemberId: linkageSelected.memberId || undefined,
-        newStaffId: linkageSelected.staffId || undefined,
-      });
-      await onRefresh();
-      setLinkageTarget(null);
-      setLinkageSearch('');
-      setLinkageSelected(null);
-    } catch (e: any) {
-      setLinkageError(e?.message || '紐づけ変更に失敗しました。');
-    } finally {
-      setLinkageSaving(false);
-    }
+    await run(async () => {
+      setPendingAction('linkage');
+      setLinkageError(null);
+      try {
+        await api.updateOfficerLinkage({
+          officerId: linkageTarget.役員ID,
+          newMemberId: linkageSelected.memberId || undefined,
+          newStaffId: linkageSelected.staffId || undefined,
+        });
+        await onRefresh();
+        setLinkageTarget(null);
+        setLinkageSearch('');
+        setLinkageSelected(null);
+      } catch (e: any) {
+        setLinkageError(e?.message || '紐づけ変更に失敗しました。');
+      } finally {
+        setPendingAction(null);
+      }
+    });
   };
 
   // 割当てフォームバリデーション
@@ -282,25 +289,27 @@ const OfficerListTab: React.FC<{
 
   const handleAssign = async () => {
     if (!validateAssign()) return;
-    setAssignSaving(true);
-    setAssignServerError(null);
-    try {
-      await api.assignOfficer({
-        memberId: assignForm.memberId || undefined,
-        staffId: assignForm.staffId || undefined,
-        roleCode: assignForm.roleCode,
-        appointedDate: assignForm.appointedDate || undefined,
-        note: assignForm.note || undefined,
-      });
-      await onRefresh();
-      setAssignVisible(false);
-      setAssignForm(ASSIGN_INITIAL);
-      setAssignErrors({});
-    } catch (e: any) {
-      setAssignServerError(e?.message || '割当てに失敗しました。');
-    } finally {
-      setAssignSaving(false);
-    }
+    await run(async () => {
+      setPendingAction('assign');
+      setAssignServerError(null);
+      try {
+        await api.assignOfficer({
+          memberId: assignForm.memberId || undefined,
+          staffId: assignForm.staffId || undefined,
+          roleCode: assignForm.roleCode,
+          appointedDate: assignForm.appointedDate || undefined,
+          note: assignForm.note || undefined,
+        });
+        await onRefresh();
+        setAssignVisible(false);
+        setAssignForm(ASSIGN_INITIAL);
+        setAssignErrors({});
+      } catch (e: any) {
+        setAssignServerError(e?.message || '割当てに失敗しました。');
+      } finally {
+        setPendingAction(null);
+      }
+    });
   };
 
   // 退任バリデーション
@@ -317,17 +326,19 @@ const OfficerListTab: React.FC<{
 
   const handleResign = async () => {
     if (!resignTarget || !validateResign()) return;
-    setResignSaving(true);
-    try {
-      await api.resignOfficer({ officerId: resignTarget.役員ID, resignationDate: resignDate });
-      await onRefresh();
-      setResignTarget(null);
-      setResignDate('');
-    } catch (e: any) {
-      alert(e?.message || '退任処理に失敗しました。');
-    } finally {
-      setResignSaving(false);
-    }
+    await run(async () => {
+      setPendingAction('resign');
+      try {
+        await api.resignOfficer({ officerId: resignTarget.役員ID, resignationDate: resignDate });
+        await onRefresh();
+        setResignTarget(null);
+        setResignDate('');
+      } catch (e: any) {
+        alert(e?.message || '退任処理に失敗しました。');
+      } finally {
+        setPendingAction(null);
+      }
+    });
   };
 
   const openResign = (officer: OfficerRecord) => {
@@ -368,28 +379,31 @@ const OfficerListTab: React.FC<{
 
   const handleEditSave = async () => {
     if (!editTarget || !validateEdit()) return;
-    setEditSaving(true);
-    setEditServerError(null);
-    try {
-      await api.updateOfficerRecord({
-        officerId: editTarget.役員ID,
-        roleCode: editForm.roleCode,
-        appointedDate: editForm.appointedDate || undefined,
-        resignationDate: editForm.status === 'ACTIVE' ? '' : editForm.resignationDate,
-        note: editForm.note,
-      });
-      await onRefresh();
-      setEditTarget(null);
-    } catch (e: any) {
-      setEditServerError(e?.message || '役員情報の更新に失敗しました。');
-    } finally {
-      setEditSaving(false);
-    }
+    await run(async () => {
+      setPendingAction('edit');
+      setEditServerError(null);
+      try {
+        await api.updateOfficerRecord({
+          officerId: editTarget.役員ID,
+          roleCode: editForm.roleCode,
+          appointedDate: editForm.appointedDate || undefined,
+          resignationDate: editForm.status === 'ACTIVE' ? '' : editForm.resignationDate,
+          note: editForm.note,
+        });
+        await onRefresh();
+        setEditTarget(null);
+      } catch (e: any) {
+        setEditServerError(e?.message || '役員情報の更新に失敗しました。');
+      } finally {
+        setPendingAction(null);
+      }
+    });
   };
 
   const todayStr = new Date().toISOString().slice(0, 10);
 
   return (
+    <fieldset disabled={busy} className="contents">
     <div className="space-y-5">
       {/* フィルター + 割当てボタン */}
       <div className="flex flex-wrap items-end justify-between gap-3">
@@ -816,6 +830,7 @@ const OfficerListTab: React.FC<{
         )}
       </div>
     </div>
+    </fieldset>
   );
 };
 

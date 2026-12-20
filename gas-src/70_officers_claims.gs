@@ -51,6 +51,80 @@ function getOfficerMasterDataForRequest_(payload) {
   };
 }
 
+// ---------- マスタの書き込み（2026-12-20・TRD §3.3 W1〜W8・データ・IF §15.9・docs/340 §12）----------
+// 保存は操作ID の対象外（データ・IF §15.1 のマスタ）。鍵の中でコードの行を探し、無ければ行を足し、あれば変わったセルだけを書く。
+// 鍵の中で探すので、2 回届いても 2 回目は同じ値の上書きになり、行は 1 つ。1 回の一括書き込み（記録なし）。
+// 削除は操作ID 必須（状態を進める・D4）。使われていないかの確認と削除フラグを、鍵の中・1 回の一括書き込みで。
+// マスタのキャッシュの消去は書けた後・鍵の外（W5）。
+var OFFICER_MASTER_ANOMALY_LABEL_ = '役員のマスタ';
+
+// コードの行（削除済みも含む）。同じコードが 2 行あればデータの異常で止める（W6）
+function findOfficerMasterRow_(ss, tableName, keyColumn, code) {
+  var rows = getRowsAsObjects_(ss, tableName);
+  var found = null;
+  for (var i = 0; i < rows.length; i += 1) {
+    if (String(rows[i][keyColumn] || '').trim() !== code) continue;
+    if (found) failOfficerMoneyAnomaly_(ss, '表「' + tableName + '」に同じ' + keyColumn + '（' + code + '）の行が 2 行あります。', OFFICER_MASTER_ANOMALY_LABEL_);
+    found = { index: i, row: rows[i] };
+  }
+  return found;
+}
+
+// 保存（記録なし）。checkFn(ss) は鍵の中で参照先（組織）を確かめる。戻り値は「行を足したか」
+function saveOfficerMasterRow_(tableName, keyColumn, code, updateValues, createValues, checkFn) {
+  var ss = getOrCreateDatabase_();
+  initializeSchemaIfNeeded_(ss);
+  var created = false;
+  var lock = LockService.getScriptLock();
+  lock.waitLock(LOCK_WAIT_TIMEOUT_MS);
+  try {
+    if (checkFn) checkFn(ss);
+    var tx = createSheetWriteTx_(ss);
+    var headers = txHeaders_(tx, tableName);
+    assertOfficerMoneyColumns_(ss, tableName, headers, [keyColumn, '有効フラグ', '削除フラグ', '更新日時'], OFFICER_MASTER_ANOMALY_LABEL_);
+    var found = findOfficerMasterRow_(ss, tableName, keyColumn, code);
+    if (found && toBoolean_(found.row['削除フラグ'])) {
+      throw new Error('このコードは削除済みのため使えません。別のコードを指定してください。');
+    }
+    var nowIso = new Date().toISOString();
+    if (found) {
+      txUpdateOfficerMoneyRow_(tx, tableName, found, Object.assign({}, updateValues, { '更新日時': nowIso }));
+    } else {
+      var row = Object.assign({}, createValues, { '有効フラグ': true, '削除フラグ': false, '作成日時': nowIso, '更新日時': nowIso });
+      row[keyColumn] = code;
+      txAppend_(tx, tableName, row);
+      created = true;
+    }
+    commitUnrecordedWrite_(tx);
+  } finally {
+    lock.releaseLock();
+  }
+  invalidateMasterOptionsCache_();
+  return created;
+}
+
+// 削除（記録つき）。checkFn(ss) は鍵の中で使われていないかを確かめる
+function deleteOfficerMasterRow_(payload, actionName, tableName, keyColumn, code, resultKey, notFoundMessage, checkFn) {
+  var outcome = runOfficerMoneyWrite_(payload, actionName, function(tx, ss) {
+    if (checkFn) checkFn(ss);
+    assertOfficerMoneyColumns_(ss, tableName, txHeaders_(tx, tableName), [keyColumn, '有効フラグ', '削除フラグ', '更新日時'], OFFICER_MASTER_ANOMALY_LABEL_);
+    var found = findOfficerMasterRow_(ss, tableName, keyColumn, code);
+    if (!found || toBoolean_(found.row['削除フラグ'])) throw new Error(notFoundMessage);
+    txUpdateOfficerMoneyRow_(tx, tableName, found, { '有効フラグ': false, '削除フラグ': true, '更新日時': new Date().toISOString() });
+    var summary = { deleted: true };
+    summary[resultKey] = code;
+    return summary;
+  });
+  if (!outcome.alreadyApplied) invalidateMasterOptionsCache_();
+  return officerMoneyAnswer_(outcome);
+}
+
+// 参照先の組織（削除されていないもの）があるか
+function assertOfficerMasterOrganization_(ss, orgCode) {
+  var org = findRowByColumnValue_(ss.getSheetByName('M_組織マスタ'), '組織コード', orgCode);
+  if (!org || toBoolean_(org.row[org.columns['削除フラグ']])) throw new Error('指定された組織が見つかりません。');
+}
+
 // ---------- M_組織マスタ CRUD ----------
 
 function saveOrganization_(payload) {
@@ -61,61 +135,26 @@ function saveOrganization_(payload) {
   var allOfficerVisible = toBoolean_(payload.allOfficerVisible);
   if (!id)   throw new Error('組織コードは必須です。');
   if (!name) throw new Error('組織名は必須です。');
-
-  var ss     = getOrCreateDatabase_();
-  initializeSchemaIfNeeded_(ss);
-  var sheet  = ss.getSheetByName('M_組織マスタ');
-  if (!sheet) throw new Error('M_組織マスタ が見つかりません。');
-  var found  = findRowByColumnValue_(sheet, '組織コード', id);
-  var nowIso = new Date().toISOString();
-
-  if (found) {
-    var row = found.row.slice();
-    row[found.columns['組織名']]    = name;
-    row[found.columns['組織種別']]  = type;
-    row[found.columns['表示順']]    = displayOrder;
-    if (found.columns['全役員表示フラグ'] != null) row[found.columns['全役員表示フラグ']] = allOfficerVisible;
-    row[found.columns['有効フラグ']] = toBoolean_(payload.enabled !== false);
-    row[found.columns['更新日時']]  = nowIso;
-    sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
-  } else {
-    appendRowsByHeaders_(ss, 'M_組織マスタ', [{
-      '組織コード': id, '組織名': name, '組織種別': type,
-      '表示順': displayOrder, '全役員表示フラグ': allOfficerVisible, '有効フラグ': true,
-      '削除フラグ': false, '作成日時': nowIso, '更新日時': nowIso,
-    }]);
-  }
-  invalidateMasterOptionsCache_();
-  return { organizationCode: id };
+  var values = { '組織名': name, '組織種別': type, '表示順': displayOrder, '全役員表示フラグ': allOfficerVisible };
+  var created = saveOfficerMasterRow_('M_組織マスタ', '組織コード', id,
+    Object.assign({}, values, { '有効フラグ': toBoolean_(payload.enabled !== false) }), values, null);
+  return { organizationCode: id, created: created };
 }
 
 function deleteOrganization_(payload) {
   var id = String(payload.organizationCode || '').trim();
   if (!id) throw new Error('組織コードは必須です。');
-
-  var ss = getOrCreateDatabase_();
-  initializeSchemaIfNeeded_(ss);
-
-  var roles = getRowsAsObjects_(ss, 'M_役職マスタ').filter(function(r) {
-    return !toBoolean_(r['削除フラグ']) && String(r['組織コード'] || '') === id;
-  });
-  if (roles.length > 0) throw new Error('この組織に役職が登録されています。先に役職を削除してください。');
-  var workCategories = getRowsAsObjects_(ss, 'M_業務分類').filter(function(r) {
-    return !toBoolean_(r['削除フラグ']) && String(r['組織コード'] || '') === id;
-  });
-  if (workCategories.length > 0) throw new Error('この組織に業務分類が登録されています。先に業務分類を削除してください。');
-
-  var sheet = ss.getSheetByName('M_組織マスタ');
-  var found = findRowByColumnValue_(sheet, '組織コード', id);
-  if (!found) throw new Error('削除対象の組織が見つかりません。');
-
-  var row = found.row.slice();
-  row[found.columns['有効フラグ']] = false;
-  row[found.columns['削除フラグ']] = true;
-  row[found.columns['更新日時']]   = new Date().toISOString();
-  sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
-  invalidateMasterOptionsCache_();
-  return { deleted: true, organizationCode: id };
+  return deleteOfficerMasterRow_(payload, 'deleteOrganization', 'M_組織マスタ', '組織コード', id, 'organizationCode',
+    '削除対象の組織が見つかりません。', function(ss) {
+      var roles = getRowsAsObjects_(ss, 'M_役職マスタ').filter(function(r) {
+        return !toBoolean_(r['削除フラグ']) && String(r['組織コード'] || '') === id;
+      });
+      if (roles.length > 0) throw new Error('この組織に役職が登録されています。先に役職を削除してください。');
+      var workCategories = getRowsAsObjects_(ss, 'M_業務分類').filter(function(r) {
+        return !toBoolean_(r['削除フラグ']) && String(r['組織コード'] || '') === id;
+      });
+      if (workCategories.length > 0) throw new Error('この組織に業務分類が登録されています。先に業務分類を削除してください。');
+    });
 }
 
 // ---------- M_役職マスタ CRUD ----------
@@ -129,61 +168,23 @@ function saveOfficerRole_(payload) {
   if (!id)      throw new Error('役職コードは必須です。');
   if (!name)    throw new Error('役職名は必須です。');
   if (!orgCode) throw new Error('組織コードは必須です。');
-
-  var ss = getOrCreateDatabase_();
-  initializeSchemaIfNeeded_(ss);
-
-  var org = findRowByColumnValue_(ss.getSheetByName('M_組織マスタ'), '組織コード', orgCode);
-  if (!org || toBoolean_(org.row[org.columns['削除フラグ']])) throw new Error('指定された組織が見つかりません。');
-
-  var sheet  = ss.getSheetByName('M_役職マスタ');
-  if (!sheet) throw new Error('M_役職マスタ が見つかりません。');
-  var found  = findRowByColumnValue_(sheet, '役職コード', id);
-  var nowIso = new Date().toISOString();
-
-  if (found) {
-    var row = found.row.slice();
-    row[found.columns['役職名']]     = name;
-    row[found.columns['組織コード']] = orgCode;
-    row[found.columns['委員長フラグ']] = isChair;
-    row[found.columns['表示順']]     = displayOrder;
-    row[found.columns['有効フラグ']] = toBoolean_(payload.enabled !== false);
-    row[found.columns['更新日時']]   = nowIso;
-    sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
-  } else {
-    appendRowsByHeaders_(ss, 'M_役職マスタ', [{
-      '役職コード': id, '役職名': name, '組織コード': orgCode,
-      '委員長フラグ': isChair, '表示順': displayOrder, '有効フラグ': true,
-      '削除フラグ': false, '作成日時': nowIso, '更新日時': nowIso,
-    }]);
-  }
-  invalidateMasterOptionsCache_();
-  return { roleCode: id };
+  var values = { '役職名': name, '組織コード': orgCode, '委員長フラグ': isChair, '表示順': displayOrder };
+  var created = saveOfficerMasterRow_('M_役職マスタ', '役職コード', id,
+    Object.assign({}, values, { '有効フラグ': toBoolean_(payload.enabled !== false) }), values,
+    function(ss) { assertOfficerMasterOrganization_(ss, orgCode); });
+  return { roleCode: id, created: created };
 }
 
 function deleteOfficerRole_(payload) {
   var id = String(payload.roleCode || '').trim();
   if (!id) throw new Error('役職コードは必須です。');
-
-  var ss = getOrCreateDatabase_();
-  initializeSchemaIfNeeded_(ss);
-
-  var officers = getRowsAsObjects_(ss, 'T_役員').filter(function(r) {
-    return !toBoolean_(r['削除フラグ']) && String(r['役職コード'] || '') === id;
-  });
-  if (officers.length > 0) throw new Error('この役職に役員が登録されています。先に役員割当てを解除してください。');
-
-  var sheet = ss.getSheetByName('M_役職マスタ');
-  var found = findRowByColumnValue_(sheet, '役職コード', id);
-  if (!found) throw new Error('削除対象の役職が見つかりません。');
-
-  var row = found.row.slice();
-  row[found.columns['有効フラグ']] = false;
-  row[found.columns['削除フラグ']] = true;
-  row[found.columns['更新日時']]   = new Date().toISOString();
-  sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
-  invalidateMasterOptionsCache_();
-  return { deleted: true, roleCode: id };
+  return deleteOfficerMasterRow_(payload, 'deleteOfficerRole', 'M_役職マスタ', '役職コード', id, 'roleCode',
+    '削除対象の役職が見つかりません。', function(ss) {
+      var officers = getRowsAsObjects_(ss, 'T_役員').filter(function(r) {
+        return !toBoolean_(r['削除フラグ']) && String(r['役職コード'] || '') === id;
+      });
+      if (officers.length > 0) throw new Error('この役職に役員が登録されています。先に役員割当てを解除してください。');
+    });
 }
 
 // ---------- M_支払い種別マスタ CRUD ----------
@@ -195,55 +196,21 @@ function savePaymentType_(payload) {
   var displayOrder = Number(payload.displayOrder || 0);
   if (!id)   throw new Error('種別コードは必須です。');
   if (!name) throw new Error('種別名は必須です。');
-
-  var ss     = getOrCreateDatabase_();
-  initializeSchemaIfNeeded_(ss);
-  var sheet  = ss.getSheetByName('M_支払い種別マスタ');
-  if (!sheet) throw new Error('M_支払い種別マスタ が見つかりません。');
-  var found  = findRowByColumnValue_(sheet, '種別コード', id);
-  var nowIso = new Date().toISOString();
-
-  if (found) {
-    var row = found.row.slice();
-    row[found.columns['種別名']]    = name;
-    row[found.columns['対象区分']]  = scope;
-    row[found.columns['表示順']]    = displayOrder;
-    row[found.columns['有効フラグ']] = toBoolean_(payload.enabled !== false);
-    row[found.columns['更新日時']]  = nowIso;
-    sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
-  } else {
-    appendRowsByHeaders_(ss, 'M_支払い種別マスタ', [{
-      '種別コード': id, '種別名': name, '対象区分': scope,
-      '表示順': displayOrder, '有効フラグ': true,
-      '削除フラグ': false, '作成日時': nowIso, '更新日時': nowIso,
-    }]);
-  }
-  invalidateMasterOptionsCache_();
-  return { typeCode: id };
+  var values = { '種別名': name, '対象区分': scope, '表示順': displayOrder };
+  var created = saveOfficerMasterRow_('M_支払い種別マスタ', '種別コード', id,
+    Object.assign({}, values, { '有効フラグ': toBoolean_(payload.enabled !== false) }), values, null);
+  return { typeCode: id, created: created };
 }
 
 function deletePaymentType_(payload) {
   var id = String(payload.typeCode || '').trim();
   if (!id) throw new Error('種別コードは必須です。');
-
-  var ss = getOrCreateDatabase_();
-  initializeSchemaIfNeeded_(ss);
-
-  var lines  = getRowsAsObjects_(ss, 'T_支払い明細').filter(function(r) { return !toBoolean_(r['削除フラグ']) && String(r['種別コード'] || '') === id; });
-  var claims = getRowsAsObjects_(ss, 'T_請求').filter(function(r) { return !toBoolean_(r['削除フラグ']) && String(r['種別コード'] || '') === id; });
-  if (lines.length > 0 || claims.length > 0) throw new Error('この種別は使用中のため削除できません。');
-
-  var sheet = ss.getSheetByName('M_支払い種別マスタ');
-  var found = findRowByColumnValue_(sheet, '種別コード', id);
-  if (!found) throw new Error('削除対象の支払い種別が見つかりません。');
-
-  var row = found.row.slice();
-  row[found.columns['有効フラグ']] = false;
-  row[found.columns['削除フラグ']] = true;
-  row[found.columns['更新日時']]   = new Date().toISOString();
-  sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
-  invalidateMasterOptionsCache_();
-  return { deleted: true, typeCode: id };
+  return deleteOfficerMasterRow_(payload, 'deletePaymentType', 'M_支払い種別マスタ', '種別コード', id, 'typeCode',
+    '削除対象の支払い種別が見つかりません。', function(ss) {
+      var lines  = getRowsAsObjects_(ss, 'T_支払い明細').filter(function(r) { return !toBoolean_(r['削除フラグ']) && String(r['種別コード'] || '') === id; });
+      var claims = getRowsAsObjects_(ss, 'T_請求').filter(function(r) { return !toBoolean_(r['削除フラグ']) && String(r['種別コード'] || '') === id; });
+      if (lines.length > 0 || claims.length > 0) throw new Error('この種別は使用中のため削除できません。');
+    });
 }
 
 // ---------- M_業務分類 CRUD ----------
@@ -258,66 +225,23 @@ function saveWorkCategory_(payload) {
   if (!name)    throw new Error('業務分類名は必須です。');
   if (!orgCode) throw new Error('組織は必須です。');
   if (unitPrice < 0 || !isFinite(unitPrice)) throw new Error('単価は0円以上の数値で入力してください。');
-
-  var ss = getOrCreateDatabase_();
-  initializeSchemaIfNeeded_(ss);
-  var org = findRowByColumnValue_(ss.getSheetByName('M_組織マスタ'), '組織コード', orgCode);
-  if (!org || toBoolean_(org.row[org.columns['削除フラグ']])) throw new Error('指定された組織が見つかりません。');
-
-  var sheet = ss.getSheetByName('M_業務分類');
-  if (!sheet) throw new Error('M_業務分類 が見つかりません。');
-  var found = findRowByColumnValue_(sheet, '業務分類コード', id);
-  var nowIso = new Date().toISOString();
-
-  if (found) {
-    var row = found.row.slice();
-    row[found.columns['業務分類名']] = name;
-    row[found.columns['組織コード']] = orgCode;
-    row[found.columns['単価']] = unitPrice;
-    row[found.columns['表示順']] = displayOrder;
-    row[found.columns['有効フラグ']] = toBoolean_(payload.enabled !== false);
-    row[found.columns['更新日時']] = nowIso;
-    sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
-  } else {
-    appendRowsByHeaders_(ss, 'M_業務分類', [{
-      '業務分類コード': id,
-      '業務分類名': name,
-      '組織コード': orgCode,
-      '単価': unitPrice,
-      '表示順': displayOrder,
-      '有効フラグ': true,
-      '削除フラグ': false,
-      '作成日時': nowIso,
-      '更新日時': nowIso,
-    }]);
-  }
-  invalidateMasterOptionsCache_();
-  return { categoryCode: id };
+  var values = { '業務分類名': name, '組織コード': orgCode, '単価': unitPrice, '表示順': displayOrder };
+  var created = saveOfficerMasterRow_('M_業務分類', '業務分類コード', id,
+    Object.assign({}, values, { '有効フラグ': toBoolean_(payload.enabled !== false) }), values,
+    function(ss) { assertOfficerMasterOrganization_(ss, orgCode); });
+  return { categoryCode: id, created: created };
 }
 
 function deleteWorkCategory_(payload) {
   var id = String(payload.categoryCode || '').trim();
   if (!id) throw new Error('業務分類コードは必須です。');
-
-  var ss = getOrCreateDatabase_();
-  initializeSchemaIfNeeded_(ss);
-
-  var claims = getRowsAsObjects_(ss, 'T_請求').filter(function(r) {
-    return !toBoolean_(r['削除フラグ']) && String(r['業務分類コード'] || '') === id;
-  });
-  if (claims.length > 0) throw new Error('この業務分類は請求で使用中のため削除できません。');
-
-  var sheet = ss.getSheetByName('M_業務分類');
-  var found = findRowByColumnValue_(sheet, '業務分類コード', id);
-  if (!found) throw new Error('削除対象の業務分類が見つかりません。');
-
-  var row = found.row.slice();
-  row[found.columns['有効フラグ']] = false;
-  row[found.columns['削除フラグ']] = true;
-  row[found.columns['更新日時']] = new Date().toISOString();
-  sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
-  invalidateMasterOptionsCache_();
-  return { deleted: true, categoryCode: id };
+  return deleteOfficerMasterRow_(payload, 'deleteWorkCategory', 'M_業務分類', '業務分類コード', id, 'categoryCode',
+    '削除対象の業務分類が見つかりません。', function(ss) {
+      var claims = getRowsAsObjects_(ss, 'T_請求').filter(function(r) {
+        return !toBoolean_(r['削除フラグ']) && String(r['業務分類コード'] || '') === id;
+      });
+      if (claims.length > 0) throw new Error('この業務分類は請求で使用中のため削除できません。');
+    });
 }
 
 // ---------- 役員ステータス確認ヘルパー ----------
@@ -345,13 +269,6 @@ function officerPersonKey_(memberId, staffId) {
 function rowBelongsToOfficerPerson_(row, memberId, staffId) {
   var key = officerPersonKey_(memberId, staffId);
   return !!key && officerPersonKey_(row['会員ID'], row['職員ID']) === key;
-}
-
-// シートの見出しでの列の位置（無ければ -1）
-function getSheetHeaderIndex_(ss, tableName, header) {
-  var sheet = ss.getSheetByName(tableName);
-  if (!sheet || sheet.getLastColumn() < 1) return -1;
-  return sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0].indexOf(header);
 }
 
 // 人物の表示名と所属（会員・職員の行から引く）
@@ -456,6 +373,22 @@ function getOfficerManagementData_() {
   return { organizations: orgs, roles: roles, officers: enriched, candidates: candidates };
 }
 
+// 役員の書き込み（2026-12-20・docs/340 §12）。割当て・退任は操作ID 必須、役員情報の編集は対象外（1 行の上書き）。
+// どれも鍵の中で、読む → 確かめる → 1 回の一括書き込み。キャッシュの消去は書けた後・鍵の外。
+var OFFICER_ANOMALY_LABEL_ = '役員';
+
+// 役員ID の行（削除されていないもの）。同じ役員ID が 2 行あればデータの異常で止める
+function findOfficerRowForWrite_(ss, officerId, officerRows) {
+  var found = null;
+  for (var i = 0; i < officerRows.length; i += 1) {
+    if (String(officerRows[i]['役員ID'] || '') !== officerId) continue;
+    if (found) failOfficerMoneyAnomaly_(ss, '表「T_役員」に同じ役員IDの行が 2 行あります。', OFFICER_ANOMALY_LABEL_);
+    found = { index: i, row: officerRows[i] };
+  }
+  if (!found || toBoolean_(found.row['削除フラグ'])) throw new Error('役員レコードが見つかりません。');
+  return found;
+}
+
 function assignOfficer_(payload) {
   var memberId      = String(payload.memberId      || '').trim();
   var staffId       = String(payload.staffId       || '').trim();
@@ -468,62 +401,61 @@ function assignOfficer_(payload) {
   if (memberId && staffId)   throw new Error('会員IDと職員IDは同時に指定できません。');
   if (!roleCode) throw new Error('役職コードは必須です。');
 
-  var ss = getOrCreateDatabase_();
-  initializeSchemaIfNeeded_(ss);
+  var outcome = runOfficerMoneyWrite_(payload, 'assignOfficer', function(tx, ss) {
+    // 存在確認
+    if (memberId) {
+      var member = findRowByColumnValue_(ss.getSheetByName('T_会員'), '会員ID', memberId);
+      if (!member || toBoolean_(member.row[member.columns['削除フラグ']])) throw new Error('対象会員が見つかりません。');
+    } else {
+      var staffRec = findRowByColumnValue_(ss.getSheetByName('T_事業所職員'), '職員ID', staffId);
+      if (!staffRec || toBoolean_(staffRec.row[staffRec.columns['削除フラグ']])) throw new Error('対象職員が見つかりません。');
+      if (String(staffRec.row[staffRec.columns['職員状態コード']] || '') === 'LEFT') throw new Error('退職済みの職員は役員に就任できません。');
+    }
+    var role = findRowByColumnValue_(ss.getSheetByName('M_役職マスタ'), '役職コード', roleCode);
+    if (!role || toBoolean_(role.row[role.columns['削除フラグ']])) throw new Error('役職が見つかりません。');
+    var orgCode = String(role.row[role.columns['組織コード']] || '');
 
-  // 存在確認
-  if (memberId) {
-    var member = findRowByColumnValue_(ss.getSheetByName('T_会員'), '会員ID', memberId);
-    if (!member || toBoolean_(member.row[member.columns['削除フラグ']])) throw new Error('対象会員が見つかりません。');
-  } else {
-    var staffRec = findRowByColumnValue_(ss.getSheetByName('T_事業所職員'), '職員ID', staffId);
-    if (!staffRec || toBoolean_(staffRec.row[staffRec.columns['削除フラグ']])) throw new Error('対象職員が見つかりません。');
-    if (String(staffRec.row[staffRec.columns['職員状態コード']] || '') === 'LEFT') throw new Error('退職済みの職員は役員に就任できません。');
-  }
+    // 現職二重就任チェック（鍵の中なので、確かめてから書くまでに別の割当ては入らない）
+    var dup = getRowsAsObjects_(ss, 'T_役員').filter(function(r) {
+      if (toBoolean_(r['削除フラグ'])) return false;
+      if (r['退任日'] && String(r['退任日'] || '') !== '') return false;
+      if (String(r['役職コード'] || '') !== roleCode) return false;
+      return rowBelongsToOfficerPerson_(r, memberId, staffId);
+    });
+    if (dup.length > 0) throw new Error('すでに同じ役職に就任中です。');
 
-  var roleSheet = ss.getSheetByName('M_役職マスタ');
-  var role = findRowByColumnValue_(roleSheet, '役職コード', roleCode);
-  if (!role || toBoolean_(role.row[role.columns['削除フラグ']])) throw new Error('役職が見つかりません。');
-  var orgCode = String(role.row[role.columns['組織コード']] || '');
-
-  // 現職二重就任チェック
-  var dup = getRowsAsObjects_(ss, 'T_役員').filter(function(r) {
-    if (toBoolean_(r['削除フラグ'])) return false;
-    if (r['退任日'] && String(r['退任日'] || '') !== '') return false;
-    if (String(r['役職コード'] || '') !== roleCode) return false;
-    return rowBelongsToOfficerPerson_(r, memberId, staffId);
+    var nowIso = new Date().toISOString();
+    var officerId = Utilities.getUuid();
+    txAppend_(tx, 'T_役員', {
+      '役員ID': officerId, '会員ID': memberId, '職員ID': staffId,
+      '役職コード': roleCode, '組織コード': orgCode,
+      '就任日': appointedDate, '退任日': '', '備考': note,
+      '削除フラグ': false, '作成日時': nowIso, '更新日時': nowIso,
+    });
+    return { officerId: officerId };
   });
-  if (dup.length > 0) throw new Error('すでに同じ役職に就任中です。');
-
-  var nowIso = new Date().toISOString();
-  var officerId = Utilities.getUuid();
-  appendRowsByHeaders_(ss, 'T_役員', [{
-    '役員ID': officerId, '会員ID': memberId, '職員ID': staffId,
-    '役職コード': roleCode, '組織コード': orgCode,
-    '就任日': appointedDate, '退任日': '', '備考': note,
-    '削除フラグ': false, '作成日時': nowIso, '更新日時': nowIso,
-  }]);
-  clearAllDataCache_();
-  return { officerId: officerId };
+  if (!outcome.alreadyApplied) clearAllDataCache_();
+  return officerMoneyAnswer_(outcome);
 }
 
 function resignOfficer_(payload) {
   var officerId       = String(payload.officerId       || '').trim();
   var resignationDate = String(payload.resignationDate || '').trim();
   if (!officerId) throw new Error('役員IDは必須です。');
+  if (resignationDate && !isPlainDateString_(resignationDate)) throw new Error('退任日は YYYY-MM-DD 形式で指定してください。');
+  // 省いたときは日本時間の今日（以前は UTC の日付で、日本時間の 0〜9 時は前日になった）
+  if (!resignationDate) resignationDate = Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyyy-MM-dd');
 
-  var ss    = getOrCreateDatabase_();
-  initializeSchemaIfNeeded_(ss);
-  var sheet = ss.getSheetByName('T_役員');
-  var found = findRowByColumnValue_(sheet, '役員ID', officerId);
-  if (!found || toBoolean_(found.row[found.columns['削除フラグ']])) throw new Error('役員レコードが見つかりません。');
-
-  var row = found.row.slice();
-  row[found.columns['退任日']]  = resignationDate || new Date().toISOString().substring(0, 10);
-  row[found.columns['更新日時']] = new Date().toISOString();
-  sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
-  clearAllDataCache_();
-  return { resigned: true, officerId: officerId };
+  var outcome = runOfficerMoneyWrite_(payload, 'resignOfficer', function(tx, ss) {
+    assertOfficerMoneyColumns_(ss, 'T_役員', txHeaders_(tx, 'T_役員'), ['役員ID', '退任日', '削除フラグ', '更新日時'], OFFICER_ANOMALY_LABEL_);
+    var found = findOfficerRowForWrite_(ss, officerId, getRowsAsObjects_(ss, 'T_役員'));
+    // 退任日を直すのは役員情報の編集で行う（以前は退任済みの退任日を上書きして成功を返した）
+    if (String(found.row['退任日'] || '')) throw new Error('この役員はすでに退任しています。');
+    txUpdateOfficerMoneyRow_(tx, 'T_役員', found, { '退任日': resignationDate, '更新日時': new Date().toISOString() });
+    return { resigned: true, officerId: officerId, resignationDate: resignationDate };
+  });
+  if (!outcome.alreadyApplied) clearAllDataCache_();
+  return officerMoneyAnswer_(outcome);
 }
 
 function updateOfficerRecord_(payload) {
@@ -540,7 +472,7 @@ function updateOfficerRecord_(payload) {
       if (allowBlank) return;
       throw new Error(label + 'は必須です。');
     }
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(value) || isNaN(new Date(value + 'T00:00:00+09:00').getTime())) {
+    if (!isPlainDateString_(value) || isNaN(new Date(value + 'T00:00:00+09:00').getTime())) {
       throw new Error(label + 'は YYYY-MM-DD 形式で指定してください。');
     }
   }
@@ -553,36 +485,44 @@ function updateOfficerRecord_(payload) {
 
   var ss = getOrCreateDatabase_();
   initializeSchemaIfNeeded_(ss);
-  var sheet = ss.getSheetByName('T_役員');
-  var found = findRowByColumnValue_(sheet, '役員ID', officerId);
-  if (!found || toBoolean_(found.row[found.columns['削除フラグ']])) throw new Error('役員レコードが見つかりません。');
-
-  var row = found.row.slice();
-  if (roleCode) {
-    var roleSheet = ss.getSheetByName('M_役職マスタ');
-    var role = findRowByColumnValue_(roleSheet, '役職コード', roleCode);
-    if (!role || toBoolean_(role.row[role.columns['削除フラグ']])) throw new Error('役職が見つかりません。');
-    row[found.columns['役職コード']] = roleCode;
-    row[found.columns['組織コード']] = String(role.row[role.columns['組織コード']] || '');
+  // 操作ID の対象外（編集フォームの値で 1 行を上書きし、2 回書いても結果が同じ・データ・IF §15.1）。
+  // 重複の確認と書き込みを鍵の中で、変わったセルだけを 1 回の一括書き込みで（記録なし）
+  var lock = LockService.getScriptLock();
+  lock.waitLock(LOCK_WAIT_TIMEOUT_MS);
+  try {
+    var tx = createSheetWriteTx_(ss);
+    assertOfficerMoneyColumns_(ss, 'T_役員', txHeaders_(tx, 'T_役員'), ['役員ID', '役職コード', '組織コード', '削除フラグ', '更新日時'], OFFICER_ANOMALY_LABEL_);
+    var officerRows = getRowsAsObjects_(ss, 'T_役員');
+    var found = findOfficerRowForWrite_(ss, officerId, officerRows);
+    var changes = {};
+    if (roleCode) {
+      var role = findRowByColumnValue_(ss.getSheetByName('M_役職マスタ'), '役職コード', roleCode);
+      if (!role || toBoolean_(role.row[role.columns['削除フラグ']])) throw new Error('役職が見つかりません。');
+      changes['役職コード'] = roleCode;
+      changes['組織コード'] = String(role.row[role.columns['組織コード']] || '');
+    }
+    var nextRoleCode = roleCode || String(found.row['役職コード'] || '');
+    var nextMemberId = String(found.row['会員ID'] || '');
+    var nextStaffId = String(found.row['職員ID'] || '');
+    if (!resignationDate) {
+      var activeDup = officerRows.filter(function(r) {
+        if (toBoolean_(r['削除フラグ'])) return false;
+        if (String(r['役員ID'] || '') === officerId) return false;
+        if (String(r['役職コード'] || '') !== nextRoleCode) return false;
+        if (String(r['退任日'] || '')) return false;
+        return rowBelongsToOfficerPerson_(r, nextMemberId, nextStaffId);
+      });
+      if (activeDup.length > 0) throw new Error('同じ担当者が同じ役職で現職になっているレコードが既にあります。');
+    }
+    changes['就任日'] = appointedDate;
+    changes['退任日'] = resignationDate;
+    changes['備考'] = note;
+    changes['更新日時'] = new Date().toISOString();
+    txUpdateOfficerMoneyRow_(tx, 'T_役員', found, changes);
+    commitUnrecordedWrite_(tx);
+  } finally {
+    lock.releaseLock();
   }
-  var nextRoleCode = String(row[found.columns['役職コード']] || '');
-  var nextMemberId = String(row[found.columns['会員ID']] || '');
-  var nextStaffId = String(row[found.columns['職員ID']] || '');
-  if (!resignationDate) {
-    var activeDup = getRowsAsObjects_(ss, 'T_役員').filter(function(r) {
-      if (toBoolean_(r['削除フラグ'])) return false;
-      if (String(r['役員ID'] || '') === officerId) return false;
-      if (String(r['役職コード'] || '') !== nextRoleCode) return false;
-      if (String(r['退任日'] || '')) return false;
-      return rowBelongsToOfficerPerson_(r, nextMemberId, nextStaffId);
-    });
-    if (activeDup.length > 0) throw new Error('同じ担当者が同じ役職で現職になっているレコードが既にあります。');
-  }
-  if (found.columns['就任日'] != null) row[found.columns['就任日']] = appointedDate;
-  if (found.columns['退任日'] != null) row[found.columns['退任日']] = resignationDate;
-  if (found.columns['備考'] != null) row[found.columns['備考']] = note;
-  row[found.columns['更新日時']] = new Date().toISOString();
-  sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
   clearAllDataCache_();
   return { updated: true, officerId: officerId };
 }
@@ -640,18 +580,19 @@ function officerMoneyAnswer_(outcome, extra) {
 }
 
 // データの異常（列の欠け・ID の重複）は要確認通知に出してから止める（W6）。通常の入力の誤りは通知しない
-function failOfficerMoneyAnomaly_(ss, message) {
+// label（任意）: 要確認通知の「手続種別」（年会費・役員・マスタでも使う）
+function failOfficerMoneyAnomaly_(ss, message, label) {
   notifyMembershipChatSafely_(ss, 'ANOMALY', {
-    '手続種別': '役員の振込口座・請求',
+    '手続種別': label || '役員の振込口座・請求',
     '異常内容': message + ' 管理者がデータ構造を確認してください。',
   });
   throw new Error(message + ' 管理者に連絡してください（データは変わっていません）。');
 }
 
-function assertOfficerMoneyColumns_(ss, tableName, headers, names) {
+function assertOfficerMoneyColumns_(ss, tableName, headers, names, label) {
   var missing = [];
   for (var i = 0; i < names.length; i += 1) if (headers.indexOf(names[i]) < 0) missing.push(names[i]);
-  if (missing.length) failOfficerMoneyAnomaly_(ss, '表「' + tableName + '」に列「' + missing.join('」「') + '」がありません。');
+  if (missing.length) failOfficerMoneyAnomaly_(ss, '表「' + tableName + '」に列「' + missing.join('」「') + '」がありません。', label);
 }
 
 // 読んだ行（found: { index, row }。行の位置 index はシートの index + 2 行目）の列を変える計画を積む（差分セルだけ）。
@@ -873,6 +814,24 @@ function getPaymentHistory_(payload) {
   });
 }
 
+// 支払いの書き込み（2026-12-20・docs/340 §12・データ・IF §15.9）。登録・削除とも操作ID 必須。
+// 鍵の中で、読む → 確かめる → 支払い・明細・請求の状態・操作記録を 1 回の一括書き込み。
+// 結果の要約に金額・口座・備考を入れない。キャッシュの消去は書けた後・鍵の外。
+var PAYMENT_TABLE_ = 'T_支払い';
+var PAYMENT_LINE_TABLE_ = 'T_支払い明細';
+var PAYMENT_ANOMALY_LABEL_ = '役員への支払い';
+
+// 請求ID の行（削除されていないもの）。同じ請求ID が 2 行あればデータの異常で止める
+function findLiveClaimRowForPayment_(ss, claimRows, claimId) {
+  var found = null;
+  for (var i = 0; i < claimRows.length; i += 1) {
+    if (String(claimRows[i]['請求ID'] || '') !== claimId || toBoolean_(claimRows[i]['削除フラグ'])) continue;
+    if (found) failOfficerMoneyAnomaly_(ss, '表「' + CLAIM_TABLE_ + '」に同じ請求IDの行が 2 行あります（請求ID ' + claimId + '）。', PAYMENT_ANOMALY_LABEL_);
+    found = { index: i, row: claimRows[i] };
+  }
+  return found;
+}
+
 function savePayment_(payload) {
   // 2026-10-25: 受取人は役員本人（operator 決定）。事業所職員の役員は職員ID で受け取る。
   // 以前は会員ID しか持てず、職員の役員（本番の現役役員の多く）に支払いを記録できなかった（docs/307 F31）。
@@ -882,42 +841,63 @@ function savePayment_(payload) {
   var lines = payload.lines || [];
   if (!lines.length) throw new Error('支払い明細は1件以上必要です。');
 
-  var ss = getOrCreateDatabase_();
-  initializeSchemaIfNeeded_(ss);
-
-  if (payee.staffId) {
-    var staffRec = findRowByColumnValue_(ss.getSheetByName('T_事業所職員'), '職員ID', payee.staffId);
-    if (!staffRec || toBoolean_(staffRec.row[staffRec.columns['削除フラグ']])) throw new Error('対象職員が見つかりません。');
-  } else {
-    var member = findRowByColumnValue_(ss.getSheetByName('T_会員'), '会員ID', payee.memberId);
-    if (!member || toBoolean_(member.row[member.columns['削除フラグ']])) throw new Error('対象会員が見つかりません。');
-  }
-  // 職員ID を持たない古い表へ書くと、職員ID が黙って落ちて受取人の無い支払いになる
-  if (payee.staffId && getSheetHeaderIndex_(ss, 'T_支払い', '職員ID') < 0) {
-    throw new Error('T_支払い に「職員ID」の列がありません。スキーマ整備の完了後に登録してください。');
-  }
-
   var lineTotal = lines.reduce(function(sum, l) { return sum + Number(l.amount || 0); }, 0);
   if (Number(payload.totalAmount || 0) !== lineTotal) {
     throw new Error('合計金額（' + payload.totalAmount + '）と明細合計（' + lineTotal + '）が一致しません。');
   }
-
-  var bankAccount  = getBankAccount_(payee);
-  var bankSnapshot = bankAccount ? JSON.stringify({
-    金融機関名: bankAccount['金融機関名'], 金融機関コード: bankAccount['金融機関コード'],
-    支店名: bankAccount['支店名'], 支店コード: bankAccount['支店コード'],
-    口座種別: bankAccount['口座種別'], 口座番号: bankAccount['口座番号'],
-    口座名義カナ: bankAccount['口座名義カナ'],
-  }) : '';
-
-  var nowIso     = new Date().toISOString();
-  var paymentId  = Utilities.getUuid();
+  var claimIds = [];
+  var seenClaim = {};
+  lines.forEach(function(l) {
+    var claimId = String(l.claimId || '').trim();
+    if (!claimId) return;
+    if (seenClaim[claimId]) throw new Error('同じ請求が 2 回含まれています（請求ID ' + claimId + '）。');
+    seenClaim[claimId] = true;
+    claimIds.push(claimId);
+  });
   var actorEmail = String(Session.getActiveUser().getEmail() || '').toLowerCase();
 
-  var lock = LockService.getScriptLock();
-  lock.waitLock(5000);
-  try {
-    appendRowsByHeaders_(ss, 'T_支払い', [{
+  var outcome = runOfficerMoneyWrite_(payload, 'savePayment', function(tx, ss) {
+    if (payee.staffId) {
+      var staffRec = findRowByColumnValue_(ss.getSheetByName('T_事業所職員'), '職員ID', payee.staffId);
+      if (!staffRec || toBoolean_(staffRec.row[staffRec.columns['削除フラグ']])) throw new Error('対象職員が見つかりません。');
+    } else {
+      var member = findRowByColumnValue_(ss.getSheetByName('T_会員'), '会員ID', payee.memberId);
+      if (!member || toBoolean_(member.row[member.columns['削除フラグ']])) throw new Error('対象会員が見つかりません。');
+    }
+    // 職員ID を持たない古い表へ書くと、職員ID が黙って落ちて受取人の無い支払いになる
+    if (payee.staffId && txHeaders_(tx, PAYMENT_TABLE_).indexOf('職員ID') < 0) {
+      throw new Error('T_支払い に「職員ID」の列がありません。スキーマ整備の完了後に登録してください。');
+    }
+    // 明細の請求は、1 行だけあり・削除されておらず・承認済みで・受取人と同じ役員のものに限る
+    // （以前は黙って明細を作り、支払い済み・未承認・別の役員の請求にも支払えた）
+    var claimTargets = [];
+    if (claimIds.length) {
+      assertOfficerMoneyColumns_(ss, CLAIM_TABLE_, txHeaders_(tx, CLAIM_TABLE_), CLAIM_BASE_COLUMNS_, PAYMENT_ANOMALY_LABEL_);
+      var claimRows = getRowsAsObjects_(ss, CLAIM_TABLE_);
+      claimIds.forEach(function(claimId) {
+        var cf = findLiveClaimRowForPayment_(ss, claimRows, claimId);
+        if (!cf) throw new Error('明細の請求が見つかりません（請求ID ' + claimId + '）。');
+        if (String(cf.row['請求状態'] || '') !== '承認済み') {
+          throw new Error('支払いにできるのは承認済みの請求だけです（請求ID ' + claimId + '・今の状態: ' + String(cf.row['請求状態'] || '') + '）。');
+        }
+        if (!rowBelongsToOfficerPerson_(cf.row, payee.memberId, payee.staffId)) {
+          throw new Error('明細の請求が、支払いの受取人の請求ではありません（請求ID ' + claimId + '）。');
+        }
+        claimTargets.push(cf);
+      });
+    }
+
+    var bankAccount  = getBankAccount_(payee);
+    var bankSnapshot = bankAccount ? JSON.stringify({
+      金融機関名: bankAccount['金融機関名'], 金融機関コード: bankAccount['金融機関コード'],
+      支店名: bankAccount['支店名'], 支店コード: bankAccount['支店コード'],
+      口座種別: bankAccount['口座種別'], 口座番号: bankAccount['口座番号'],
+      口座名義カナ: bankAccount['口座名義カナ'],
+    }) : '';
+
+    var nowIso    = new Date().toISOString();
+    var paymentId = Utilities.getUuid();
+    txAppend_(tx, PAYMENT_TABLE_, {
       '支払いID': paymentId, '会員ID': payee.memberId, '職員ID': payee.staffId,
       '支払い日':   String(payload.paymentDate   || '').trim(),
       '支払い方法': String(payload.paymentMethod || '振込').trim(),
@@ -926,13 +906,10 @@ function savePayment_(payload) {
       '登録者メール': actorEmail,
       '備考': String(payload.note || '').trim(),
       '削除フラグ': false, '作成日時': nowIso, '更新日時': nowIso,
-    }]);
-
-    var claimsToUpdate = [];
+    });
     lines.forEach(function(l) {
-      var claimId = String(l.claimId || '').trim();
-      appendRowsByHeaders_(ss, 'T_支払い明細', [{
-        '明細ID': Utilities.getUuid(), '支払いID': paymentId, '請求ID': claimId,
+      txAppend_(tx, PAYMENT_LINE_TABLE_, {
+        '明細ID': Utilities.getUuid(), '支払いID': paymentId, '請求ID': String(l.claimId || '').trim(),
         '役職コード':   String(l.roleCode         || '').trim(),
         '組織コード':   String(l.organizationCode  || '').trim(),
         '種別コード':   String(l.typeCode          || '').trim(),
@@ -941,78 +918,59 @@ function savePayment_(payload) {
         '対象期間TO':   String(l.periodTo          || '').trim(),
         '摘要':         String(l.note             || '').trim(),
         '削除フラグ': false, '作成日時': nowIso, '更新日時': nowIso,
-      }]);
-      if (claimId) claimsToUpdate.push(claimId);
+      });
     });
-
-    if (claimsToUpdate.length > 0) {
-      var claimSheet = ss.getSheetByName('T_請求');
-      if (claimSheet) {
-        claimsToUpdate.forEach(function(claimId) {
-          var cf = findRowByColumnValue_(claimSheet, '請求ID', claimId);
-          if (cf && !toBoolean_(cf.row[cf.columns['削除フラグ']])) {
-            var cr = cf.row.slice();
-            cr[cf.columns['請求状態']] = '支払い済み';
-            cr[cf.columns['更新日時']] = nowIso;
-            claimSheet.getRange(cf.rowNumber, 1, 1, cr.length).setValues([cr]);
-          }
-        });
-      }
-    }
-
-    clearAllDataCache_();
-    return { paymentId: paymentId, totalAmount: lineTotal };
-  } finally {
-    lock.releaseLock();
-  }
+    claimTargets.forEach(function(cf) {
+      txUpdateOfficerMoneyRow_(tx, CLAIM_TABLE_, cf, { '請求状態': '支払い済み', '更新日時': nowIso });
+    });
+    return { paymentId: paymentId, lineCount: lines.length, paidClaimCount: claimTargets.length };
+  });
+  if (outcome.alreadyApplied) return officerMoneyAnswer_(outcome);
+  clearAllDataCache_();
+  return officerMoneyAnswer_(outcome, { totalAmount: lineTotal });
 }
 
 function deletePayment_(payload) {
   var paymentId = String(payload.paymentId || '').trim();
   if (!paymentId) throw new Error('支払いIDは必須です。');
 
-  var ss     = getOrCreateDatabase_();
-  initializeSchemaIfNeeded_(ss);
-  var nowIso = new Date().toISOString();
+  var outcome = runOfficerMoneyWrite_(payload, 'deletePayment', function(tx, ss) {
+    var nowIso = new Date().toISOString();
+    assertOfficerMoneyColumns_(ss, PAYMENT_TABLE_, txHeaders_(tx, PAYMENT_TABLE_), ['支払いID', '削除フラグ', '更新日時'], PAYMENT_ANOMALY_LABEL_);
+    var payments = getRowsAsObjects_(ss, PAYMENT_TABLE_);
+    var pFound = null;
+    for (var i = 0; i < payments.length; i += 1) {
+      if (String(payments[i]['支払いID'] || '') !== paymentId) continue;
+      if (pFound) failOfficerMoneyAnomaly_(ss, '表「' + PAYMENT_TABLE_ + '」に同じ支払いIDの行が 2 行あります。', PAYMENT_ANOMALY_LABEL_);
+      pFound = { index: i, row: payments[i] };
+    }
+    if (!pFound || toBoolean_(pFound.row['削除フラグ'])) throw new Error('支払いレコードが見つかりません。');
+    txUpdateOfficerMoneyRow_(tx, PAYMENT_TABLE_, pFound, { '削除フラグ': true, '更新日時': nowIso });
 
-  var paymentSheet = ss.getSheetByName('T_支払い');
-  var pFound = findRowByColumnValue_(paymentSheet, '支払いID', paymentId);
-  if (!pFound || toBoolean_(pFound.row[pFound.columns['削除フラグ']])) throw new Error('支払いレコードが見つかりません。');
-
-  var pRow = pFound.row.slice();
-  pRow[pFound.columns['削除フラグ']] = true;
-  pRow[pFound.columns['更新日時']]   = nowIso;
-  paymentSheet.getRange(pFound.rowNumber, 1, 1, pRow.length).setValues([pRow]);
-
-  var lineSheet  = ss.getSheetByName('T_支払い明細');
-  var claimSheet = ss.getSheetByName('T_請求');
-  if (lineSheet) {
-    var lines = getRowsAsObjects_(ss, 'T_支払い明細').filter(function(r) {
-      return !toBoolean_(r['削除フラグ']) && String(r['支払いID'] || '') === paymentId;
-    });
-    lines.forEach(function(l) {
-      var lf = findRowByColumnValue_(lineSheet, '明細ID', l['明細ID']);
-      if (lf) {
-        var lr = lf.row.slice();
-        lr[lf.columns['削除フラグ']] = true;
-        lr[lf.columns['更新日時']]   = nowIso;
-        lineSheet.getRange(lf.rowNumber, 1, 1, lr.length).setValues([lr]);
-      }
-      var claimId = String(l['請求ID'] || '');
-      if (claimId && claimSheet) {
-        var cf = findRowByColumnValue_(claimSheet, '請求ID', claimId);
-        if (cf && !toBoolean_(cf.row[cf.columns['削除フラグ']])) {
-          var cr = cf.row.slice();
-          cr[cf.columns['請求状態']] = '承認済み';
-          cr[cf.columns['更新日時']] = nowIso;
-          claimSheet.getRange(cf.rowNumber, 1, 1, cr.length).setValues([cr]);
-        }
-      }
-    });
-  }
-
-  clearAllDataCache_();
-  return { deleted: true, paymentId: paymentId };
+    var claimIds = [];
+    if (ss.getSheetByName(PAYMENT_LINE_TABLE_)) {
+      getRowsAsObjects_(ss, PAYMENT_LINE_TABLE_).forEach(function(l, index) {
+        if (toBoolean_(l['削除フラグ']) || String(l['支払いID'] || '') !== paymentId) return;
+        txUpdateOfficerMoneyRow_(tx, PAYMENT_LINE_TABLE_, { index: index, row: l }, { '削除フラグ': true, '更新日時': nowIso });
+        var claimId = String(l['請求ID'] || '');
+        if (claimId && claimIds.indexOf(claimId) < 0) claimIds.push(claimId);
+      });
+    }
+    // 請求を承認済みに戻すのは、今「支払い済み」のものだけ（以前は状態を見ずに承認済みにしていた）
+    var reverted = 0;
+    if (claimIds.length && ss.getSheetByName(CLAIM_TABLE_)) {
+      var claimRows = getRowsAsObjects_(ss, CLAIM_TABLE_);
+      claimIds.forEach(function(claimId) {
+        var cf = findLiveClaimRowForPayment_(ss, claimRows, claimId);
+        if (!cf || String(cf.row['請求状態'] || '') !== '支払い済み') return;
+        txUpdateOfficerMoneyRow_(tx, CLAIM_TABLE_, cf, { '請求状態': '承認済み', '更新日時': nowIso });
+        reverted += 1;
+      });
+    }
+    return { deleted: true, paymentId: paymentId, revertedClaimCount: reverted };
+  });
+  if (!outcome.alreadyApplied) clearAllDataCache_();
+  return officerMoneyAnswer_(outcome);
 }
 
 // ============================================================
@@ -1465,54 +1423,54 @@ function updateOfficerLinkage_(payload) {
   if (!newMemberId && !newStaffId)   throw new Error('新しい会員IDまたは職員IDが必要です。');
   if (newMemberId && newStaffId)     throw new Error('会員IDと職員IDは同時に指定できません。');
 
-  var ss = getOrCreateDatabase_();
-  initializeSchemaIfNeeded_(ss);
+  // 2026-12-20（docs/340 §12）: 操作ID 必須。確かめてから、4 表の付け替えと操作記録を鍵の中・1 回の一括書き込みで
+  // （以前は表ごとにその場で書き、途中で止まると「役職は新しい人・口座は古い人」が残った）
+  var outcome = runOfficerMoneyWrite_(payload, 'updateOfficerLinkage', function(tx, ss) {
+    var allOfficerRows = getRowsAsObjects_(ss, 'T_役員');
+    var oFound = findOfficerRowForWrite_(ss, officerId, allOfficerRows);
 
-  var officerSheet = ss.getSheetByName('T_役員');
-  var oFound = findRowByColumnValue_(officerSheet, '役員ID', officerId);
-  if (!oFound || toBoolean_(oFound.row[oFound.columns['削除フラグ']])) throw new Error('役員レコードが見つかりません。');
+    // 新しい人物の存在確認
+    if (newMemberId) {
+      var memCheck = findRowByColumnValue_(ss.getSheetByName('T_会員'), '会員ID', newMemberId);
+      if (!memCheck || toBoolean_(memCheck.row[memCheck.columns['削除フラグ']])) throw new Error('指定した会員が見つかりません。');
+    } else {
+      var stfCheck = findRowByColumnValue_(ss.getSheetByName('T_事業所職員'), '職員ID', newStaffId);
+      if (!stfCheck || toBoolean_(stfCheck.row[stfCheck.columns['削除フラグ']])) throw new Error('指定した職員が見つかりません。');
+      if (String(stfCheck.row[stfCheck.columns['職員状態コード']] || '') === 'LEFT') throw new Error('退職済みの職員には紐づけ変更できません。');
+    }
 
-  // 新しい人物の存在確認
-  if (newMemberId) {
-    var memCheck = findRowByColumnValue_(ss.getSheetByName('T_会員'), '会員ID', newMemberId);
-    if (!memCheck || toBoolean_(memCheck.row[memCheck.columns['削除フラグ']])) throw new Error('指定した会員が見つかりません。');
-  } else {
-    var stfCheck = findRowByColumnValue_(ss.getSheetByName('T_事業所職員'), '職員ID', newStaffId);
-    if (!stfCheck || toBoolean_(stfCheck.row[stfCheck.columns['削除フラグ']])) throw new Error('指定した職員が見つかりません。');
-    if (String(stfCheck.row[stfCheck.columns['職員状態コード']] || '') === 'LEFT') throw new Error('退職済みの職員には紐づけ変更できません。');
-  }
+    // 2026-10-25: 紐づけ変更は「人」の付け替え。以前はこの役職の 1 行だけを変え、同じ人の他の役職は古い ID のまま、
+    // 振込口座だけ新しい ID へ移っていた（役職を 2 つ持つ人で食い違う）。役員まわり 4 表のこの人の行をまとめて付け替える。
+    var oldPerson = officerPersonRef_(oFound.row['会員ID'], oFound.row['職員ID']);
+    var newPerson = officerPersonRef_(newMemberId, newStaffId);
+    if (officerPersonKey_(oldPerson.memberId, oldPerson.staffId) === officerPersonKey_(newPerson.memberId, newPerson.staffId)) {
+      throw new Error('今と同じ人物です。');
+    }
 
-  // 2026-10-25: 紐づけ変更は「人」の付け替え。以前はこの役職の 1 行だけを変え、同じ人の他の役職は古い ID のまま、
-  // 振込口座だけ新しい ID へ移っていた（役職を 2 つ持つ人で食い違う）。役員まわり 4 表のこの人の行をまとめて付け替える。
-  var oldPerson = officerPersonRef_(oFound.row[oFound.columns['会員ID']], oFound.columns['職員ID'] != null ? oFound.row[oFound.columns['職員ID']] : '');
-  var newPerson = officerPersonRef_(newMemberId, newStaffId);
-  if (officerPersonKey_(oldPerson.memberId, oldPerson.staffId) === officerPersonKey_(newPerson.memberId, newPerson.staffId)) {
-    throw new Error('今と同じ人物です。');
-  }
+    // 書き込む前に止める: 付け替えると同じ人が同じ役職で 2 つ現職になる・口座が 2 つになる
+    var officerRows = allOfficerRows.filter(function(r) { return !toBoolean_(r['削除フラグ']); });
+    var isCurrent = function(r) { return !String(r['退任日'] || ''); };
+    var newPersonRoles = {};
+    officerRows.forEach(function(r) {
+      if (isCurrent(r) && rowBelongsToOfficerPerson_(r, newPerson.memberId, newPerson.staffId)) newPersonRoles[String(r['役職コード'] || '')] = true;
+    });
+    var clash = officerRows.filter(function(r) {
+      return isCurrent(r) && rowBelongsToOfficerPerson_(r, oldPerson.memberId, oldPerson.staffId) && newPersonRoles[String(r['役職コード'] || '')];
+    });
+    if (clash.length > 0) throw new Error('付け替え先の人物は、同じ役職にすでに就任しています。先にどちらかを退任にしてください。');
+    if (getBankAccount_(oldPerson) && getBankAccount_(newPerson)) {
+      throw new Error('付け替え先の人物にも振込口座が登録されています。先にどちらかの口座を削除してください。');
+    }
 
-  // 書き込む前に止める: 付け替えると同じ人が同じ役職で 2 つ現職になる・口座が 2 つになる
-  var officerRows = getRowsAsObjects_(ss, 'T_役員').filter(function(r) { return !toBoolean_(r['削除フラグ']); });
-  var isCurrent = function(r) { return !String(r['退任日'] || ''); };
-  var newPersonRoles = {};
-  officerRows.forEach(function(r) {
-    if (isCurrent(r) && rowBelongsToOfficerPerson_(r, newPerson.memberId, newPerson.staffId)) newPersonRoles[String(r['役職コード'] || '')] = true;
+    var nowIso = new Date().toISOString();
+    var counts = {};
+    OFFICER_PERSON_TABLES_.forEach(function(tableName) {
+      counts[tableName] = rebindPersonReferenceTable_(ss, tableName, oldPerson.memberId, oldPerson.staffId, newPerson.memberId, newPerson.staffId, nowIso, tx);
+    });
+    return { updated: true, officerId: officerId, counts: counts };
   });
-  var clash = officerRows.filter(function(r) {
-    return isCurrent(r) && rowBelongsToOfficerPerson_(r, oldPerson.memberId, oldPerson.staffId) && newPersonRoles[String(r['役職コード'] || '')];
-  });
-  if (clash.length > 0) throw new Error('付け替え先の人物は、同じ役職にすでに就任しています。先にどちらかを退任にしてください。');
-  if (getBankAccount_(oldPerson) && getBankAccount_(newPerson)) {
-    throw new Error('付け替え先の人物にも振込口座が登録されています。先にどちらかの口座を削除してください。');
-  }
-
-  var nowIso = new Date().toISOString();
-  var counts = {};
-  OFFICER_PERSON_TABLES_.forEach(function(tableName) {
-    counts[tableName] = rebindPersonReferenceTable_(ss, tableName, oldPerson.memberId, oldPerson.staffId, newPerson.memberId, newPerson.staffId, nowIso);
-  });
-
-  clearAllDataCache_();
-  return { updated: true, officerId: officerId, counts: counts };
+  if (!outcome.alreadyApplied) clearAllDataCache_();
+  return officerMoneyAnswer_(outcome);
 }
 
 /**

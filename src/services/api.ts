@@ -139,7 +139,7 @@ export interface ApiClient {
     status: 'PAID' | 'UNPAID';
     confirmedDate?: string;
     note?: string;
-  }): Promise<AnnualFeeAdminRecord>;
+  }): Promise<AnnualFeeAdminRecord & RecordedWriteOutput>;
   saveAnnualFeeRecordsBatch(records: Array<{
     id?: string;
     memberId: string;
@@ -147,7 +147,7 @@ export interface ApiClient {
     status: 'PAID' | 'UNPAID' | 'WITHDRAW';
     confirmedDate?: string;
     note?: string;
-  }>): Promise<{ savedRecords: AnnualFeeAdminRecord[]; withdrawnMemberIds: string[] }>;
+  }>): Promise<AnnualFeeBatchResult>;
   memberLogin(loginId: string, password: string): Promise<MemberLoginResult>;
   checkAdminBySession(): Promise<AdminLoginResult>;
   refreshAdminBoot(knownInitVersion: string, renderedMs?: number): Promise<AdminBootRefreshResult>;
@@ -275,19 +275,21 @@ export interface ApiClient {
   repairMemberCareManagerDuplicates(): Promise<{ repaired: number; details: { memberId: string; careManagerNumber: string }[] }>;
   // v295: 役員管理マスタ
   getOfficerMasterData(): Promise<import('../shared/types').OfficerMasterData>;
-  saveOrganization(payload: { organizationCode: string; organizationName: string; organizationType?: string; displayOrder?: number; allOfficerVisible?: boolean; enabled?: boolean }): Promise<{ organizationCode: string }>;
-  deleteOrganization(payload: { organizationCode: string }): Promise<{ deleted: boolean; organizationCode: string }>;
-  saveOfficerRole(payload: { roleCode: string; roleName: string; organizationCode: string; isChairman?: boolean; displayOrder?: number; enabled?: boolean }): Promise<{ roleCode: string }>;
-  deleteOfficerRole(payload: { roleCode: string }): Promise<{ deleted: boolean; roleCode: string }>;
-  savePaymentType(payload: { typeCode: string; typeName: string; scope?: string; displayOrder?: number; enabled?: boolean }): Promise<{ typeCode: string }>;
-  deletePaymentType(payload: { typeCode: string }): Promise<{ deleted: boolean; typeCode: string }>;
-  saveWorkCategory(payload: { categoryCode: string; categoryName: string; organizationCode: string; unitPrice: number; displayOrder?: number; enabled?: boolean }): Promise<{ categoryCode: string }>;
-  deleteWorkCategory(payload: { categoryCode: string }): Promise<{ deleted: boolean; categoryCode: string }>;
+  // 2026-12-20 docs/340 §12・データ・IF §15.9: マスタの保存は操作ID の対象外（1 行の上書き・created は行を足したか）。削除は操作ID をつけて送る
+  saveOrganization(payload: { organizationCode: string; organizationName: string; organizationType?: string; displayOrder?: number; allOfficerVisible?: boolean; enabled?: boolean }): Promise<{ organizationCode: string; created?: boolean }>;
+  deleteOrganization(payload: { organizationCode: string }): Promise<{ deleted: boolean; organizationCode: string } & RecordedWriteOutput>;
+  saveOfficerRole(payload: { roleCode: string; roleName: string; organizationCode: string; isChairman?: boolean; displayOrder?: number; enabled?: boolean }): Promise<{ roleCode: string; created?: boolean }>;
+  deleteOfficerRole(payload: { roleCode: string }): Promise<{ deleted: boolean; roleCode: string } & RecordedWriteOutput>;
+  savePaymentType(payload: { typeCode: string; typeName: string; scope?: string; displayOrder?: number; enabled?: boolean }): Promise<{ typeCode: string; created?: boolean }>;
+  deletePaymentType(payload: { typeCode: string }): Promise<{ deleted: boolean; typeCode: string } & RecordedWriteOutput>;
+  saveWorkCategory(payload: { categoryCode: string; categoryName: string; organizationCode: string; unitPrice: number; displayOrder?: number; enabled?: boolean }): Promise<{ categoryCode: string; created?: boolean }>;
+  deleteWorkCategory(payload: { categoryCode: string }): Promise<{ deleted: boolean; categoryCode: string } & RecordedWriteOutput>;
   // v295: 役員割当て管理
   getOfficerManagementData(): Promise<import('../shared/types').OfficerManagementData>;
-  assignOfficer(payload: { memberId?: string; staffId?: string; roleCode: string; appointedDate?: string; note?: string }): Promise<{ officerId: string }>;
-  resignOfficer(payload: { officerId: string; resignationDate?: string }): Promise<{ resigned: boolean; officerId: string }>;
-  updateOfficerLinkage(payload: { officerId: string; newMemberId?: string; newStaffId?: string }): Promise<{ updated: boolean; officerId: string }>;
+  // 2026-12-20 docs/340 §12: 割当て・退任・紐づけ変更は操作ID をつけて送る。役員情報の編集は対象外（1 行の上書き）
+  assignOfficer(payload: { memberId?: string; staffId?: string; roleCode: string; appointedDate?: string; note?: string }): Promise<{ officerId: string } & RecordedWriteOutput>;
+  resignOfficer(payload: { officerId: string; resignationDate?: string }): Promise<{ resigned: boolean; officerId: string; resignationDate?: string } & RecordedWriteOutput>;
+  updateOfficerLinkage(payload: { officerId: string; newMemberId?: string; newStaffId?: string }): Promise<{ updated: boolean; officerId: string; counts?: Record<string, number> } & RecordedWriteOutput>;
   updateOfficerRecord(payload: { officerId: string; roleCode?: string; appointedDate?: string; resignationDate?: string; note?: string }): Promise<{ updated: boolean; officerId: string }>;
   // v295: 振込口座管理（管理者用）
   getAdminBankAccount(payload: { memberId?: string; staffId?: string }): Promise<import('../shared/types').BankAccount | null>;
@@ -296,8 +298,9 @@ export interface ApiClient {
   deleteAdminBankAccount(payload: { memberId?: string; staffId?: string } & RecordedWriteInput): Promise<{ deleted: boolean; accountId?: string } & RecordedWriteOutput>;
   // v295: 支払い履歴管理
   getPaymentHistory(payload?: { memberId?: string; staffId?: string }): Promise<import('../shared/types').PaymentRecord[]>;
-  savePayment(payload: import('../shared/types').SavePaymentPayload): Promise<{ paymentId: string; totalAmount: number }>;
-  deletePayment(payload: { paymentId: string }): Promise<{ deleted: boolean; paymentId: string }>;
+  // 2026-12-20 docs/340 §12: 支払いの登録・削除は操作ID をつけて送る。照会で戻った登録の結果には合計金額（totalAmount）が無い
+  savePayment(payload: import('../shared/types').SavePaymentPayload): Promise<{ paymentId: string; totalAmount?: number; lineCount?: number; paidClaimCount?: number } & RecordedWriteOutput>;
+  deletePayment(payload: { paymentId: string }): Promise<{ deleted: boolean; paymentId: string; revertedClaimCount?: number } & RecordedWriteOutput>;
   // v295: 会員自己サービス（役員のみ）— sessionToken は API クライアントが自動付与
   getMyOfficerStatus(): Promise<import('../shared/types').MemberOfficerStatus>;
   saveMyBankAccount(payload: Omit<import('../shared/types').SaveBankAccountPayload, 'memberId'> & RecordedWriteInput): Promise<BankAccountWriteResult>;
@@ -359,6 +362,14 @@ export interface RecordedWriteOutput {
   operationId?: string;
   alreadyApplied?: boolean;
   recovered?: boolean;
+}
+// 年会費の一括保存の結果（docs/340 §12・データ・IF §15.9）。savedRecords は新しく書いたときだけ（照会で戻った・2 回目は件数だけ）
+export interface AnnualFeeBatchResult extends RecordedWriteOutput {
+  savedCount: number;
+  withdrawnCount: number;
+  withdrawnMemberIds: string[];
+  savedRecords?: AnnualFeeAdminRecord[];
+  auditLogFailed?: boolean;
 }
 export type BankAccountWriteResult = { accountId: string; created?: boolean } & RecordedWriteOutput;
 // 添付のアップロードの結果。照会で戻ったとき（recovered）は記録にファイル名・URL が無いので、名前は選んだファイル、URL は空
@@ -511,6 +522,8 @@ class GasApiClient implements ApiClient {
   private readonly memberApplicationOps = createOperationIdKeeper();
   private readonly withdrawSelfOps = createOperationIdKeeper();
   private readonly updateMemberSelfOps = createOperationIdKeeper();
+  // 2026-12-20（docs/340 §12・データ・IF §15.9）: 管理の年会費・支払い・役員・マスタの削除の操作ID（action ごと・内容ごと）
+  private readonly contentKeyedOps = new Map<string, ReturnType<typeof createOperationIdKeeper>>();
 
   setMemberSessionToken(token: string | null): void {
     this.memberSessionToken = token;
@@ -765,8 +778,8 @@ class GasApiClient implements ApiClient {
     status: 'PAID' | 'UNPAID';
     confirmedDate?: string;
     note?: string;
-  }): Promise<AnnualFeeAdminRecord> {
-    return this.callAction('saveAnnualFeeRecord', record);
+  }): Promise<AnnualFeeAdminRecord & RecordedWriteOutput> {
+    return this.submitContentKeyedWrite('saveAnnualFeeRecord', record);
   }
 
   async saveAnnualFeeRecordsBatch(records: Array<{
@@ -776,8 +789,8 @@ class GasApiClient implements ApiClient {
     status: 'PAID' | 'UNPAID' | 'WITHDRAW';
     confirmedDate?: string;
     note?: string;
-  }>): Promise<{ savedRecords: AnnualFeeAdminRecord[]; withdrawnMemberIds: string[] }> {
-    return this.callAction('saveAnnualFeeRecordsBatch', { records });
+  }>): Promise<AnnualFeeBatchResult> {
+    return this.submitContentKeyedWrite('saveAnnualFeeRecordsBatch', { records });
   }
 
   async memberLogin(loginId: string, password: string): Promise<MemberLoginResult> {
@@ -1031,6 +1044,19 @@ class GasApiClient implements ApiClient {
       lookup: (operationId) => this.callAction<OperationLookup<R>>('getOperationResult', { operationId, ...session }),
     });
   }
+  // 同じ内容の送り直しには同じ操作ID を使い、受け付けられたら次は新しくする（action ごと・createOperationIdKeeper）。
+  // サーバーが断った（データは変わっていない）ときは捨てない（直さずに押し直しても同じ操作ID で、また断られるだけ）
+  private async submitContentKeyedWrite<P extends object, R extends object>(action: string, payload: P): Promise<R & RecordedWriteOutput> {
+    let keeper = this.contentKeyedOps.get(action);
+    if (!keeper) {
+      keeper = createOperationIdKeeper();
+      this.contentKeyedOps.set(action, keeper);
+    }
+    const operationId = keeper.idFor(JSON.stringify(payload));
+    const result = await this.submitRecordedWrite<P & { operationId: string }, R>(action, { ...payload, operationId }, false);
+    keeper.reset();
+    return result;
+  }
   addRosterEntry(payload: { trainingId: string; memberId?: string; staffId?: string; memo?: string }) {
     return this.submitRosterWrite<typeof payload, { ok: boolean; applyId?: string; error?: string; capacityExceeded?: boolean; capacity?: number; applicants?: number }>('addRosterEntry', payload);
   }
@@ -1271,36 +1297,36 @@ class GasApiClient implements ApiClient {
     return this.callAction('getOfficerMasterData', this.memberSessionPayload());
   }
 
-  async saveOrganization(payload: { organizationCode: string; organizationName: string; organizationType?: string; displayOrder?: number; allOfficerVisible?: boolean; enabled?: boolean }): Promise<{ organizationCode: string }> {
+  async saveOrganization(payload: { organizationCode: string; organizationName: string; organizationType?: string; displayOrder?: number; allOfficerVisible?: boolean; enabled?: boolean }): Promise<{ organizationCode: string; created?: boolean }> {
     return this.callAction('saveOrganization', payload);
   }
 
-  async deleteOrganization(payload: { organizationCode: string }): Promise<{ deleted: boolean; organizationCode: string }> {
-    return this.callAction('deleteOrganization', payload);
+  async deleteOrganization(payload: { organizationCode: string }): Promise<{ deleted: boolean; organizationCode: string } & RecordedWriteOutput> {
+    return this.submitContentKeyedWrite('deleteOrganization', payload);
   }
 
-  async saveOfficerRole(payload: { roleCode: string; roleName: string; organizationCode: string; isChairman?: boolean; displayOrder?: number; enabled?: boolean }): Promise<{ roleCode: string }> {
+  async saveOfficerRole(payload: { roleCode: string; roleName: string; organizationCode: string; isChairman?: boolean; displayOrder?: number; enabled?: boolean }): Promise<{ roleCode: string; created?: boolean }> {
     return this.callAction('saveOfficerRole', payload);
   }
 
-  async deleteOfficerRole(payload: { roleCode: string }): Promise<{ deleted: boolean; roleCode: string }> {
-    return this.callAction('deleteOfficerRole', payload);
+  async deleteOfficerRole(payload: { roleCode: string }): Promise<{ deleted: boolean; roleCode: string } & RecordedWriteOutput> {
+    return this.submitContentKeyedWrite('deleteOfficerRole', payload);
   }
 
-  async savePaymentType(payload: { typeCode: string; typeName: string; scope?: string; displayOrder?: number; enabled?: boolean }): Promise<{ typeCode: string }> {
+  async savePaymentType(payload: { typeCode: string; typeName: string; scope?: string; displayOrder?: number; enabled?: boolean }): Promise<{ typeCode: string; created?: boolean }> {
     return this.callAction('savePaymentType', payload);
   }
 
-  async deletePaymentType(payload: { typeCode: string }): Promise<{ deleted: boolean; typeCode: string }> {
-    return this.callAction('deletePaymentType', payload);
+  async deletePaymentType(payload: { typeCode: string }): Promise<{ deleted: boolean; typeCode: string } & RecordedWriteOutput> {
+    return this.submitContentKeyedWrite('deletePaymentType', payload);
   }
 
-  async saveWorkCategory(payload: { categoryCode: string; categoryName: string; organizationCode: string; unitPrice: number; displayOrder?: number; enabled?: boolean }): Promise<{ categoryCode: string }> {
+  async saveWorkCategory(payload: { categoryCode: string; categoryName: string; organizationCode: string; unitPrice: number; displayOrder?: number; enabled?: boolean }): Promise<{ categoryCode: string; created?: boolean }> {
     return this.callAction('saveWorkCategory', payload);
   }
 
-  async deleteWorkCategory(payload: { categoryCode: string }): Promise<{ deleted: boolean; categoryCode: string }> {
-    return this.callAction('deleteWorkCategory', payload);
+  async deleteWorkCategory(payload: { categoryCode: string }): Promise<{ deleted: boolean; categoryCode: string } & RecordedWriteOutput> {
+    return this.submitContentKeyedWrite('deleteWorkCategory', payload);
   }
 
   // ---- v295: 役員割当て管理 ----
@@ -1309,16 +1335,16 @@ class GasApiClient implements ApiClient {
     return this.callAction('getOfficerManagementData', {});
   }
 
-  async updateOfficerLinkage(payload: { officerId: string; newMemberId?: string; newStaffId?: string }): Promise<{ updated: boolean; officerId: string }> {
-    return this.callAction('updateOfficerLinkage', payload);
+  async updateOfficerLinkage(payload: { officerId: string; newMemberId?: string; newStaffId?: string }): Promise<{ updated: boolean; officerId: string; counts?: Record<string, number> } & RecordedWriteOutput> {
+    return this.submitContentKeyedWrite('updateOfficerLinkage', payload);
   }
 
-  async assignOfficer(payload: { memberId?: string; staffId?: string; roleCode: string; appointedDate?: string; note?: string }): Promise<{ officerId: string }> {
-    return this.callAction('assignOfficer', payload);
+  async assignOfficer(payload: { memberId?: string; staffId?: string; roleCode: string; appointedDate?: string; note?: string }): Promise<{ officerId: string } & RecordedWriteOutput> {
+    return this.submitContentKeyedWrite('assignOfficer', payload);
   }
 
-  async resignOfficer(payload: { officerId: string; resignationDate?: string }): Promise<{ resigned: boolean; officerId: string }> {
-    return this.callAction('resignOfficer', payload);
+  async resignOfficer(payload: { officerId: string; resignationDate?: string }): Promise<{ resigned: boolean; officerId: string; resignationDate?: string } & RecordedWriteOutput> {
+    return this.submitContentKeyedWrite('resignOfficer', payload);
   }
 
   async updateOfficerRecord(payload: { officerId: string; roleCode?: string; appointedDate?: string; resignationDate?: string; note?: string }): Promise<{ updated: boolean; officerId: string }> {
@@ -1354,12 +1380,12 @@ class GasApiClient implements ApiClient {
     });
   }
 
-  async savePayment(payload: import('../shared/types').SavePaymentPayload): Promise<{ paymentId: string; totalAmount: number }> {
-    return this.callAction('savePayment', payload);
+  async savePayment(payload: import('../shared/types').SavePaymentPayload): Promise<{ paymentId: string; totalAmount?: number; lineCount?: number; paidClaimCount?: number } & RecordedWriteOutput> {
+    return this.submitContentKeyedWrite('savePayment', payload);
   }
 
-  async deletePayment(payload: { paymentId: string }): Promise<{ deleted: boolean; paymentId: string }> {
-    return this.callAction('deletePayment', payload);
+  async deletePayment(payload: { paymentId: string }): Promise<{ deleted: boolean; paymentId: string; revertedClaimCount?: number } & RecordedWriteOutput> {
+    return this.submitContentKeyedWrite('deletePayment', payload);
   }
 
   // ---- v295: 会員自己サービス（役員のみ）----

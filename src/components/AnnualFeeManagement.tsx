@@ -14,6 +14,7 @@ import {
 import { matchesSearchQuery } from '../utils/search';
 import SharedMemoPanel from './SharedMemoPanel';
 import CopyButton from './CopyButton';
+import { useSubmitGuard } from '../shared/useSubmitGuard';
 
 interface Props {
   onChanged?: () => Promise<void> | void;
@@ -249,7 +250,8 @@ const AnnualFeeManagement: React.FC<Props> = ({ onChanged, onDirtyChange, onOpen
   const uid = React.useId();
   const [data, setData] = useState<AnnualFeeAdminData>(createEmptyData);
   const [loading, setLoading] = useState(true);
-  const [batchSaving, setBatchSaving] = useState(false);
+  // 2026-12-20 docs/340 §12（TRD §3.3 W4）: 送信中の二重押しは同期的な印で止める。batchSaving は表示（ボタン・入力欄・年度の切り替えを止める）だけ
+  const { busy: batchSaving, run: runBatchSave } = useSubmitGuard();
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
   const [selectedYear, setSelectedYear] = useState<number>(CURRENT_YEAR);
@@ -554,43 +556,47 @@ const AnnualFeeManagement: React.FC<Props> = ({ onChanged, onDirtyChange, onOpen
       if (!confirmed) return;
     }
 
-    setBatchSaving(true);
-    setError(null);
-    setSuccess(null);
-    try {
-      const result = await api.saveAnnualFeeRecordsBatch(validPayloads);
-      await load(selectedYear);
-      if (onChanged) {
-        void Promise.resolve(onChanged()).catch((refreshError) => {
-          console.error('Failed to refresh dashboard data after annual fee batch save:', refreshError);
-        });
+    await runBatchSave(async () => {
+      setError(null);
+      setSuccess(null);
+      try {
+        const result = await api.saveAnnualFeeRecordsBatch(validPayloads);
+        await load(selectedYear);
+        if (onChanged) {
+          void Promise.resolve(onChanged()).catch((refreshError) => {
+            console.error('Failed to refresh dashboard data after annual fee batch save:', refreshError);
+          });
+        }
+        // 照会で戻った結果・2 回目の送信の結果には savedRecords が無いので、件数（savedCount）を使う
+        const withdrawCount = result.withdrawnCount ?? result.withdrawnMemberIds.length;
+        const savedCount = result.savedCount ?? result.savedRecords?.length ?? 0;
+        if (invalidKeys.size > 0) {
+          setSuccess(
+            withdrawCount > 0
+              ? `${savedCount}件を保存し、${withdrawCount}件を前年度末退会として処理しました。`
+              : `${savedCount}件を保存しました。`,
+          );
+          setError(`${invalidKeys.size}件は入力エラーのため未保存です。`);
+          setFailedKeys(invalidKeys);
+        } else {
+          setSuccess(
+            withdrawCount > 0
+              ? `${savedCount}件を保存し、${withdrawCount}件を前年度末退会として処理しました。`
+              : `${savedCount}件の変更を保存しました。`,
+          );
+          setFailedKeys(null);
+        }
+        if (result.auditLogFailed) {
+          setError('保存は完了しましたが、退会の監査ログを書けませんでした（事務局に通知済みです）。');
+        }
+      } catch (e) {
+        setError(e instanceof Error ? e.message : '変更の保存に失敗しました。');
       }
-      const withdrawCount = result.withdrawnMemberIds.length;
-      const savedCount = result.savedRecords.length;
-      if (invalidKeys.size > 0) {
-        setSuccess(
-          withdrawCount > 0
-            ? `${savedCount}件を保存し、${withdrawCount}件を前年度末退会として処理しました。`
-            : `${savedCount}件を保存しました。`,
-        );
-        setError(`${invalidKeys.size}件は入力エラーのため未保存です。`);
-        setFailedKeys(invalidKeys);
-      } else {
-        setSuccess(
-          withdrawCount > 0
-            ? `${savedCount}件を保存し、${withdrawCount}件を前年度末退会として処理しました。`
-            : `${savedCount}件の変更を保存しました。`,
-        );
-        setFailedKeys(null);
-      }
-    } catch (e) {
-      setError(e instanceof Error ? e.message : '変更の保存に失敗しました。');
-    } finally {
-      setBatchSaving(false);
-    }
+    });
   };
 
   const requestYearChange = (nextYear: number) => {
+    if (batchSaving) return; // 保存中は年度を切り替えない
     if (nextYear === selectedYear) return;
     if (hasUnsavedChanges) {
       setPendingYearChange(nextYear);

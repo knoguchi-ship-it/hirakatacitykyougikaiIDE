@@ -122,33 +122,8 @@ test('口座: サーバも画面と同じ形（金融機関 4 桁・支店 3 桁
 });
 
 // ── 3. 支払い: 職員の役員を受取人にできる ──────────────────────────────────
-test('支払い: 事業所職員の役員を受取人にでき、本人の口座を写す', () => {
-  const db = fakeDb({
-    T_事業所職員: [['職員ID', '会員ID', '姓', '名', '削除フラグ'], ['S1', 'B1', '★職員', '花子', false]],
-    T_会員: [['会員ID', '姓', '名', '削除フラグ'], ['B1', '', '', false], ['M1', '★個人', '太郎', false]],
-    T_振込口座: [BANK_H, bank('A1', 'B1', '', '1111111'), bank('A2', '', 'S1', '2222222')],
-    T_支払い: [PAY_H],
-    T_支払い明細: [LINE_H],
-    T_請求: [CLAIM_H],
-  });
-  const g = load(admin, [...HELPERS, 'getSheetHeaderIndex_', 'getBankAccount_', 'savePayment_'])(db);
-  g.savePayment_({ staffId: 'S1', paymentDate: '2026-10-25', paymentMethod: '振込', totalAmount: 1000, lines: [{ amount: 1000, typeCode: 'TRANSPORT' }] });
-  const [p] = rowsOf(db, 'T_支払い');
-  assert.equal(p['職員ID'], 'S1');
-  assert.equal(p['会員ID'], '', '受取人は役員本人（事業所の会員ID ではない）');
-  assert.equal(JSON.parse(String(p['振込先口座JSON']))['口座番号'], '2222222', '本人の口座を写す（事業所の口座ではない）');
-  assert.throws(() => g.savePayment_({ totalAmount: 0, lines: [{ amount: 0 }] }), /受取人/);
-});
-
-test('支払い: 職員ID の列が無い古い表には職員の支払いを書かない（受取人が黙って落ちるのを防ぐ）', () => {
-  const db = fakeDb({
-    T_事業所職員: [['職員ID', '会員ID', '削除フラグ'], ['S1', 'B1', false]],
-    T_支払い: [PAY_H.slice(0, -1)],
-  });
-  const g = load(admin, [...HELPERS, 'getSheetHeaderIndex_', 'getBankAccount_', 'savePayment_'])(db);
-  assert.throws(() => g.savePayment_({ staffId: 'S1', totalAmount: 1, lines: [{ amount: 1 }] }), /職員ID」の列がありません/);
-  assert.equal(rowsOf(db, 'T_支払い').length, 0);
-});
+// 2026-12-20: 支払いの登録は操作ID つきの 1 回の一括書き込みになった（docs/340 §12）。職員の役員を受取人にして本人の口座を写すこと・
+// 職員ID の列が無い古い表に書かないことは、test:fee-officers-write が実関数で確かめる（ここから移した）
 
 test('支払い履歴: 人物で絞り込み、職員の役員は氏名（事業所名）で出す', () => {
   const db = fakeDb({
@@ -166,19 +141,8 @@ test('支払い履歴: 人物で絞り込み、職員の役員は氏名（事業
 });
 
 // ── 4. 紐づけ変更は人単位 ────────────────────────────────────────────────
-function linkageDb() {
-  return fakeDb({
-    T_役員: [OFFICER_H,
-      officer('O1', '', 'S1', 'DIRECTOR'), officer('O2', '', 'S1', 'PR_MEMBER'), officer('O3', 'M5', '', 'AUDITOR')],
-    T_振込口座: [BANK_H, bank('A1', '', 'S1', '1111111'), bank('A5', 'M5', '', '5555555')],
-    T_請求: [CLAIM_H, ['C1', '', 'S1', '承認済み', false, '', ''], ['C5', 'M5', '', '申請中', false, '', '']],
-    T_支払い: [PAY_H, ['P1', '', '', '', 0, '', '', '', false, '', '', 'S1']],
-    T_会員: [['会員ID', '削除フラグ'], ['M9', false], ['M5', false]],
-    T_事業所職員: [['職員ID', '職員状態コード', '削除フラグ'], ['S1', 'ENROLLED', false], ['S7', 'ENROLLED', false]],
-  });
-}
-const loadLinkage = load(admin, [...HELPERS, 'getBankAccount_', 'rebindPersonReferenceTable_', 'updateOfficerLinkage_'],
-  `var OFFICER_PERSON_TABLES_ = ${block(source, 'var OFFICER_PERSON_TABLES_ = ').replace('var OFFICER_PERSON_TABLES_ = ', '')};\n`);
+// 2026-12-20: 紐づけ変更は操作ID つきの 1 回の一括書き込みになった（docs/340 §12）。人単位で 4 表を付け替えること・
+// 書く前に止める確かめは、test:fee-officers-write が実関数で確かめる（ここから移した）。付け替えの部品はここで見る
 
 test('事業所職員の移行は本人の参照だけを付け替え、事業所や同僚の参照に触れない', () => {
   const db = fakeDb({ T_役員: [OFFICER_H,
@@ -537,35 +501,6 @@ test('I2: 同じセルに異なる値を書く計画は、書く前に止まる'
   assert.equal(tx.updates.length, 1);
   assert.throws(() => g.txUpdateRow_(tx, 'T_会員', 2, ['M1', 'ACTIVE'], ['M1', 'WITHDRAWN']), /同じセルに異なる値/);
   assert.equal(db.batchCalls, 0);
-});
-
-test('紐づけ変更: その人のすべての役職と口座・請求・支払いをまとめて付け替え、他の人には触れない', () => {
-  const db = linkageDb();
-  const g = loadLinkage(db);
-  const res = g.updateOfficerLinkage_({ officerId: 'O1', newMemberId: 'M9' });
-  assert.deepEqual(res.counts, { T_役員: 2, T_振込口座: 1, T_請求: 1, T_支払い: 1 });
-  const key = (r: any) => officerPersonKey(r['会員ID'] as string, r['職員ID'] as string);
-  assert.deepEqual(rowsOf(db, 'T_役員').map(key), ['member:M9', 'member:M9', 'member:M5'], '役職を 2 つ持つ人の両方が移る');
-  assert.deepEqual(rowsOf(db, 'T_振込口座').map(key), ['member:M9', 'member:M5']);
-  assert.deepEqual(rowsOf(db, 'T_請求').map(key), ['member:M9', 'member:M5']);
-  assert.deepEqual(rowsOf(db, 'T_支払い').map(key), ['member:M9']);
-});
-
-test('紐づけ変更: 同じ役職が 2 つ現職になる・口座が 2 つになるときは、書き込む前に止める', () => {
-  const clashDb = linkageDb();
-  clashDb.sheets['T_役員'].values.push(officer('O8', 'M9', '', 'DIRECTOR'));
-  const before = JSON.stringify(clashDb.sheets);
-  assert.throws(() => loadLinkage(clashDb).updateOfficerLinkage_({ officerId: 'O1', newMemberId: 'M9' }), /同じ役職にすでに就任/);
-  assert.equal(JSON.stringify(clashDb.sheets), before, '何も書いていない');
-
-  const bankDb = linkageDb();
-  const beforeBank = JSON.stringify(bankDb.sheets);
-  assert.throws(() => loadLinkage(bankDb).updateOfficerLinkage_({ officerId: 'O1', newMemberId: 'M5' }), /同じ役職|振込口座/);
-  assert.equal(JSON.stringify(bankDb.sheets), beforeBank);
-  bankDb.sheets['T_役員'].values = bankDb.sheets['T_役員'].values.filter((r: unknown[]) => r[0] !== 'O3');
-  assert.throws(() => loadLinkage(bankDb).updateOfficerLinkage_({ officerId: 'O1', newMemberId: 'M5' }), /振込口座が登録されています/);
-
-  assert.throws(() => loadLinkage(linkageDb()).updateOfficerLinkage_({ officerId: 'O1', newStaffId: 'S1' }), /今と同じ人物/);
 });
 
 // ── 5. 会員の削除・人物の統合も支払いを職員で探す ───────────────────────────

@@ -534,3 +534,30 @@ Webhook URL は **この表・DB・API 応答・ログの対象外**であり、
 - 添付のアップロード: ファイルは確認がすべて済んでから**非公開で**作り、請求の行の添付の列（請求の保存前は操作記録だけ）を 1 回で書き、鍵を手放して書けた後に「リンクを知っている全員が見られる」にする。書く前に止まった・一括書き込みが拒否されたときはファイルをゴミ箱へ移す。結果が不明なときはファイルを消さず、操作ID とファイルID だけを要確認通知で知らせる。同じ操作ID の 2 回目は新しく作らず、記録したファイルを返して公開の設定を確かめ直す
 - 添付の削除: この請求の添付一覧にあるファイルだけを対象にし（今どおり）、行から外して書けた後・鍵の外でゴミ箱へ移す（以前は書く前に移していた）
 - 画面は通信が失敗したときだけ `getOperationResult` で照会する（会員は同じ会員のセッションで）。アップロードを照会で戻したときは記録にファイル名・URL が無いので、選んだファイルの名前で表示し、リンクは一覧を読み直すまで開けない
+
+### 15.9 適用済みの action（年会費・支払い・役員・組織・2026-12-20・`docs/340` §12）
+
+境界はすべて admin。操作ID を当てたものは **`operationId` 必須**で、応答 `data` は結果の要約に `operationId`・`alreadyApplied` を足したもの。同じ操作ID の 2 回目（`alreadyApplied: true`）は書かず、キャッシュの消去・監査ログもしない。
+
+| action | `operationId` | 結果の要約（`結果JSON`） | 応答 `data` に足すもの |
+|---|---|---|---|
+| `saveAnnualFeeRecord` | **必須** | `{ id, memberId, year, status, confirmedDate, amount, created }`（**備考を入れない**） | 新しく書いたときは今までと同じ年会費の行（`displayName`・`note`・`updatedAt` など）。2 回目・照会は要約だけ（画面は備考を送った値で補う） |
+| `saveAnnualFeeRecordsBatch` | **必須** | `{ savedCount, withdrawnCount, withdrawnMemberIds }`（会員ID と件数だけ） | 新しく書いたときは `savedRecords`（今までと同じ行の配列）。退会の監査ログを書けなかったら `auditLogFailed: true` |
+| `savePayment` | **必須** | `{ paymentId, lineCount, paidClaimCount }`（**金額・口座・摘要を入れない**） | 新しく書いたときは `totalAmount` |
+| `deletePayment` | **必須** | `{ deleted: true, paymentId, revertedClaimCount }` | — |
+| `assignOfficer` | **必須** | `{ officerId }` | — |
+| `resignOfficer` | **必須** | `{ resigned: true, officerId, resignationDate }` | — |
+| `updateOfficerLinkage` | **必須** | `{ updated: true, officerId, counts }`（`counts` は表ごとの付け替えた行の数） | — |
+| `deleteOrganization`・`deleteOfficerRole`・`deletePaymentType`・`deleteWorkCategory` | **必須** | `{ deleted: true, organizationCode }`・`{ deleted: true, roleCode }`・`{ deleted: true, typeCode }`・`{ deleted: true, categoryCode }` | — |
+| `updateOfficerRecord` | 使わない（編集フォームの値で 1 行を上書き・§15.1 の対象外） | 記録しない | 今どおり `{ updated, officerId }` |
+| `saveOrganization`・`saveOfficerRole`・`savePaymentType`・`saveWorkCategory` | 使わない（マスタの保存・コードで探して無ければ足し、あれば上書き。鍵の中なので 2 回届いても行は 1 つ・§15.1 の対象外） | 記録しない | 今どおり `{ organizationCode }` などに `created` を足す |
+
+- 年会費の 1 件: 年会費の行（`T_年会費納入履歴`。無ければ追加・あれば差分セル）・更新履歴の行（`T_年会費更新履歴`・操作種別 `CREATE`／`UPDATE`）・操作記録を 1 回の一括書き込みで書く
+- 年会費の一括: 全件を確かめてから、年会費の行・更新履歴（退会は操作種別 `WITHDRAW`）・前年度末退会の会員の行（`updateMember_` に計画を渡す。会員状態 `WITHDRAWN`・退会日は前年度末・退会処理日は今日）・その会員の認証アカウントの有効フラグ（`false`）・操作記録を 1 回で書く。1 件でも確かめに通らない（会員が無い・対象年度の年会費の対象外・同じ会員と年度が 2 回・同じ会員の退会が 2 回）ときは何も書かない。退会の監査ログは書けた後に書き、書けなければ Chat の要確認（`ANOMALY`）で知らせる（保存は取り消さない・TRD §3.3）
+- 支払いの登録: 支払いの行（`T_支払い`）・明細の行（`T_支払い明細`）・明細の請求の状態（`T_請求` の `請求状態` を `支払い済み`）・操作記録を 1 回で書く。明細の請求は、1 行だけあり・削除されておらず・`承認済み` で・受取人と同じ役員のものでなければ何も書かずに断る。同じ請求が 2 明細に入っていても断る。合計金額と明細の合計が違えば断る（今どおり）
+- 支払いの削除: 支払いの行と、その明細の行の削除フラグ・更新日時、明細の請求のうち今 `支払い済み` のものを `承認済み` に戻す差分セル、操作記録を 1 回で書く
+- 役員の退任: 退任済みの行は「この役員はすでに退任しています」で断る。退任日を省いたら今日（日本時間）
+- 紐づけの変更: 役員まわり 4 表（`T_役員`・`T_振込口座`・`T_請求`・`T_支払い`）のその人の行の会員ID・職員ID・更新日時を、操作記録と 1 回で書く
+- マスタ（`M_組織マスタ`・`M_役職マスタ`・`M_支払い種別マスタ`・`M_業務分類`）: 保存は削除済みのコードを「このコードは削除済みのため使えません。別のコードを指定してください。」で断る。削除は削除済み・無いものを「削除対象の…が見つかりません」で断る。使われていないかの確認は今どおり
+- 書く列が表に無い・同じ ID（同じ会員と年度・同じ支払いID・同じ請求ID・同じ役員ID・同じコード）の行が 2 行あるときは、1 セルも書かずに止め、要確認通知（`ANOMALY`）に出す
+- 画面は通信が失敗したときだけ `getOperationResult` で照会する。操作ID は `api.ts` が内容ごとに持つ（同じ内容の送り直しは同じ操作ID・受け付けられたら新しく）
