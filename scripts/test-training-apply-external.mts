@@ -414,6 +414,20 @@ test('名簿の会員追加: 1 回の一括書き込み。重複は { error: alr
     (e: any) => e.rosterRefusal.error === 'training not found');
 });
 
+test('名簿の職員追加（職員IDだけ）: 事業所の会員ID を補い、会員の申込と同じ形で書く（2026-12-20 ステージングで名簿から消える不具合）', () => {
+  const db = newDb();
+  const gas = load(db);
+  const add = rosterWrite(gas, db, 'planRosterMemberAdd_', { trainingId: 'T1', memberId: '', staffId: 'S1' });
+  assert.equal(add.result.ok, true);
+  const row = applyRows(db).find((r: any) => r['申込ID'] === add.result.applyId);
+  assert.deepEqual([row['会員ID'], row['職員ID'], row['申込者区分コード'], row['申込者ID']], ['M2', 'S1', 'MEMBER', 'M2'],
+    '申込者ID に職員ID を入れると、名簿の整合の検査（会員ID参照不正）で行が見えなくなる');
+  assert.throws(() => rosterWrite(gas, db, 'planRosterMemberAdd_', { trainingId: 'T1', memberId: '', staffId: 'S1' }),
+    (e: any) => e.rosterRefusal.error === 'already_applied', '同じ職員の 2 件目は断る');
+  assert.throws(() => rosterWrite(gas, db, 'planRosterMemberAdd_', { trainingId: 'T1', memberId: '', staffId: 'NOPE' }),
+    (e: any) => e.rosterRefusal.error === 'staff not found', '見つからない職員は書かずに断る');
+});
+
 test('名簿のゲスト追加: 同じメールの人を再利用し、同じ研修の 2 件目は断る。メールが空なら新しい人', () => {
   const db = newDb({ externals: [['EXT-OLD', '★登録 済子', '', 'guest@example.test', '', '', '', '', '', false]] });
   const gas = load(db);

@@ -1,4 +1,4 @@
-// BUILD_INPUT_SHA256: 8ef7775f8aecee465884cc6f23262e1f3f2b2d7fe3eeb42e3931b3d3977d7c0d
+// BUILD_INPUT_SHA256: 08949041e1040827d06a81deb5448557822c83ae9545a2f24733382e0f0090cf
 // gas-src/00_core_env.gs — 環境（本番かどうか）・DB の ID・設定のキー。
 // build はこのフォルダの .gs を名前順につなげてから 3 つの split を作る（scripts/lib/gas-source.mjs）。
 
@@ -15274,10 +15274,23 @@ function addRosterEntry_(payload) {
 function planRosterMemberAdd_(tx, snap, input, nowIso) {
   var found = findTrainingInSnap_(snap, input.trainingId);
   if (!found) throw rosterRefusal_({ error: 'training not found' });
+  // 2026-12-20: 職員ID だけで来たら、その職員の事業所の会員ID を補う（会員の申込と同じ形・申込者ID は会員ID）。
+  // 以前は申込者ID に職員ID を入れ、名簿の整合の検査（会員ID参照不正）で行が見えなくなっていた
+  var memberId = input.memberId;
+  if (!memberId && input.staffId) {
+    var staffRows = snap['T_事業所職員'] || [];
+    for (var s = 0; s < staffRows.length; s += 1) {
+      if (String(staffRows[s]['職員ID'] || '') === input.staffId && !toBoolean_(staffRows[s]['削除フラグ'])) {
+        memberId = String(staffRows[s]['会員ID'] || '');
+        break;
+      }
+    }
+    if (!memberId) throw rosterRefusal_({ error: 'staff not found' });
+  }
   var applied = appliedRowsInSnap_(tx, snap, input.trainingId);
   // 2026-09-27: 入口が違っても「1 人の申込は 1 人」。重複は必ず弾く
   for (var i = 0; i < applied.length; i += 1) {
-    if (isMemberApplicationRecord_(applied[i], input.trainingId, input.memberId, input.staffId)) {
+    if (isMemberApplicationRecord_(applied[i], input.trainingId, memberId, input.staffId)) {
       throw rosterRefusal_({ error: 'already_applied', applyId: String(applied[i]['申込ID'] || '') });
     }
   }
@@ -15285,8 +15298,8 @@ function planRosterMemberAdd_(tx, snap, input, nowIso) {
   var capacity = Number(found.row['定員'] || 0);
   var applyId = generateTrainingApplyId_();
   txAppend_(tx, 'T_研修申込', {
-    '申込ID': applyId, '研修ID': input.trainingId, '会員ID': input.memberId, '職員ID': input.staffId, '外部申込者ID': '',
-    '申込者区分コード': 'MEMBER', '申込者ID': input.memberId || input.staffId, '申込状態コード': 'APPLIED',
+    '申込ID': applyId, '研修ID': input.trainingId, '会員ID': memberId, '職員ID': input.staffId, '外部申込者ID': '',
+    '申込者区分コード': 'MEMBER', '申込者ID': memberId, '申込状態コード': 'APPLIED',
     '申込日時': nowIso, '取消日時': '', '備考': '管理者により手動追加 (' + input.operatorEmail + ')',
     '出欠状態コード': 'UNRECORDED', '出欠記録日時': '', '出欠記録者メール': '', '事務局メモ': input.memo,
     '作成日時': nowIso, '更新日時': nowIso, '削除フラグ': false,

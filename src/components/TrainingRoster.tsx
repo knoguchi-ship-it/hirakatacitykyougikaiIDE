@@ -492,7 +492,9 @@ const StatCard: React.FC<{ label: string; value: number; sub?: string; color?: '
 const rosterAddErrorMessage = (code?: string) =>
   code === 'already_applied'
     ? 'この方は既にこの研修に申し込み済みです。名簿を確認してください。'
-    : code || '追加に失敗しました';
+    : code === 'staff not found'
+      ? 'この職員ID の職員が見つかりません。職員ID を確かめてください。'
+      : code || '追加に失敗しました';
 
 // 定員を超えたことを黙って通さない。運用の基本は定員そのものを広げること。
 const warnIfCapacityExceeded = (res: { capacityExceeded?: boolean; capacity?: number; applicants?: number }) => {
