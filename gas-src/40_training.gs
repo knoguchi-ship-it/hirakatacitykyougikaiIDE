@@ -29,9 +29,18 @@ function sendTrainingReminder_(request) {
     throw new Error('trainingId is required');
   }
 
-  var allData = fetchAllDataFromDb_();
+  var startedAtMs = Date.now();
   var trainingId = String(request.trainingId);
   var dryRun = request.dryRun !== false;
+  // 2026-12-20（データ・IF §15.10）: 管理 API から送る（dryRun: false）ときは操作ID が必須。同じ操作ID の 2 回目は送らない。
+  // エディタの関数（管理者のセッションが無い）は今どおり記録なしで送る
+  var operationId = '';
+  var actorId = '';
+  if (!dryRun && request.__adminSession) {
+    operationId = normalizeOperationId_(request.operationId);
+    actorId = operationActorOf_(request);
+  }
+  var allData = fetchAllDataFromDb_();
   var testRecipient = String(request.testRecipient || '').trim().toLowerCase();
   var subject = String(request.subject || '');
   var body = String(request.body || '');
@@ -95,19 +104,43 @@ function sendTrainingReminder_(request) {
     return result;
   }
 
-  for (var j = 0; j < recipients.length; j += 1) {
-    var to = recipients[j].email;
+  var ss = null;
+  if (operationId) {
+    // 送る前の記録（鍵の中）。書けなければ 1 通も送らない。同じ操作ID の 2 回目は前の結果を返す
+    ss = getOrCreateDatabase_();
+    var started = recordMailSendStart_(ss, operationId, 'sendTrainingReminder', actorId, { total: recipients.length, trainingId: trainingId });
+    if (started.alreadyApplied) {
+      var prev = started.result || {};
+      result.sentCount = Number(prev.sent || 0);
+      result.status = String(prev.status || '');
+      result.unsent = Number(prev.unsent || 0);
+      result.operationId = operationId;
+      result.alreadyApplied = true;
+      return result;
+    }
+  }
+
+  var items = recipients.map(function(r) { return { key: r.email, name: r.name, email: r.email }; });
+  var outcome = sendMailItemsWithinBudget_(items, startedAtMs, function(item) {
     // v376.67 是正: 研修リマインダーは TRAINING_REMINDER カテゴリで送る。
     // 従来 'BULK_MAIL' を渡していたため、設定「研修リマインダーメール」の有効/無効トグル
     // （TRAINING_REMINDER_ENABLED）が効かず、逆に「一括メール送信」を無効にすると
     // 研修リマインダーまで止まっていた（送信ログのカテゴリも誤記録）。
-    var sendRes = deliverMail_('TRAINING_REMINDER', to, subject, body, { name: '枚方市介護支援専門員連絡協議会 事務局' });
-    if (sendRes && sendRes.sent) {
-      result.sentTo.push(to);
-      result.sentCount += 1;
-    }
+    var sendRes = deliverMail_('TRAINING_REMINDER', item.email, subject, body, { name: '枚方市介護支援専門員連絡協議会 事務局' });
+    if (sendRes && sendRes.sent) result.sentTo.push(item.email);
+    return sendRes;
+  });
+  result.sentCount = outcome.sent;
+  result.failedCount = outcome.failed.length;
+  result.errors = outcome.failed.map(function(f) { return f.item.email + ': ' + f.error; });
+  result.unsent = outcome.unsent.length;
+  var summary = mailSendSummary_(recipients.length, outcome, { trainingId: trainingId });
+  result.status = summary.status;
+  if (operationId) {
+    if (updateOperationRecordResult_(ss, operationId, summary) !== 'APPLIED') result.resultRecordFailed = true;
+    result.operationId = operationId;
+    result.alreadyApplied = false;
   }
-
   return result;
 }
 
@@ -521,85 +554,201 @@ function assertTrainingOperationAllowed_(opAction, payload, session, getSs) {
   });
 }
 
-// v376.7: 研修の soft delete（削除フラグ=true）。物理削除しない。
-//   payload: { trainingId: string }
-//   返却: { trainingId, applicantCount, deleted: true }
-//   申込実績がある場合も削除可能（呼出側で警告表示 → 確認後実行する設計）。
-//   削除後は公開ポータル/admin dashboard から自動非表示（既存の !削除フラグ filter 経由）。
-function softDeleteTraining_(payload) {
-  var trainingId = String((payload && payload.trainingId) || '').trim();
-  if (!trainingId) throw new Error('trainingId が必要です。');
-  var ss = getOrCreateDatabase_();
-  var sheet = ss.getSheetByName('T_研修');
-  if (!sheet) throw new Error('T_研修 シートが見つかりません。');
-  var found = findRowByColumnValue_(sheet, '研修ID', trainingId);
-  if (!found) throw new Error('対象研修が見つかりません: ' + trainingId);
-  var cols = found.columns;
-  var row = found.row.slice();
-  if (toBoolean_(row[cols['削除フラグ']])) {
-    return { trainingId: trainingId, applicantCount: 0, deleted: true, alreadyDeleted: true };
-  }
-  row[cols['削除フラグ']] = true;
-  if (cols['更新日時'] != null) row[cols['更新日時']] = new Date().toISOString();
-  sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
+// ── 研修の登録・削除・復元（2026-12-20・TRD §3.3 W1〜W8・データ・IF §15.10・docs/340 §13）────────────────
+// - 新規登録・削除・復元は操作ID 必須。鍵の中で、読む → 確かめる → 研修の行と操作記録を 1 回の一括書き込み（runRecordedOperation_）
+// - 変更は 1 行の上書き（データ・IF §15.1 の対象外）。差分セルだけを 1 回で書き、申込者数は書かない
+//   （鍵はプロジェクトごとなので、公開・会員の申込が同じ間に書いた申込者数を、読んだ古い値で戻さない）
+// - 差し替えた古い案内状・サムネイルのゴミ箱移動とキャッシュの消去は、書けた後・鍵の外（W5）
+// ※ build pruner の罠を避けるため、正規表現リテラルと引数名 action を使わない（gas-admin-tool §4）
+var TRAINING_TABLE_ = 'T_研修';
+var TRAINING_REQUIRED_COLUMNS_ = ['研修ID', '研修名', '開催日', '研修状態コード', '削除フラグ', '更新日時'];
 
-  // 申込件数を返却（参考表示用、削除をブロックしない）
-  var applicantCount = 0;
-  try {
-    var applySheet = ss.getSheetByName('T_研修申込');
-    if (applySheet && applySheet.getLastRow() >= 2) {
-      var applies = getRowsAsObjects_(ss, 'T_研修申込');
-      applicantCount = applies.filter(function (r) {
-        return !toBoolean_(r['削除フラグ']) &&
-               String(r['研修ID'] || '') === trainingId &&
-               String(r['申込状態コード'] || '') !== 'CANCELED';
-      }).length;
-    }
-  } catch (e) {}
-
-  try { clearAllDataCache_(); } catch (e) {}
-  try { clearAdminDashboardCache_(); } catch (e) {}
-  return { trainingId: trainingId, applicantCount: applicantCount, deleted: true };
-}
-
-// v376.7: 研修の復元（削除フラグ=false）。soft delete の取消。
-function restoreTraining_(payload) {
-  var trainingId = String((payload && payload.trainingId) || '').trim();
-  if (!trainingId) throw new Error('trainingId が必要です。');
-  var ss = getOrCreateDatabase_();
-  var sheet = ss.getSheetByName('T_研修');
-  if (!sheet) throw new Error('T_研修 シートが見つかりません。');
-  var found = findRowByColumnValue_(sheet, '研修ID', trainingId);
-  if (!found) throw new Error('対象研修が見つかりません: ' + trainingId);
-  var cols = found.columns;
-  var row = found.row.slice();
-  if (!toBoolean_(row[cols['削除フラグ']])) {
-    return { trainingId: trainingId, restored: true, alreadyActive: true };
-  }
-  row[cols['削除フラグ']] = false;
-  if (cols['更新日時'] != null) row[cols['更新日時']] = new Date().toISOString();
-  sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
-  try { clearAllDataCache_(); } catch (e) {}
-  try { clearAdminDashboardCache_(); } catch (e) {}
-  return { trainingId: trainingId, restored: true };
-}
-
-/**
- * 研修を新規登録または更新する。
- * payload.id が空の場合は新規作成、ある場合は既存行を更新する。
- */
-function saveTraining_(payload) {
-  // 2026-11-02（docs/319 1.1 #5）: 申込の受付と同じスクリプトロックの中で保存する。
-  // 以前はロック無しで行全体を読み直して書いており、その間に入った申込の「申込者数」を古い値で上書きしえた。
+// スクリプトの鍵の中で fn を実行する（研修の登録・メールの書式の書き込みが共有する。鍵は「確かめる＋1 回の書き込み」の間だけ）
+function withScriptWriteLock_(fn) {
   var lock = LockService.getScriptLock();
-  lock.waitLock(15000);
+  lock.waitLock(LOCK_WAIT_TIMEOUT_MS);
   try {
-    return saveTrainingLocked_(payload);
+    return fn();
   } finally {
     lock.releaseLock();
   }
 }
 
+// 表を 1 回読み、見出しと行（行の位置 i はシートの i + 2 行目）を返す。表・必要な列が無ければ止めて知らせる（W1・W6）
+function readTableForWrite_(ss, tableName, requiredColumns, procedureLabel) {
+  var sheet = ss.getSheetByName(tableName);
+  if (!sheet) throw new Error(tableName + ' シートが見つかりません。');
+  var values = sheet.getDataRange().getValues();
+  var headers = (values[0] || []).map(String);
+  var missing = requiredColumns.filter(function(c) { return headers.indexOf(c) < 0; });
+  if (missing.length) failWriteAnomaly_(ss, procedureLabel, '表「' + tableName + '」に列「' + missing.join('」「') + '」がありません。');
+  return { headers: headers, rows: rowsFromValues_(values) };
+}
+
+// keyColumn が key の行（{ index, row }）。無ければ null。2 行あれば止めて知らせる
+function findUniqueRowForWrite_(ss, table, keyColumn, key, procedureLabel) {
+  var found = null;
+  for (var i = 0; i < table.rows.length; i += 1) {
+    if (String(table.rows[i][keyColumn] || '') !== key) continue;
+    if (found) failWriteAnomaly_(ss, procedureLabel, keyColumn + '「' + key + '」の行が 2 つあります。');
+    found = { index: i, row: table.rows[i] };
+  }
+  return found;
+}
+
+// データの異常（列の欠け・ID の重複）は要確認通知に出してから止める（W6）。通常の入力の誤りは通知しない
+function failWriteAnomaly_(ss, procedureLabel, message) {
+  notifyMembershipChatSafely_(ss, 'ANOMALY', {
+    '手続種別': procedureLabel,
+    '異常内容': message + ' 管理者がデータ構造を確認してください。',
+  });
+  throw new Error(message + ' 管理者に連絡してください（データは変わっていません）。');
+}
+
+// 読んだ行（found: { index, row }）の列を変える計画を積む（差分セルだけ。表に無い列は書かない＝今どおり）
+function txUpdateFoundRow_(tx, tableName, found, changes) {
+  var headers = txHeaders_(tx, tableName);
+  var orig = headers.map(function(h) { return found.row[h] === undefined ? '' : found.row[h]; });
+  var next = orig.slice();
+  Object.keys(changes).forEach(function(key) {
+    var c = headers.indexOf(key);
+    if (c >= 0) next[c] = changes[key];
+  });
+  txUpdateRow_(tx, tableName, found.index + 2, orig, next);
+}
+
+// v376.7: 研修の soft delete（削除フラグ=true）。物理削除しない。
+//   payload: { trainingId, operationId }
+//   返却: { trainingId, applicantCount, deleted: true, alreadyDeleted? } + operationId・alreadyApplied
+//   申込実績がある場合も削除可能（呼出側で警告表示 → 確認後実行する設計）。
+//   削除後は公開ポータル/admin dashboard から自動非表示（既存の !削除フラグ filter 経由）。
+function softDeleteTraining_(payload) {
+  return runTrainingDeleteFlagWrite_(payload, 'softDeleteTraining', true);
+}
+
+// v376.7: 研修の復元（削除フラグ=false）。soft delete の取消。返却: { trainingId, restored: true, alreadyActive? } + operationId・alreadyApplied
+function restoreTraining_(payload) {
+  return runTrainingDeleteFlagWrite_(payload, 'restoreTraining', false);
+}
+
+function runTrainingDeleteFlagWrite_(payload, actionName, deleted) {
+  var trainingId = String((payload && payload.trainingId) || '').trim();
+  if (!trainingId) throw new Error('trainingId が必要です。');
+  var operationId = normalizeOperationId_(payload.operationId);
+  var actorId = operationActorOf_(payload);
+  var ss = getOrCreateDatabase_();
+  var outcome = withScriptWriteLock_(function() {
+    return runRecordedOperation_({
+      ss: ss, operationId: operationId, actionName: actionName, boundary: APP_SECURITY_BOUNDARY, actorId: actorId,
+    }, function(tx) {
+      var table = readTableForWrite_(ss, TRAINING_TABLE_, TRAINING_REQUIRED_COLUMNS_, '研修の登録');
+      tx.headers[TRAINING_TABLE_] = table.headers;
+      var found = findUniqueRowForWrite_(ss, table, '研修ID', trainingId, '研修の登録');
+      if (!found) throw new Error('対象研修が見つかりません: ' + trainingId);
+      var isDeleted = toBoolean_(found.row['削除フラグ']);
+      if (deleted && isDeleted) return { trainingId: trainingId, applicantCount: 0, deleted: true, alreadyDeleted: true };
+      if (!deleted && !isDeleted) return { trainingId: trainingId, restored: true, alreadyActive: true };
+      txUpdateFoundRow_(tx, TRAINING_TABLE_, found, { '削除フラグ': deleted, '更新日時': new Date().toISOString() });
+      // 申込件数は削除の確認の参考（削除を止めない）
+      return deleted
+        ? { trainingId: trainingId, applicantCount: countActiveTrainingApplications_(ss, trainingId), deleted: true }
+        : { trainingId: trainingId, restored: true };
+    });
+  });
+  var result = outcome.result || {};
+  if (!outcome.alreadyApplied && !result.alreadyDeleted && !result.alreadyActive) clearTrainingCachesSafely_();
+  return Object.assign({}, result, { operationId: outcome.operationId, alreadyApplied: outcome.alreadyApplied });
+}
+
+// 取消されていない申込の件数（削除の確認の参考表示用）。読めなければ 0（削除を止めない・今どおり）
+function countActiveTrainingApplications_(ss, trainingId) {
+  try {
+    return getRowsAsObjects_(ss, 'T_研修申込').filter(function(r) {
+      return !toBoolean_(r['削除フラグ']) && String(r['研修ID'] || '') === trainingId && String(r['申込状態コード'] || '') !== 'CANCELED';
+    }).length;
+  } catch (e) {
+    return 0;
+  }
+}
+
+// 書けた後・鍵の外で研修のキャッシュを消す。消せなくても書き込みは済んでいるので止めない
+function clearTrainingCachesSafely_() {
+  try {
+    clearAllDataCache_();
+    clearAdminDashboardCache_();
+    clearTrainingManagementCache_();
+  } catch (e) {
+    Logger.log('[training cache] ' + (e && e.message ? e.message : String(e)));
+  }
+}
+
+/**
+ * 研修を新規登録または更新する。
+ * payload.id が空の場合は新規作成（operationId 必須）、ある場合は既存行の変更。
+ * 2026-11-02（docs/319 1.1 #5）: 申込の受付と同じスクリプトロックの中で保存する。
+ */
+function saveTraining_(payload) {
+  var lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+  var saved;
+  try {
+    saved = saveTrainingLocked_(payload);
+  } finally {
+    lock.releaseLock();
+  }
+  // 書けた後・鍵の外（W5）: 新しく書いたときだけ、差し替えた古いファイルをゴミ箱へ移し、キャッシュを消す
+  if (saved.wrote) {
+    saved.trashUrls.forEach(function(url) { trashFileFromUrlIfPossible_(url); });
+    clearTrainingCachesSafely_();
+  }
+  return saved.response;
+}
+
+// 研修の行に書く値（新規と変更で共通）。askMemberNumber は呼ぶ側が決める（変更で画面が送らなければ保存済みの値）
+function trainingColumnValuesFromPayload_(payload, lifecycleStatus, askMemberNumber) {
+  return {
+    '研修名': payload.title || '',
+    '開催日': payload.date || '',
+    '開催終了時刻': payload.endTime || '',
+    '定員': Number(payload.capacity || 0),
+    '開催場所': payload.location || '',
+    '研修状態コード': lifecycleStatus,
+    '主催者': payload.organizer || '',
+    '法定外研修フラグ': payload.isNonMandatory ? true : false,
+    '研修概要': payload.summary || '',
+    '研修内容': payload.description || '',
+    '費用JSON': payload.fees ? JSON.stringify(payload.fees) : '[]',
+    '申込開始日': payload.applicationOpenDate || '',
+    '申込締切日': payload.applicationCloseDate || '',
+    '講師': payload.instructor || '',
+    '案内状URL': payload.guidePdfUrl || '',
+    '案内状サムネイルURL': payload.thumbnailUrl || '',
+    '申込URL': payload.applicationUrl || '', // v376.30: 外部申込フォーム URL
+    '項目設定JSON': serializeTrainingOptions_(
+      payload.fieldConfig,
+      payload.cancelAllowed,
+      payload.inquiryPerson,
+      payload.inquiryContactType,
+      payload.inquiryContactValue,
+      payload.inquiryPhone,
+      payload.inquiryEmail,
+      askMemberNumber
+    ),
+  };
+}
+
+// 新しい研修ID（T + 8 桁）。読んだ表の研修ID と重ならないものを選ぶ
+function newTrainingId_(table) {
+  var used = {};
+  table.rows.forEach(function(r) { used[String(r['研修ID'] || '')] = true; });
+  for (var i = 0; i < 5; i += 1) {
+    var id = 'T' + Utilities.getUuid().split('-').join('').substring(0, 8).toUpperCase();
+    if (!used[id]) return id;
+  }
+  throw new Error('研修IDを採番できませんでした。もう一度お試しください。');
+}
+
+// 入力の確認 → 計画 → 1 回の書き込み（鍵の中で呼ぶ）。返却: { wrote, trashUrls, response }
 function saveTrainingLocked_(payload) {
   if (!payload) throw new Error('payload が空です。');
   // 2026-11-02（BR-22・docs/319 §5.5）: 画面と同じ確認（src/shared/trainingRules.mjs）を通し、誤りをまとめて返す。
@@ -652,131 +801,73 @@ function saveTrainingLocked_(payload) {
   // 管理者セッション情報
   var adminSession = payload.__adminSession || null;
   var adminEmail = adminSession ? String(adminSession.loginId || '') : '';
-  var adminPerm = adminSession ? String(adminSession.adminPermissionLevel || '') : '';
+  var id = String(payload.id || '');
+  // 新規は操作ID が要る（データ・IF §15.10）。入力の確認の後・DB を開く前に確かめる
+  var operationId = id ? '' : normalizeOperationId_(payload.operationId);
 
   var ss = getOrCreateDatabase_();
-  var sheet = ss.getSheetByName('T_研修');
-  if (!sheet) throw new Error('T_研修 シートが見つかりません。');
-
+  if (!ss.getSheetByName('T_研修')) throw new Error('T_研修 シートが見つかりません。');
   var now = new Date().toISOString();
-  var id = String(payload.id || '');
 
   if (id) {
-    // 既存行を更新
-    var found = findRowByColumnValue_(sheet, '研修ID', id);
+    // 既存行の変更: 差分セルだけを 1 回で書く（記録なし・データ・IF §15.1 の対象外）
+    var table = readTableForWrite_(ss, TRAINING_TABLE_, TRAINING_REQUIRED_COLUMNS_, '研修の登録');
+    var found = findUniqueRowForWrite_(ss, table, '研修ID', id, '研修の登録');
     if (!found) throw new Error('研修ID「' + id + '」が見つかりません。');
-    var cols = found.columns;
-    var row = found.row.slice();
+    var row = found.row;
 
     // docs/246 Phase 1-A: 旧 'TRAINING_REGISTRAR' ハードコードを trainingEditScope='OWN' 判定へ置換。
     // 挙動完全維持（LEGACY_ROLE_TRAINING_SCOPE で TR のみ OWN、他は ALL）。
     var trainingScope = adminSession ? String(adminSession.trainingEditScope || 'ALL').toUpperCase() : 'ALL';
     if (trainingScope === 'OWN') {
-      var registrarEmail = String(cols['登録者メール'] != null ? row[cols['登録者メール']] : '' || '').trim().toLowerCase();
+      var registrarEmail = String(row['登録者メール'] || '').trim().toLowerCase();
       if (!registrarEmail || registrarEmail !== adminEmail.toLowerCase()) {
         throw new Error('研修登録者は自身が登録した研修のみ編集可能です。');
       }
     }
 
-    function setCol(name, value) {
-      var idx = cols[name];
-      if (idx != null) row[idx] = value !== undefined ? value : '';
-    }
-
-    // v349: PDF / サムネイル差し替え時に旧ファイルを Drive 上で trashed する。
-    var oldPdfUrl = cols['案内状URL'] != null ? String(row[cols['案内状URL']] || '') : '';
-    var oldThumbUrl = cols['案内状サムネイルURL'] != null ? String(row[cols['案内状サムネイルURL']] || '') : '';
-    var newPdfUrl = String(payload.guidePdfUrl || '');
-    var newThumbUrl = String(payload.thumbnailUrl || '');
-    if (oldPdfUrl && oldPdfUrl !== newPdfUrl) {
-      trashFileFromUrlIfPossible_(oldPdfUrl);
-    }
-    if (oldThumbUrl && oldThumbUrl !== newThumbUrl) {
-      trashFileFromUrlIfPossible_(oldThumbUrl);
-    }
-
-    setCol('研修名', payload.title || '');
-    setCol('開催日', payload.date || '');
-    setCol('開催終了時刻', payload.endTime || '');
-    setCol('定員', Number(payload.capacity || 0));
-    setCol('開催場所', payload.location || '');
-    setCol('研修状態コード', lifecycleStatus);
-    setCol('主催者', payload.organizer || '');
-    setCol('法定外研修フラグ', payload.isNonMandatory ? true : false);
-    setCol('研修概要', payload.summary || '');
-    setCol('研修内容', payload.description || '');
-    setCol('費用JSON', payload.fees ? JSON.stringify(payload.fees) : '[]');
-    setCol('申込開始日', payload.applicationOpenDate || '');
-    setCol('申込締切日', payload.applicationCloseDate || '');
-    setCol('講師', payload.instructor || '');
-    setCol('案内状URL', payload.guidePdfUrl || '');
-    setCol('案内状サムネイルURL', payload.thumbnailUrl || '');
-    setCol('申込URL', payload.applicationUrl || ''); // v376.30: 外部申込フォーム URL
-    setCol('項目設定JSON', serializeTrainingOptions_(
-      payload.fieldConfig,
-      payload.cancelAllowed,
-      payload.inquiryPerson,
-      payload.inquiryContactType,
-      payload.inquiryContactValue,
-      payload.inquiryPhone,
-      payload.inquiryEmail,
+    var changes = trainingColumnValuesFromPayload_(payload, lifecycleStatus,
       // 画面が送らなかった（古い画面など）ときは、保存済みの設定を消さずに残す
-      typeof payload.askMemberNumber === 'boolean'
-        ? payload.askMemberNumber
-        : parseTrainingOptions_(cols['項目設定JSON'] != null ? row[cols['項目設定JSON']] : '').askMemberNumber
-    ));
-    setCol('更新日時', now);
+      typeof payload.askMemberNumber === 'boolean' ? payload.askMemberNumber : parseTrainingOptions_(row['項目設定JSON']).askMemberNumber);
+    changes['更新日時'] = now;
+    var tx = createSheetWriteTx_(ss);
+    tx.headers[TRAINING_TABLE_] = table.headers;
+    txUpdateFoundRow_(tx, TRAINING_TABLE_, found, changes);
+    commitUnrecordedWrite_(tx);
 
-    sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
-    clearAllDataCache_();
-    clearAdminDashboardCache_();
-    clearTrainingManagementCache_();
-    return buildTrainingSaveResponse_(payload, lifecycleStatus, Number((cols['申込者数'] != null ? row[cols['申込者数']] : payload.applicants) || 0));
+    // v349: PDF / サムネイル差し替え時に旧ファイルを Drive 上で trashed にする（書けた後・鍵の外で呼ぶ側が行う）
+    var trashUrls = [];
+    var oldPdfUrl = String(row['案内状URL'] || '');
+    var oldThumbUrl = String(row['案内状サムネイルURL'] || '');
+    if (oldPdfUrl && oldPdfUrl !== String(payload.guidePdfUrl || '')) trashUrls.push(oldPdfUrl);
+    if (oldThumbUrl && oldThumbUrl !== String(payload.thumbnailUrl || '')) trashUrls.push(oldThumbUrl);
+    var applicants = table.headers.indexOf('申込者数') >= 0 ? row['申込者数'] : payload.applicants;
+    return { wrote: true, trashUrls: trashUrls, response: buildTrainingSaveResponse_(payload, lifecycleStatus, Number(applicants || 0)) };
   }
 
-  // 新規作成
-  var newId = 'T' + Utilities.getUuid().replace(/-/g, '').substring(0, 8).toUpperCase();
-  appendRowsByHeaders_(ss, 'T_研修', [{
-    '研修ID': newId,
-    '研修名': payload.title || '',
-    '開催日': payload.date || '',
-    '開催終了時刻': payload.endTime || '',
-    '定員': Number(payload.capacity || 0),
-    '申込者数': 0,
-    '開催場所': payload.location || '',
-    '研修状態コード': lifecycleStatus,
-    '主催者': payload.organizer || '',
-    '法定外研修フラグ': payload.isNonMandatory ? true : false,
-    '研修概要': payload.summary || '',
-    '研修内容': payload.description || '',
-    '費用JSON': payload.fees ? JSON.stringify(payload.fees) : '[]',
-    '申込開始日': payload.applicationOpenDate || '',
-    '申込締切日': payload.applicationCloseDate || '',
-    '講師': payload.instructor || '',
-    '案内状URL': payload.guidePdfUrl || '',
-    '案内状サムネイルURL': payload.thumbnailUrl || '',
-    '申込URL': payload.applicationUrl || '', // v376.30: 外部申込フォーム URL
-    '項目設定JSON': serializeTrainingOptions_(
-      payload.fieldConfig,
-      payload.cancelAllowed,
-      payload.inquiryPerson,
-      payload.inquiryContactType,
-      payload.inquiryContactValue,
-      payload.inquiryPhone,
-      payload.inquiryEmail,
-      typeof payload.askMemberNumber === 'boolean' ? payload.askMemberNumber : null
-    ),
-    '登録者メール': adminEmail,
-    '作成日時': now,
-    '更新日時': now,
-    '削除フラグ': false,
-  }]);
-
-  payload.id = newId;
-  clearAllDataCache_();
-  clearAdminDashboardCache_();
-  clearTrainingManagementCache_();
-  return buildTrainingSaveResponse_(payload, lifecycleStatus, 0);
+  // 新規作成: 研修の行と操作記録を 1 回で書く。同じ操作ID の 2 回目は書かずに同じ研修ID を返す
+  var outcome = runRecordedOperation_({
+    ss: ss, operationId: operationId, actionName: 'saveTraining', boundary: APP_SECURITY_BOUNDARY, actorId: operationActorOf_(payload),
+  }, function(planTx) {
+    var newTable = readTableForWrite_(ss, TRAINING_TABLE_, TRAINING_REQUIRED_COLUMNS_, '研修の登録');
+    planTx.headers[TRAINING_TABLE_] = newTable.headers;
+    var newId = newTrainingId_(newTable);
+    var values = trainingColumnValuesFromPayload_(payload, lifecycleStatus,
+      typeof payload.askMemberNumber === 'boolean' ? payload.askMemberNumber : null);
+    values['研修ID'] = newId;
+    values['申込者数'] = 0;
+    values['登録者メール'] = adminEmail;
+    values['作成日時'] = now;
+    values['更新日時'] = now;
+    values['削除フラグ'] = false;
+    txAppend_(planTx, TRAINING_TABLE_, values);
+    return { trainingId: newId, created: true };
+  });
+  payload.id = String((outcome.result && outcome.result.trainingId) || '');
+  var response = buildTrainingSaveResponse_(payload, lifecycleStatus, 0);
+  response.operationId = outcome.operationId;
+  response.alreadyApplied = outcome.alreadyApplied;
+  return { wrote: !outcome.alreadyApplied, trashUrls: [], response: response };
 }
 
 /**

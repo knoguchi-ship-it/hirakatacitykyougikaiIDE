@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { TrainingApplicantRow } from '../shared/types';
 import { api, TrainingMailPayload, TrainingMailResult } from '../services/api';
 import { TrashIcon } from './Icons';
+import { useSubmitGuard } from '../shared/useSubmitGuard';
 
 interface Props {
   trainingId: string;
@@ -38,6 +39,8 @@ const TrainingMailSender: React.FC<Props> = ({ trainingId, trainingTitle, onBack
   const [sending, setSending] = useState(false);
   const [sendResult, setSendResult] = useState<TrainingMailResult | null>(null);
   const [sendError, setSendError] = useState<string | null>(null);
+  // 2026-12-20（TRD §3.3 W4・docs/340 §13.3）: 送信の二重押しを、再描画を待たない同期の印で止める
+  const sendGuard = useSubmitGuard();
 
   useEffect(() => {
     const load = async () => {
@@ -158,17 +161,27 @@ const TrainingMailSender: React.FC<Props> = ({ trainingId, trainingTitle, onBack
         : {}),
     };
 
-    setSending(true);
-    setSendError(null);
+    await sendGuard.run(async () => {
+      setSending(true);
+      setSendError(null);
+      setSendResult(null);
+      try {
+        const result = await api.sendTrainingMail(payload);
+        setSendResult(result);
+      } catch (e) {
+        setSendError(e instanceof Error ? e.message : 'メール送信に失敗しました。');
+      } finally {
+        setSending(false);
+      }
+    });
+  };
+
+  // 送れなかった宛先・時間の上限で送っていない宛先だけを選び直す（docs/340 §13.3。送った人に 2 通目を送らない）
+  const selectRetryTargets = () => {
+    if (!sendResult?.retryKeys?.length) return;
+    setSelectedIds(new Set(sendResult.retryKeys));
+    setExcludedIds(new Set());
     setSendResult(null);
-    try {
-      const result = await api.sendTrainingMail(payload);
-      setSendResult(result);
-    } catch (e) {
-      setSendError(e instanceof Error ? e.message : 'メール送信に失敗しました。');
-    } finally {
-      setSending(false);
-    }
   };
 
   const inputCls = 'w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-primary-500';
@@ -391,6 +404,31 @@ const TrainingMailSender: React.FC<Props> = ({ trainingId, trainingTitle, onBack
                 {sendResult.errors.length > 0 && (
                   <p className="mt-1 text-red-600">送れなかった宛先: {sendResult.errors.join('、')}</p>
                 )}
+                {(sendResult.unsent || 0) > 0 && (
+                  <p className="mt-1 text-amber-800">
+                    時間の上限のため、{sendResult.unsent} 件はまだ送っていません{sendResult.unsentNames?.length ? `（${sendResult.unsentNames.join('、')}）` : ''}。
+                  </p>
+                )}
+                {sendResult.status === 'SENDING' && (
+                  <p className="mt-1 text-amber-800">
+                    前の送信の途中で結果が分からなくなりました（操作ID: {sendResult.operationId || '不明'}）。誰に届いたか分からないため、同じ内容を送り直さないでください。
+                  </p>
+                )}
+                {sendResult.alreadyApplied && sendResult.status !== 'SENDING' && (
+                  <p className="mt-1 text-slate-600">この送信は前に受け付け済みです。もう一度は送っていません。</p>
+                )}
+                {sendResult.resultRecordFailed && (
+                  <p className="mt-1 text-amber-800">送信は終わりましたが、送った件数の記録を書き直せませんでした。</p>
+                )}
+                {(sendResult.retryKeys?.length || 0) > 0 && (
+                  <button
+                    type="button"
+                    onClick={selectRetryTargets}
+                    className="mt-2 inline-flex min-h-[44px] items-center px-3 py-2 text-xs rounded border border-slate-300 bg-white hover:bg-slate-50"
+                  >
+                    送れなかった宛先だけを選ぶ（{sendResult.retryKeys!.length} 件）
+                  </button>
+                )}
               </div>
             )}
 
@@ -398,7 +436,7 @@ const TrainingMailSender: React.FC<Props> = ({ trainingId, trainingTitle, onBack
               <p className="text-sm text-slate-500">送信対象: <strong>{effectiveTargets.length}</strong> 名</p>
               <button
                 type="button"
-                disabled={sending || effectiveTargets.length === 0}
+                disabled={sending || sendGuard.busy || effectiveTargets.length === 0}
                 onClick={handleSend}
                 className="bg-primary-600 hover:bg-primary-700 disabled:opacity-50 text-white px-6 py-2 rounded-lg text-sm font-medium"
               >

@@ -386,3 +386,118 @@ operator の指摘（2026-12-19）: **ここまで改修した機能と未改修
 - 承認・却下の `承認者メール` は今どおり `Session.getActiveUser().getEmail()`。管理者セッションのログインID（`AGENTS.md` L2.1）に寄せるかは未判断
 - 口座・請求の変更は直す前も監査ログを書いていない。足すかは段 5 で決める
 - ステージング・本番では未確認
+
+## 13. 研修の登録・ファイル・メールの書き込み（段 5）（2026-12-20・ローカル・未リリース）
+
+対象は管理の 16 本: 研修 `saveTraining`・`softDeleteTraining`・`restoreTraining`・`uploadTrainingFile`・`regenerateThumbnailForTraining`・`setupTrainingFileFolder`、メール `sendTrainingReminder`・`sendTrainingMail`・`generateTrainingEmail`・`sendBulkMemberMail`、メールの書式 `saveMailTemplate`・`deleteMailTemplate`・`saveBulkMailTemplate`・`deleteBulkMailTemplate`・`saveCredentialEmailTemplate`・`deleteCredentialEmailTemplate`（`gas-src/40_training.gs` の登録・削除・復元、`41_training_files.gs`、`60_mail.gs`）。
+画面は研修管理（`TrainingManagement.tsx`・`App.tsx` の保存・削除・復元）、研修のメール送信（`TrainingMailSender.tsx`）、一括メール送信（`BulkMailSender.tsx`）、メールの書式（`MailTemplateManager.tsx`・`App.tsx` の認証情報メールの書式）。
+
+### 13.1 直す前の事実（コードを読んで確かめた）
+
+- 16 本とも操作ID・一括書き込みを使っていない。鍵を使うのは研修の保存だけ（申込者数の上書きを防ぐため・docs/319）
+- **研修の新規登録**: 研修ID をその場で作って `appendRowsByHeaders_` で 1 行足す。応答が届かず押し直すと**同じ研修が 2 件できる**
+- **研修の変更**: 行全体を読んで `setValues` で書き戻す。鍵はプロジェクトごとなので、公開・会員の申込が同じ間に書いた `申込者数` を古い値で戻しうる（docs/319 #5 の鍵は管理の中の申込にしか効かない）。差し替えた案内状・サムネイルの古いファイルを、**書く前に**ゴミ箱へ移す（書けなければ行がゴミ箱のファイルを指す）
+- **研修の削除・復元**: 1 行全体を `setValues`。削除済み・有効を見て「済み」を返す（冪等）。研修管理のキャッシュを消さない
+- **サムネイルの再生成**: サムネイル（公開の PNG）を作り、`案内状サムネイルURL` と `更新日時` を 1 セルずつ `setValue` で書いてから古いサムネイルをゴミ箱へ。書き込みに失敗しても新しい PNG は残る
+- **メールの送信 3 本**（研修のメール・研修のリマインダー・一括メール）: 宛先を読んで、1 通ずつ `deliverMail_` で送る。**二重送信を止めるものが無い**（応答が届かず押し直すと全員に 2 通目）。送信の途中で GAS の 6 分を超えると実行ごと止まり、応答も送信ログ（一括メールだけ・最後に 1 行）も残らず、**誰に送れたかが分からない**。研修のメールは 1 通ごとに自動通知の送信記録（`T_メール送信ログ`・宛先なし）が残るだけ
+- 研修のリマインダー（`sendTrainingReminder`）は画面から呼ばれていない（エディタの確認用の関数 `dryRunTrainingReminder` などから呼ぶ）。`dryRun` を `false` にすると申込者全員へ送る
+- `generateTrainingEmail` は Gemini を呼ぶだけで DB に書かない。呼ぶ画面（`TrainingList.tsx`）はどこからも使われていない
+- **メールの書式**（`T_メールテンプレート`）: 新規は `appendRowsByHeaders_`（押し直すと 2 件）、変更・削除は行全体の `setValues`。鍵なし
+- **一括メールの書式**（`T_システム設定` の `BULK_MAIL_TEMPLATES` に JSON の配列）: 鍵なしで読み → 配列を直し → `batchUpsertSystemSettings_` が設定の表の**全行**を書き戻す。2 人が同時に保存すると片方が消える。新規は押し直すと 2 件
+- 画面: 送信中の判定は `useState`（再描画頼み）。研修のメール・一括メールの「戻る」・入力欄は送信中も触れる
+
+### 13.2 方針（action ごと）
+
+| action | 操作ID（W3） | 一括書き込み（W2） | 外への作用（W5） | 画面（W4） |
+|---|---|---|---|---|
+| `saveTraining`（`id` なし＝新規） | **当てる**（行を足す） | 研修の行と操作記録を鍵の中の 1 回で。結果の要約は `{ trainingId, created }` | キャッシュの消去は書けた後・鍵の外 | 保存・ファイル選択・閉じるを止める（`useSubmitGuard`）。同じ内容の送り直しは同じ操作ID（`createOperationIdKeeper`） |
+| `saveTraining`（`id` あり＝変更） | **当てない**（1 行の上書きで 2 回書いても同じ・§15.1 の対象外） | 差分セルだけを鍵の中の 1 回で（`commitUnrecordedWrite_`）。**`申込者数` は書かない**（読んだ値を書き戻さない） | 差し替えた古い案内状・サムネイルのゴミ箱移動とキャッシュの消去は**書けた後**・鍵の外 | 同上 |
+| `softDeleteTraining`・`restoreTraining` | **当てる**（削除・復元は状態を進める・§15.1） | 削除フラグ・更新日時と操作記録を 1 回で | キャッシュの消去（研修管理のキャッシュも）は書けた後 | 削除・復元・閉じるを止める |
+| `uploadTrainingFile` | **当てない**（DB に書かない。§8 の LINE の添付と同じ） | 対象外 | Drive のファイルを作るのが操作そのもの。保存より前に行う（URL を研修の行に書くため） | ファイル選択中は保存も止める（今どおり） |
+| `regenerateThumbnailForTraining` | **当てない**（1 行のサムネイルURL の上書き） | サムネイルURL・更新日時の差分を鍵の中の 1 回で（鍵の中で必要な列だけ読み直す） | 新しい PNG は書く前に作る（URL を書くため）。拒否されたら新しい PNG をゴミ箱へ、結果不明なら消さない（行が指しているかもしれない）、書けたら古い PNG をゴミ箱へ | 再生成のボタンを止める |
+| `setupTrainingFileFolder` | **当てない**（§8 と同じ・名前で探して無い段だけ作る） | 対象外（監査ログ → 設定の順・docs/337） | — | 済（共通の部品 `PublicAssetFolderSetup`） |
+| `sendTrainingMail`・`sendBulkMemberMail` | **当てる**（送信は状態を進める・§15.1）。13.3 | 送る前に「送信を始めた」記録（操作記録）を鍵の中の 1 回で書く。送り終えたら記録の結果を件数で書き直す | メールは記録が書けた後・鍵の外 | 送信・入力欄・戻る・宛先の選択を止める。送り直しは結果が分からなかったときだけ同じ操作ID |
+| `sendTrainingReminder` | **送るとき（`dryRun: false`）だけ当てる**。下見（`dryRun`・既定）は読むだけ | 同上 | 同上 | 画面なし |
+| `generateTrainingEmail` | **当てない**（DB に書かない） | 対象外 | Gemini の呼び出し（利用枠を使う） | 呼ぶ画面が無い（13.5） |
+| `saveMailTemplate`・`saveCredentialEmailTemplate`（`id` なし＝新規） | **当てる**（行を足す） | 書式の行と操作記録を 1 回で。`{ id, created, savedAt }` | — | 保存・削除・閉じるを止める |
+| 同（`id` あり＝変更） | **当てない**（1 行の上書き） | 差分セルだけを 1 回で | — | 同上 |
+| `deleteMailTemplate`・`deleteCredentialEmailTemplate` | **当てる**（削除） | 削除フラグ・更新日時と操作記録を 1 回で | — | 同上 |
+| `saveBulkMailTemplate`（`id` なし＝新規） | **当てる**（配列に 1 件足す） | 鍵の中で設定の行を読み直し、`BULK_MAIL_TEMPLATES` の 1 行（設定値・更新日時）と操作記録を 1 回で（以前は設定の表の全行を書き戻していた） | 設定のキャッシュを捨てる（`invalidateSettingsCache_`・書けた後） | 保存・削除を止める |
+| 同（`id` あり＝変更） | **当てない**（同じ id の上書き） | 同上（記録なし） | 同上 | 同上 |
+| `deleteBulkMailTemplate` | **当てる**（削除） | 同上（記録つき） | 同上 | 同上 |
+
+共通（W1・W6・W8）:
+- 書く列が表に無い・同じ ID が 2 行あるときは 1 セルも書かずに止め、要確認通知（`ANOMALY`）に出す。研修の表で必ず要る列は `研修ID`・`研修名`・`開催日`・`研修状態コード`・`削除フラグ`・`更新日時`。ほかの列は今どおり「列があれば書く」（古い表を止めない）
+- 断るとき（見つからない・研修登録者が他人の研修を変える・入力の誤り）は今までどおりの例外の文面
+- **日時・時刻のセルの型**: 研修の `開催日`（`yyyy-MM-ddTHH:mm`）と `開催終了時刻`（`HH:mm`）は、以前の `setValues` では日時・時刻として読み取られていた（`SpreadsheetApp` で読むと Date が返る・docs/332 §10.5）。一括書き込み（`stringValue`）では文字列になり、`formatDateForApi_` がスクリプトの時間帯（America/New_York）で読み直して時刻がずれる。そこで共通の書き込み部品 `sheetsApiUserEnteredCell_`（`gas-src/02_core_data.gs`）に、**この 2 列だけ**日時・時刻のシリアル値と書式で書く分岐を足した（ほかの表・列の書き方は変えない）
+
+### 13.3 メールの送信の二重送信と時間切れ（判断の記録）
+
+**止め方の比較**: 送信の記録（`T_メール送信ログ`）で止める案は採らない。送信ログはログ用の別のスプレッドシート（`getLogSs_`）にあり、「この送信を始めた」を DB の操作記録と同じ 1 回の書き込みに入れられない。操作ID と操作記録（`T_操作記録`）で止める。
+
+**順番**:
+
+1. 入力・宛先・送信元・添付を確かめ、宛先を決める（ここで断れば何も書かず、何も送らない）
+2. 鍵を取り、同じ操作ID の記録があれば**送らずに**その結果を返す（`alreadyApplied: true`）。無ければ「送信を始めた」記録（`{ status: 'SENDING', total, … }`）を 1 回で書いて鍵を手放す
+3. 鍵の外で 1 通ずつ送る。**時間の上限（処理の開始から 4 分 30 秒・`MAIL_SEND_TIME_BUDGET_MS_`）を過ぎたら、残りは送らずに「送っていない」として数える**（GAS の 6 分で実行ごと止まらないため。残りの 1 分 30 秒は 1 通の遅れと記録の書き直しの分）
+4. 送り終えたら（上限で止めたときも）記録の結果を件数（`status: 'DONE' | 'PARTIAL'`・送信・抑止・失敗・送っていない）で書き直す（Sheets API で記録の行を探して 1 セル）。一括メールは今どおり送信ログに 1 行足す（ログID は操作ID）
+5. 応答で、送れなかった宛先（氏名つき）と、選び直せるキー（`retryKeys`: 失敗と送っていないもの。申込ID・宛先キー）を返す
+
+**時間切れのときに分かること**:
+
+| どこで止まったか | 記録 | 画面・事務局が分かること |
+|---|---|---|
+| 1 の途中・2 の書き込みが拒否 | 書かない | 何も送っていない（「データは変わっていません」） |
+| 3 で上限に達した | `PARTIAL` と件数 | 送った件数・送っていない宛先（氏名）。「送れなかった宛先だけを選ぶ」で選び直して、新しい送信として送る |
+| 3 の途中で実行ごと止まった（1 通が 1 分以上かかったなど。上限があるので通常は起きない） | `SENDING` のまま | 応答が届かない。画面は照会し、`SENDING` なら「送信の途中で結果が分からなくなりました。同じ内容をもう一度送らないでください」と出す。同じ操作ID で押し直しても送らない。誰に届いたかは分からない（研修のメールは 1 通ごとの自動通知の送信記録で件数だけ分かる） |
+| 4 の書き直しに失敗 | `SENDING` のまま | 応答には結果が載る（`resultRecordFailed: true`）。照会では `SENDING` に見える |
+
+**送り直しの操作ID**: 画面は、サーバーが答えた（送れた・一部失敗・全部失敗・入力の誤り）ら操作ID を捨て、次の押下は新しい送信にする。**通信が失敗して結果が分からないときだけ**同じ操作ID を持ち続ける（押し直しても 2 通目にならない）。一部が失敗した後に同じ内容で全員へ送り直すと、送れた人には 2 通目になる。画面は「送れなかった宛先だけを選ぶ」ボタンでそれを避ける。
+
+### 13.4 したこと
+
+**サーバー**（`gas-src/40_training.gs`・`41_training_files.gs`・`60_mail.gs`、共通の部品は `02_core_data.gs` の 1 か所だけ）:
+
+- 研修: `saveTraining_` は鍵の中で `saveTrainingLocked_`（確かめる → 計画 → 1 回の書き込み）を呼び、書けたときだけ鍵の外で古いファイルのゴミ箱移動（`trashFileFromUrlIfPossible_`）とキャッシュの消去（`clearTrainingCachesSafely_`）をする。新規は `runRecordedOperation_`（研修ID は `newTrainingId_`。読んだ表の研修ID と重ならないものを選ぶ・正規表現を使わない）、変更は差分セル（`txUpdateFoundRow_`）と `commitUnrecordedWrite_`。研修の行に書く値は新規・変更で同じ関数（`trainingColumnValuesFromPayload_`）から作る（`申込者数` を含めない）
+- 削除・復元: `runTrainingDeleteFlagWrite_`（記録つき）。申込件数は削除の確認の参考で、読めなければ 0（今どおり削除を止めない）
+- 書く前の読み込みの部品（`40_training.gs` に置き、メールの書式でも使う）: `withScriptWriteLock_`（鍵）・`readTableForWrite_`（表を 1 回読み、必要な列が無ければ `ANOMALY`）・`findUniqueRowForWrite_`（同じ ID が 2 行なら `ANOMALY`）・`failWriteAnomaly_`
+- サムネイルの再生成: PNG を作った後、`writeTrainingThumbnailUrl_` が鍵の中で読み直して 2 セルを 1 回で書く。拒否・研修が無いなら新しい PNG をゴミ箱へ、結果不明なら残して `reason: 'write_unknown'`、書けたら古い PNG をゴミ箱へ。保守の `processPendingThumbnails`・`regenerateAllThumbnails` が使う `updateTrainingThumbnailUrlByRowId_` は変えていない
+- メールの送信: 13.3 のとおり。共通の部品は `60_mail.gs` の `recordMailSendStart_`・`sendMailItemsWithinBudget_`・`mailSendSummary_`・`mailRetryKeys_`・`updateOperationRecordResult_`（Sheets API で記録の行を探して結果JSON の 1 セルを書く）。研修のメールは今どおり JSON 文字列を返し、操作ID の誤り・記録が書けないときは `{ success: false, error }`。研修のリマインダーは管理者のセッションがあって `dryRun: false` のときだけ操作ID 必須（エディタの関数は今どおり記録なし）
+- メールの書式: `saveMailTemplateAs_`・`deleteMailTemplateAs_` に action 名を渡す（認証情報メールの書式は自分の action 名で記録し、操作ID と管理者のセッションを渡す。以前は新しい payload を作って落としていた）
+- 一括メールの書式: `runBulkMailTemplatesWrite_` が鍵の中で `T_システム設定` を読み直し、`BULK_MAIL_TEMPLATES` の行だけを書く（行が無ければ足す）。保存されている JSON が読めないときは空の一覧で上書きせずに止める（以前は空の一覧として上書きしえた）
+- `sheetsApiUserEnteredCell_`: 13.2 の日時・時刻の分岐（`T_研修` の `開催日`・`開催終了時刻` だけ）
+
+**画面**（`src/services/api.ts`・各画面）:
+
+- `api.ts`: `submitAdminRecordedWrite`（操作ごとの操作ID・削除・復元）、`submitAdminCreate`（内容で操作ID を持つ・研修と書式の新規）、`submitMailSend`（サーバーが答えたら操作ID を捨て、通信が失敗したときだけ持ち続けて照会）、`saveTemplateVia`（書式 3 画面で共通）。照会で戻ったときは、研修は送った内容に研修ID を、書式は ID と保存日時を合わせて返し、送信は記録の件数を結果の形にする（`mailResultFromRecord`）。型 `MailSendProgress`・`BulkMailSendResult` を足した
+- `TrainingManagement.tsx`: 保存・削除・復元・サムネイルの再生成を `useSubmitGuard` で止める
+- `TrainingMailSender.tsx`・`BulkMailSender.tsx`: 送信（一括は書式の保存・削除も）を `useSubmitGuard` で止める。送っていない件数、`SENDING`（同じ内容を送り直さない）、受け付け済み、記録の書き直しの失敗を出し、「送れなかった宛先だけを選ぶ」ボタン（`retryKeys` で選び直す）を足した
+- `MailTemplateManager.tsx`: 保存・上書き・削除を `useSubmitGuard` で止め、失敗の理由を出す。新規の 2 回目（受け付け済み）は一覧に 2 件並べない
+
+**検査**: `scripts/test-training-mail-write.mts`（`npm run test:training-mail-write`・28 本）。gas-src の実関数を取り出し、偽のスプレッドシート・偽の Sheets API で動かす（メールの出口・宛先の読み込み・Drive のサムネイル作成だけ偽物）。直す前のコード（`GAS_SOURCE_ROOT` に `HEAD` の gas-src）では 28 本中 25 本が落ち、直す前の画面では配線の 2 本も落ちた（残る 1 本は「研修登録者は他人の研修を変えられない」で、今どおりを確かめるもの）。
+
+### 13.5 残したこと・未確認
+
+**operator の判断待ち（推奨どおり実装した）**:
+
+- メールの送信の時間の上限を 4 分 30 秒にし、残りは送らずに知らせる（推奨）。上限を変えるなら `MAIL_SEND_TIME_BUDGET_MS_` の 1 か所
+- 一括メールの送信ログのログID を操作ID にした（照会と送信ログを結び付けるため。以前は毎回の uuid）
+- 研修のリマインダーで、1 通の送信が例外になっても残りを送り続け、失敗の件数を返すようにした（以前は例外で止まり、どこまで送ったかが応答に残らなかった）
+
+**operator の判断待ち（変えていない）**:
+
+- `sendTrainingReminder`・`generateTrainingEmail` は画面から使われていない（`TrainingList.tsx` もどこからも使われていない）。消すかどうかは operator が決める（機能の削除なので声を掛ける）
+- `40_training.gs` のエディタの関数 `sendTrainingReminderToNoguchiTest` に実在のメールアドレスが書いてある。消すか置き換えるかは operator が決める
+- 送信の途中で実行ごと止まったとき（`SENDING` のまま）は、誰に届いたかが分からない。1 通ごとの送信の記録を DB に書く（送信が 1 通ごとに書き込みになる）かは決めていない
+- `sendTrainingMail_` が宛先を作る前に呼ぶ `backfillApplicationApplicantIdentity_`（申込の区分の補正・行ごとの `setValues`）は今どおり残した（区分が空の古い行を直すだけで、2 回呼んでも同じ）
+
+**残したこと**:
+
+- `App.tsx` の認証情報メールの書式の保存・削除のボタンには `useSubmitGuard` を足していない（`App.tsx` は並行の担当も触るため）。新規は内容で同じ操作ID を使うので、二重押しでもサーバーが 2 件目を書かない
+- `uploadTrainingFile`・`setupTrainingFileFolder`・`generateTrainingEmail` は変えていない（13.2）
+- サムネイルの再生成で、研修の表の列の欠け・重複で止めたときは、作った新しい PNG を残す（例外の経路。PNG は公開フォルダに残るが、どの行も指さない）
+
+**未確認**:
+
+- ステージング・本番では動かしていない。日時・時刻のセルの書式（`DATE_TIME`・`TIME`）が `setValues` と同じ表示になるか、`getTrainings` などの読み込みが今どおりの文字列を返すかは、実機で確かめる
+- 研修のメールの `SENDING` の表示と「送れなかった宛先だけを選ぶ」は、メールの配信が止まっているステージングでは抑止（`suppressed`）として数えられる。時間の上限は実機で確かめていない（検査の偽の時計だけ）

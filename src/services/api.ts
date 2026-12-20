@@ -20,7 +20,7 @@ import {
 import { EMAIL_PATTERN, PHONE_PATTERN, CARE_MANAGER_NO_PATTERN } from '../shared/validators';
 import { callGcpApi, withPreviewRole } from '../shared/api-base';
 import { GasTransportError, convertWithOutcomeCheck } from '../shared/memberConversionOutcome';
-import { createOperationIdKeeper, submitWithOutcomeCheck, type OperationLookup } from '../shared/operationOutcome';
+import { createOperationIdKeeper, createOperationIdsByAction, submitWithOutcomeCheck, type OperationLookup } from '../shared/operationOutcome';
 import { setMasterOptions } from '../shared/masterOptions';
 import type { LinePostNotification } from '../shared/linePostNotice';
 import { AdminDashboardData, AdminPermissionData, AnnualFeeAdminData, AnnualFeeAdminRecord, RoleDefinition, MenuRegistryEntry } from '../types';
@@ -44,12 +44,59 @@ export interface TrainingMailPayload {
 }
 
 /** 研修メール送信の結果。sent は実際に送った件数（抑止・失敗は含まない） */
-export interface TrainingMailResult {
+export interface TrainingMailResult extends MailSendProgress {
   sent: number;
   suppressed?: number;        // 配信停止・カテゴリ無効で送らなかった件数
   suppressedReason?: string;  // 抑止の理由コード（category_disabled 等）
   notFound?: number;          // 選んだが見つからなかった申込の件数
   errors: string[];
+}
+
+/**
+ * メールの送信の進み具合（2026-12-20・データ・IF §15.10・docs/340 §13.3）。
+ * status: DONE（全部に送った・送れなかったものは errors）／PARTIAL（時間の上限で残りを送っていない）／
+ * SENDING（前の送信の途中で結果が分からなくなった。誰に届いたか分からないので、同じ内容を送り直さない）。
+ * retryKeys は「送れなかった宛先だけを選ぶ」で選び直すキー（研修は申込ID・一括は宛先キー）
+ */
+export interface MailSendProgress {
+  unsent?: number;
+  unsentNames?: string[];
+  retryKeys?: string[];
+  status?: 'DONE' | 'PARTIAL' | 'SENDING' | string;
+  operationId?: string;
+  alreadyApplied?: boolean;
+  resultRecordFailed?: boolean;
+  recovered?: boolean;
+}
+
+/** 照会（getOperationResult）で戻った送信の記録（件数だけ）を、画面が読む結果の形にする */
+function mailResultFromRecord(record: Record<string, unknown>): MailSendProgress & { sent: number; suppressed: number; notFound: number; errors: string[]; total: number; excluded: number } {
+  return {
+    sent: Number(record.sent || 0),
+    suppressed: Number(record.suppressed || 0),
+    notFound: Number(record.notFound || 0),
+    total: Number(record.total || 0),
+    excluded: Number(record.excluded || 0),
+    errors: [],
+    unsent: Number(record.unsent || 0),
+    unsentNames: [],
+    retryKeys: [],
+    status: String(record.status || ''),
+    alreadyApplied: true,
+    recovered: true,
+  };
+}
+
+/** 一括メール送信の結果（データ・IF §15.10。logId は操作ID と同じ） */
+export interface BulkMailSendResult extends MailSendProgress {
+  sent: number;
+  total: number;
+  errors: string[];
+  autoAttachMissed: string[];
+  logId: string;
+  deliveryMode?: string;
+  suppressedCount?: number;
+  excludedCount?: number;
 }
 
 export interface MemberLoginResult {
@@ -233,7 +280,7 @@ export interface ApiClient {
     staffStatus?: string;
     mailingFilter?: string;
     excludeNoEmail?: boolean;
-  }): Promise<{ sent: number; total: number; errors: string[]; autoAttachMissed: string[]; logId: string; deliveryMode?: string; suppressedCount?: number; excludedCount?: number }>;
+  }): Promise<BulkMailSendResult>;
   getEmailSendLog(): Promise<EmailSendLog[]>;
   // v207: 宛名リスト Excel 出力
   getMailingListTargets(payload: { filterType: MailingListFilterType; year?: number }): Promise<MailingListTargetsResult>;
@@ -511,6 +558,11 @@ class GasApiClient implements ApiClient {
   private readonly memberApplicationOps = createOperationIdKeeper();
   private readonly withdrawSelfOps = createOperationIdKeeper();
   private readonly updateMemberSelfOps = createOperationIdKeeper();
+  // 2026-12-20（データ・IF §15.10・docs/340 §13）: 研修の新規登録・メールの書式の新規は内容で操作ID を持つ（同じ内容の送り直しは同じ ID）。
+  // 削除・復元は操作（action と ID）ごとに持つ。メールの送信は内容で持ち、サーバーが答えたら捨てる（通信の失敗のときだけ持ち続ける）
+  private readonly createOpsByAction = new Map<string, ReturnType<typeof createOperationIdKeeper>>();
+  private readonly adminWriteOps = createOperationIdsByAction();
+  private readonly mailSendOps = createOperationIdKeeper();
 
   setMemberSessionToken(token: string | null): void {
     this.memberSessionToken = token;
@@ -874,18 +926,76 @@ class GasApiClient implements ApiClient {
     return this.runAction('duplicateRole', payload);
   }
 
+  // 2026-12-20（データ・IF §15.10）: 新規は操作ID をつけて送り、通信が途切れたら送り直さずに照会する（研修を 2 件にしない）。変更は今どおり
   async saveTraining(training: Training): Promise<Training> {
-    return this.callAction('saveTraining', training);
+    if (training.id) return this.callAction('saveTraining', training);
+    const result = await this.submitAdminCreate<Training & { trainingId?: string }>('saveTraining', training);
+    // 照会で戻ったときは研修ID だけが返る。送った内容に研修ID を合わせて返す
+    if (result.recovered) return { ...training, id: String(result.trainingId || ''), applicants: 0 };
+    return result;
   }
 
-  // v376.7: 研修 soft delete
+  // v376.7: 研修 soft delete（2026-12-20: 操作ID をつけて送る）
   async softDeleteTraining(trainingId: string): Promise<{ trainingId: string; applicantCount: number; deleted: true; alreadyDeleted?: boolean }> {
-    return this.callAction('softDeleteTraining', { trainingId });
+    return this.submitAdminRecordedWrite('softDeleteTraining', { trainingId }, `softDeleteTraining:${trainingId}`);
   }
 
-  // v376.7: 研修 restore（削除取消）
+  // v376.7: 研修 restore（削除取消）（2026-12-20: 操作ID をつけて送る）
   async restoreTraining(trainingId: string): Promise<{ trainingId: string; restored: true; alreadyActive?: boolean }> {
-    return this.callAction('restoreTraining', { trainingId });
+    return this.submitAdminRecordedWrite('restoreTraining', { trainingId }, `restoreTraining:${trainingId}`);
+  }
+
+  // 管理の記録つきの書き込み（データ・IF §15.10）: 操作（key）ごとの操作ID をつけて送り、通信が途切れたら送り直さずに照会する。
+  // 成功したら操作ID を捨てる。断られた・結果が分からないときは持ち続ける（押し直しで同じ操作ID。サーバーは 2 回目を書かない）
+  private async submitAdminRecordedWrite<R extends object>(action: string, payload: object, key: string): Promise<R & { recovered?: boolean }> {
+    const operationId = this.adminWriteOps.idFor(key);
+    const result = await submitWithOutcomeCheck<{ operationId?: string }, R>({ ...payload, operationId }, {
+      send: (p) => this.callAction<R>(action, p),
+      lookup: (id) => this.callAction<OperationLookup<R>>('getOperationResult', { operationId: id }),
+    });
+    this.adminWriteOps.done(key);
+    return result;
+  }
+
+  // 新規の作成（研修・メールの書式）: 内容で操作ID を持つ。同じ内容の送り直しは同じ操作ID（2 件にしない）、受け付けられたら新しくする
+  private async submitAdminCreate<R extends object>(action: string, payload: object): Promise<R & { recovered?: boolean }> {
+    let keeper = this.createOpsByAction.get(action);
+    if (!keeper) {
+      keeper = createOperationIdKeeper();
+      this.createOpsByAction.set(action, keeper);
+    }
+    const operationId = keeper.idFor(JSON.stringify(payload));
+    const result = await submitWithOutcomeCheck<{ operationId?: string }, R>({ ...payload, operationId }, {
+      send: (p) => this.callAction<R>(action, p),
+      lookup: (id) => this.callAction<OperationLookup<R>>('getOperationResult', { operationId: id }),
+    });
+    keeper.reset();
+    return result;
+  }
+
+  // メールの送信（データ・IF §15.10・docs/340 §13.3）: 操作ID をつけて送る。サーバーが答えたら（成功でも断りでも）操作ID を捨てる
+  // （断られたときは 1 通も送っていない。同じ ID で押し直すと前の答えが返るだけなので）。通信が途切れたときだけ持ち続けて照会し、
+  // 照会でも分からなければ、押し直しは同じ操作ID になる（サーバーは 2 回目を送らない）
+  private async submitMailSend<R extends object>(action: string, payload: object): Promise<R & { recovered?: boolean }> {
+    const operationId = this.mailSendOps.idFor(JSON.stringify({ action, payload }));
+    let answered = false;
+    try {
+      const result = await submitWithOutcomeCheck<{ operationId?: string }, R>({ ...payload, operationId }, {
+        send: async (p) => {
+          try {
+            return await this.callAction<R>(action, p);
+          } catch (error) {
+            if (!(error instanceof GasTransportError)) answered = true;
+            throw error;
+          }
+        },
+        lookup: (id) => this.callAction<OperationLookup<R>>('getOperationResult', { operationId: id }),
+      });
+      answered = true;
+      return result;
+    } finally {
+      if (answered) this.mailSendOps.reset();
+    }
   }
 
   async uploadTrainingFile(base64: string, filename: string, mimeType: string): Promise<{ url: string; driveFileId?: string; thumbnailUrl?: string; thumbnailGenerationStatus?: 'generated' | 'pending' | 'failed' | 'skipped' }> {
@@ -979,8 +1089,10 @@ class GasApiClient implements ApiClient {
     });
   }
 
+  // 2026-12-20（データ・IF §15.10）: 操作ID をつけて送る。同じ操作ID の 2 回目はサーバーが送らない（二重送信を止める）
   async sendTrainingMail(payload: TrainingMailPayload): Promise<TrainingMailResult> {
-    return this.callAction('sendTrainingMail', payload);
+    const result = await this.submitMailSend<TrainingMailResult>('sendTrainingMail', payload);
+    return result.recovered ? mailResultFromRecord(result as unknown as Record<string, unknown>) : result;
   }
 
   // ── v360: 研修名簿管理 API ──────────────────────────────────────
@@ -1148,8 +1260,12 @@ class GasApiClient implements ApiClient {
     staffStatus?: string;
     mailingFilter?: string;
     excludeNoEmail?: boolean;
-  }): Promise<{ sent: number; total: number; errors: string[]; autoAttachMissed: string[]; logId: string }> {
-    return this.callAction('sendBulkMemberMail', payload);
+  }): Promise<BulkMailSendResult> {
+    // 2026-12-20（データ・IF §15.10）: 操作ID をつけて送る。同じ操作ID の 2 回目はサーバーが送らない（二重送信を止める）
+    const result = await this.submitMailSend<BulkMailSendResult>('sendBulkMemberMail', payload);
+    if (!result.recovered) return result;
+    const record = mailResultFromRecord(result as unknown as Record<string, unknown>);
+    return { ...record, autoAttachMissed: [], logId: String(result.operationId || ''), suppressedCount: record.suppressed, excludedCount: record.excluded };
   }
 
   async getEmailSendLog(): Promise<EmailSendLog[]> {
@@ -1170,12 +1286,22 @@ class GasApiClient implements ApiClient {
     return this.callAction('getCredentialEmailTemplates', {});
   }
 
+  // 2026-12-20（データ・IF §15.10）: 新規・削除は操作ID をつけて送る。変更は今どおり
   async saveCredentialEmailTemplate(payload: { id?: string; name: string; subject: string; body: string }): Promise<import('../types').EmailTemplate> {
-    return this.callAction('saveCredentialEmailTemplate', payload);
+    return this.saveTemplateVia('saveCredentialEmailTemplate', payload);
   }
 
   async deleteCredentialEmailTemplate(id: string): Promise<{ deletedId: string }> {
-    return this.callAction('deleteCredentialEmailTemplate', { id });
+    return this.submitAdminRecordedWrite('deleteCredentialEmailTemplate', { id }, `deleteCredentialEmailTemplate:${id}`);
+  }
+
+  // メールの書式の保存（3 つの画面で共通）。新規は操作ID つき。照会で戻ったときは送った内容に ID と保存日時を合わせて返す
+  private async saveTemplateVia(action: string, payload: { id?: string; name: string; subject: string; body: string; category?: string }): Promise<import('../types').EmailTemplate> {
+    if (payload.id) return this.callAction(action, payload);
+    type R = import('../types').EmailTemplate & { created?: boolean };
+    const result = await this.submitAdminCreate<R>(action, payload);
+    if (result.recovered) return { ...payload, id: String(result.id || ''), savedAt: String(result.savedAt || ''), isDefault: false };
+    return result;
   }
 
   // v376.42: 全メール種別 テンプレート管理（汎用・カテゴリ別）
@@ -1216,11 +1342,11 @@ class GasApiClient implements ApiClient {
   }
 
   async saveMailTemplate(payload: { id?: string; category: string; name: string; subject: string; body: string }): Promise<import('../types').EmailTemplate> {
-    return this.callAction('saveMailTemplate', payload);
+    return this.saveTemplateVia('saveMailTemplate', payload);
   }
 
   async deleteMailTemplate(id: string): Promise<{ deletedId: string }> {
-    return this.callAction('deleteMailTemplate', { id });
+    return this.submitAdminRecordedWrite('deleteMailTemplate', { id }, `deleteMailTemplate:${id}`);
   }
 
   // v224: 一括メール テンプレート管理
@@ -1229,11 +1355,11 @@ class GasApiClient implements ApiClient {
   }
 
   async saveBulkMailTemplate(payload: { id?: string; name: string; subject: string; body: string }): Promise<import('../types').EmailTemplate> {
-    return this.callAction('saveBulkMailTemplate', payload);
+    return this.saveTemplateVia('saveBulkMailTemplate', payload);
   }
 
   async deleteBulkMailTemplate(id: string): Promise<{ deletedId: string }> {
-    return this.callAction('deleteBulkMailTemplate', { id });
+    return this.submitAdminRecordedWrite('deleteBulkMailTemplate', { id }, `deleteBulkMailTemplate:${id}`);
   }
 
   // v258: 論理削除

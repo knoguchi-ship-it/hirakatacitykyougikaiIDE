@@ -531,6 +531,35 @@ function sheetsApiUserEnteredCell_(tableName, header, value) {
   if (isText) {
     return { cell: { userEnteredValue: { stringValue: s }, userEnteredFormat: { numberFormat: { type: 'TEXT' } } }, fields: 'userEnteredValue,userEnteredFormat.numberFormat' };
   }
+  // 日時・時刻の列（2026-12-20・docs/340 §13.2）: 研修の開催日（yyyy-MM-ddTHH:mm）と開催終了時刻（HH:mm）は、
+  // setValues では日時・時刻として読み取られていた（SpreadsheetApp で読むと Date）。同じ型で書く。ほかの表・列は変えない
+  var timeKind = tableName === 'T_研修' ? ({ '開催日': 'DATE_TIME', '開催終了時刻': 'TIME' })[header] || '' : '';
+  if (timeKind) {
+    var hm = s;
+    var dayPart = '';
+    if (timeKind === 'DATE_TIME') {
+      var sep = s.charAt(10);
+      if ((sep === 'T' || sep === ' ') && isPlainDateString_(s.slice(0, 10))) { dayPart = s.slice(0, 10); hm = s.slice(11); }
+      else hm = '';
+    }
+    var colon = hm.indexOf(':');
+    var hh = colon > 0 ? hm.slice(0, colon) : '';
+    var mm = colon > 0 ? hm.slice(colon + 1, colon + 3) : '';
+    var tail = colon > 0 ? hm.slice(colon + 3) : 'x';
+    var digitsOnly = function(t) { return t.length > 0 && isPlainNumberString_(t) && t.indexOf('-') < 0 && t.indexOf('.') < 0; };
+    var validTime = hh.length <= 2 && digitsOnly(hh) && mm.length === 2 && digitsOnly(mm) && Number(hh) < 24 && Number(mm) < 60
+      && (tail === '' || (tail.length === 3 && tail.charAt(0) === ':' && digitsOnly(tail.slice(1))));
+    if (validTime && (timeKind === 'TIME' || dayPart)) {
+      var fraction = (Number(hh) * 60 + Number(mm)) / 1440 + (tail ? Number(tail.slice(1)) / 86400 : 0);
+      return {
+        cell: {
+          userEnteredValue: { numberValue: timeKind === 'TIME' ? fraction : dateStringToSheetSerial_(dayPart) + fraction },
+          userEnteredFormat: { numberFormat: { type: timeKind, pattern: timeKind === 'TIME' ? 'hh:mm' : 'yyyy-mm-dd hh:mm' } },
+        },
+        fields: 'userEnteredValue,userEnteredFormat.numberFormat',
+      };
+    }
+  }
   if (isPlainDateString_(s)) {
     return { cell: { userEnteredValue: { numberValue: dateStringToSheetSerial_(s) }, userEnteredFormat: { numberFormat: { type: 'DATE', pattern: 'yyyy-mm-dd' } } },
       fields: 'userEnteredValue,userEnteredFormat.numberFormat' };

@@ -627,76 +627,108 @@ function listMailTemplates_(payload) {
 }
 
 // 汎用保存。payload.id 一致で上書き update、無ければ新規 insert。
+// 2026-12-20（データ・IF §15.10）: 新規は操作ID 必須で、行と操作記録を鍵の中の 1 回の一括書き込みで書く（同じ操作ID の 2 回目は書かない）。
+// 変更は差分セルだけを 1 回で書く（記録なし・1 行の上書き）
 function saveMailTemplate_(payload) {
+  return saveMailTemplateAs_(payload, 'saveMailTemplate');
+}
+
+var MAIL_TEMPLATE_TABLE_ = 'T_メールテンプレート';
+var MAIL_TEMPLATE_REQUIRED_COLUMNS_ = ['テンプレートID', 'カテゴリ', '名前', '件名', '本文', '削除フラグ', '更新日時'];
+
+function saveMailTemplateAs_(payload, actionName) {
   if (!payload) throw new Error('payload が空です。');
   var category = normalizeMailTemplateCategory_(payload.category);
   if (!String(payload.name || '').trim()) throw new Error('テンプレート名は必須です。');
+  var id = payload.id ? String(payload.id) : '';
+  var operationId = id ? '' : normalizeOperationId_(payload.operationId);
+  var actorId = id ? '' : operationActorOf_(payload);
   var ss = getOrCreateDatabase_();
   initializeSchemaIfNeeded_(ss);
-  var sheet = ss.getSheetByName('T_メールテンプレート');
-  if (!sheet) throw new Error('T_メールテンプレート シートが見つかりません。');
+  if (!ss.getSheetByName(MAIL_TEMPLATE_TABLE_)) throw new Error('T_メールテンプレート シートが見つかりません。');
   var nowIso = new Date().toISOString();
   var name = String(payload.name).trim();
   var subject = String(payload.subject || '');
   var body = String(payload.body || '');
-  var id = payload.id ? String(payload.id) : '';
 
   if (id) {
-    // 上書き update
-    var found = findRowByColumnValue_(sheet, 'テンプレートID', id);
-    if (!found || toBoolean_(found.row[found.columns['削除フラグ']])) {
-      throw new Error('更新対象のテンプレートが見つかりません。');
-    }
-    var existingCategory = String(found.row[found.columns['カテゴリ']] || '').toUpperCase();
-    var createdAt = String(found.row[found.columns['作成日時']] || '');
-    var isDefault = toBoolean_(found.row[found.columns['既定フラグ']]);
-    var row = found.row.slice();
-    row[found.columns['名前']] = name;
-    row[found.columns['件名']] = subject;
-    row[found.columns['本文']] = body;
-    row[found.columns['更新日時']] = nowIso;
-    sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
-    return {
-      id: id, category: existingCategory || category, name: name, subject: subject, body: body,
-      isDefault: isDefault, savedAt: nowIso, updatedAt: nowIso, createdAt: createdAt,
-    };
+    // 上書き update（差分セルだけ）
+    return withScriptWriteLock_(function() {
+      var table = readTableForWrite_(ss, MAIL_TEMPLATE_TABLE_, MAIL_TEMPLATE_REQUIRED_COLUMNS_, 'メールの書式');
+      var found = findUniqueRowForWrite_(ss, table, 'テンプレートID', id, 'メールの書式');
+      if (!found || toBoolean_(found.row['削除フラグ'])) {
+        throw new Error('更新対象のテンプレートが見つかりません。');
+      }
+      var tx = createSheetWriteTx_(ss);
+      tx.headers[MAIL_TEMPLATE_TABLE_] = table.headers;
+      txUpdateFoundRow_(tx, MAIL_TEMPLATE_TABLE_, found, { '名前': name, '件名': subject, '本文': body, '更新日時': nowIso });
+      commitUnrecordedWrite_(tx);
+      var existingCategory = String(found.row['カテゴリ'] || '').toUpperCase();
+      return {
+        id: id, category: existingCategory || category, name: name, subject: subject, body: body,
+        isDefault: toBoolean_(found.row['既定フラグ']), savedAt: nowIso, updatedAt: nowIso, createdAt: String(found.row['作成日時'] || ''),
+      };
+    });
   }
 
-  // 新規 insert
-  var newId = Utilities.getUuid();
-  appendRowsByHeaders_(ss, 'T_メールテンプレート', [{
-    'テンプレートID': newId,
-    'カテゴリ': category,
-    '名前': name,
-    '件名': subject,
-    '本文': body,
-    '既定フラグ': false,
-    '作成日時': nowIso,
-    '更新日時': nowIso,
-    '削除フラグ': false,
-  }]);
+  // 新規 insert（記録つき）。記録には件名・本文を入れない
+  var outcome = withScriptWriteLock_(function() {
+    return runRecordedOperation_({
+      ss: ss, operationId: operationId, actionName: actionName, boundary: APP_SECURITY_BOUNDARY, actorId: actorId,
+    }, function(tx) {
+      tx.headers[MAIL_TEMPLATE_TABLE_] = readTableForWrite_(ss, MAIL_TEMPLATE_TABLE_, MAIL_TEMPLATE_REQUIRED_COLUMNS_, 'メールの書式').headers;
+      var newId = Utilities.getUuid();
+      txAppend_(tx, MAIL_TEMPLATE_TABLE_, {
+        'テンプレートID': newId,
+        'カテゴリ': category,
+        '名前': name,
+        '件名': subject,
+        '本文': body,
+        '既定フラグ': false,
+        '作成日時': nowIso,
+        '更新日時': nowIso,
+        '削除フラグ': false,
+      });
+      return { id: newId, created: true, savedAt: nowIso };
+    });
+  });
+  var saved = outcome.result || {};
+  var savedAt = String(saved.savedAt || nowIso);
   return {
-    id: newId, category: category, name: name, subject: subject, body: body,
-    isDefault: false, savedAt: nowIso, updatedAt: nowIso, createdAt: nowIso,
+    id: String(saved.id || ''), category: category, name: name, subject: subject, body: body,
+    isDefault: false, savedAt: savedAt, updatedAt: savedAt, createdAt: savedAt,
+    operationId: outcome.operationId, alreadyApplied: outcome.alreadyApplied,
   };
 }
 
-// 汎用削除（soft delete）。
+// 汎用削除（soft delete）。操作ID 必須・記録つき（2 回目は「見つかりません」で断らず前の結果を返す）
 function deleteMailTemplate_(payload) {
+  return deleteMailTemplateAs_(payload, 'deleteMailTemplate');
+}
+
+function deleteMailTemplateAs_(payload, actionName) {
   if (!payload || !payload.id) throw new Error('テンプレートIDは必須です。');
+  var id = String(payload.id);
+  var operationId = normalizeOperationId_(payload.operationId);
+  var actorId = operationActorOf_(payload);
   var ss = getOrCreateDatabase_();
   initializeSchemaIfNeeded_(ss);
-  var sheet = ss.getSheetByName('T_メールテンプレート');
-  if (!sheet) throw new Error('T_メールテンプレート シートが見つかりません。');
-  var found = findRowByColumnValue_(sheet, 'テンプレートID', String(payload.id));
-  if (!found || toBoolean_(found.row[found.columns['削除フラグ']])) {
-    throw new Error('指定テンプレートが見つかりません。');
-  }
-  var row = found.row.slice();
-  row[found.columns['削除フラグ']] = true;
-  row[found.columns['更新日時']] = new Date().toISOString();
-  sheet.getRange(found.rowNumber, 1, 1, row.length).setValues([row]);
-  return { deletedId: String(payload.id) };
+  if (!ss.getSheetByName(MAIL_TEMPLATE_TABLE_)) throw new Error('T_メールテンプレート シートが見つかりません。');
+  var outcome = withScriptWriteLock_(function() {
+    return runRecordedOperation_({
+      ss: ss, operationId: operationId, actionName: actionName, boundary: APP_SECURITY_BOUNDARY, actorId: actorId,
+    }, function(tx) {
+      var table = readTableForWrite_(ss, MAIL_TEMPLATE_TABLE_, MAIL_TEMPLATE_REQUIRED_COLUMNS_, 'メールの書式');
+      tx.headers[MAIL_TEMPLATE_TABLE_] = table.headers;
+      var found = findUniqueRowForWrite_(ss, table, 'テンプレートID', id, 'メールの書式');
+      if (!found || toBoolean_(found.row['削除フラグ'])) {
+        throw new Error('指定テンプレートが見つかりません。');
+      }
+      txUpdateFoundRow_(tx, MAIL_TEMPLATE_TABLE_, found, { '削除フラグ': true, '更新日時': new Date().toISOString() });
+      return { deletedId: id };
+    });
+  });
+  return { deletedId: id, operationId: outcome.operationId, alreadyApplied: outcome.alreadyApplied };
 }
 
 // 旧 T_システム設定 の CREDENTIAL_EMAIL_TEMPLATES（JSON 配列）を T_メールテンプレート へ移行。
@@ -743,13 +775,15 @@ function getCredentialEmailTemplates_() {
 
 function saveCredentialEmailTemplate_(payload) {
   payload = payload || {};
-  return saveMailTemplate_({
+  // 2026-12-20: 操作ID と管理者のセッションを渡し、自分の action 名で記録する（以前は新しい payload を作って落としていた）
+  return saveMailTemplateAs_({
     id: payload.id, category: 'CREDENTIAL', name: payload.name, subject: payload.subject, body: payload.body,
-  });
+    operationId: payload.operationId, __adminSession: payload.__adminSession,
+  }, 'saveCredentialEmailTemplate');
 }
 
 function deleteCredentialEmailTemplate_(payload) {
-  return deleteMailTemplate_(payload);
+  return deleteMailTemplateAs_(payload, 'deleteCredentialEmailTemplate');
 }
 
 // ── 一括メール テンプレート管理（v224）──────────────────
@@ -763,42 +797,88 @@ function getBulkMailTemplates_() {
   try { return JSON.parse(raw); } catch (e) { return []; }
 }
 
+// 2026-12-20（データ・IF §15.10）: 書くのは T_システム設定 の BULK_MAIL_TEMPLATES の 1 行だけ（設定の表の全行を書き戻さない）。
+// 鍵の中で表を読み直し、1 回の一括書き込みで書く。新規・削除は操作ID 必須で記録つき、変更は記録なし。設定のキャッシュは書けた後に捨てる
+var BULK_MAIL_TEMPLATES_KEY_ = 'BULK_MAIL_TEMPLATES';
+
+// mutate(templates) は { templates, result } を返す（断るときは例外）。operationId が空なら記録しない
+function runBulkMailTemplatesWrite_(payload, actionName, operationId, mutate) {
+  var ss = getOrCreateDatabase_();
+  var actorId = operationId ? operationActorOf_(payload) : '';
+  var plan = function(tx) {
+    var table = readTableForWrite_(ss, 'T_システム設定', ['設定キー', '設定値', '更新日時'], 'メールの書式');
+    tx.headers['T_システム設定'] = table.headers;
+    var found = findUniqueRowForWrite_(ss, table, '設定キー', BULK_MAIL_TEMPLATES_KEY_, 'メールの書式');
+    var templates = [];
+    var raw = found ? String(found.row['設定値'] || '') : '';
+    if (raw) {
+      try { templates = JSON.parse(raw); } catch (e) { templates = null; }
+      // 読めない内容を空の一覧で上書きしない
+      if (!templates || typeof templates.length !== 'number') throw new Error('一括メールの書式の保存内容を読めません。管理者に連絡してください（データは変わっていません）。');
+    }
+    var next = mutate(templates);
+    var value = JSON.stringify(next.templates);
+    var nowIso = new Date().toISOString();
+    if (found) {
+      txUpdateFoundRow_(tx, 'T_システム設定', found, { '設定値': value, '更新日時': nowIso });
+    } else {
+      txAppend_(tx, 'T_システム設定', { '設定キー': BULK_MAIL_TEMPLATES_KEY_, '設定値': value, '説明': '一括メールテンプレート一覧（JSON）', '更新日時': nowIso });
+    }
+    return next.result;
+  };
+  var outcome = withScriptWriteLock_(function() {
+    if (operationId) {
+      return runRecordedOperation_({
+        ss: ss, operationId: operationId, actionName: actionName, boundary: APP_SECURITY_BOUNDARY, actorId: actorId,
+      }, plan);
+    }
+    var tx = createSheetWriteTx_(ss);
+    var result = plan(tx);
+    commitUnrecordedWrite_(tx);
+    return { result: result, alreadyApplied: false, operationId: '' };
+  });
+  if (!outcome.alreadyApplied) invalidateSettingsCache_();
+  return outcome;
+}
+
 function saveBulkMailTemplate_(payload) {
   if (!payload || !String(payload.name || '').trim()) throw new Error('テンプレート名は必須です。');
-  var ss = getOrCreateDatabase_();
-  var templates = getBulkMailTemplates_();
-  var id = payload.id ? String(payload.id) : Utilities.getUuid();
-  var now = new Date().toISOString();
-  var idx = templates.findIndex(function(t) { return t.id === id; });
+  var givenId = payload.id ? String(payload.id) : '';
+  var operationId = givenId ? '' : normalizeOperationId_(payload.operationId);
   var record = {
-    id: id,
+    id: givenId,
     name: String(payload.name).trim(),
     subject: String(payload.subject || ''),
     body: String(payload.body || ''),
-    savedAt: now,
+    savedAt: new Date().toISOString(),
   };
-  if (idx >= 0) {
-    templates[idx] = record;
-  } else {
-    templates.push(record);
+  var outcome = runBulkMailTemplatesWrite_(payload, 'saveBulkMailTemplate', operationId, function(templates) {
+    if (!record.id) record.id = Utilities.getUuid();
+    var idx = -1;
+    for (var i = 0; i < templates.length; i += 1) if (templates[i] && templates[i].id === record.id) idx = i;
+    // 見つからない id の保存は今どおり追加になる
+    if (idx >= 0) templates[idx] = record; else templates.push(record);
+    return { templates: templates, result: givenId ? {} : { id: record.id, created: true, savedAt: record.savedAt } };
+  });
+  if (!givenId) {
+    record.id = String((outcome.result && outcome.result.id) || record.id);
+    if (outcome.result && outcome.result.savedAt) record.savedAt = String(outcome.result.savedAt);
+    record.operationId = outcome.operationId;
+    record.alreadyApplied = outcome.alreadyApplied;
   }
-  batchUpsertSystemSettings_(ss, [
-    { key: 'BULK_MAIL_TEMPLATES', value: JSON.stringify(templates), description: '一括メールテンプレート一覧（JSON）' }
-  ]);
   return record;
 }
 
 function deleteBulkMailTemplate_(payload) {
   if (!payload || !payload.id) throw new Error('テンプレートIDは必須です。');
-  var ss = getOrCreateDatabase_();
-  var templates = getBulkMailTemplates_();
-  var before = templates.length;
-  templates = templates.filter(function(t) { return t.id !== String(payload.id); });
-  if (templates.length === before) throw new Error('指定テンプレートが見つかりません。');
-  batchUpsertSystemSettings_(ss, [
-    { key: 'BULK_MAIL_TEMPLATES', value: JSON.stringify(templates), description: '一括メールテンプレート一覧（JSON）' }
-  ]);
-  return { deletedId: payload.id };
+  var id = String(payload.id);
+  var operationId = normalizeOperationId_(payload.operationId);
+  var outcome = runBulkMailTemplatesWrite_(payload, 'deleteBulkMailTemplate', operationId, function(templates) {
+    var kept = templates.filter(function(t) { return !(t && t.id === id); });
+    if (kept.length === templates.length) throw new Error('指定テンプレートが見つかりません。');
+    return { templates: kept, result: { deletedId: id } };
+  });
+  return { deletedId: payload.id, operationId: outcome.operationId, alreadyApplied: outcome.alreadyApplied };
 }
 
 function getAdminEmailAliases_() {
@@ -1242,6 +1322,109 @@ function sendMailViaGmailApi_(params) {
     + '。送信元エイリアスが「名前として送信」に登録済みか、gmail.send の承認が済んでいるか確認してください。');
 }
 
+// ── メールの送信の二重送信と時間切れ（2026-12-20・TRD §3.3 W3・データ・IF §15.10・docs/340 §13.3）──────────
+// 送る前に「送信を始めた」記録（結果JSON の status: 'SENDING'）を鍵の中の 1 回の一括書き込みで書き、メールは鍵の外で送る。
+// 同じ操作ID の 2 回目は送らずに前の結果を返す。処理の開始から MAIL_SEND_TIME_BUDGET_MS_ を過ぎたら残りを送らず
+// （GAS の 6 分の時間切れで、誰に送ったか分からなくなるのを避ける）、送り終えたら記録を件数で書き直す。
+// 記録には件数だけを入れる（宛先・氏名・件名・本文を入れない）
+var MAIL_SEND_TIME_BUDGET_MS_ = 270000;
+
+// 送る前の記録。戻り: runRecordedOperation_ と同じ { result, alreadyApplied, operationId }。書けなければ例外（1 通も送らない）
+function recordMailSendStart_(ss, operationId, actionName, actorId, summary) {
+  return withScriptWriteLock_(function() {
+    return runRecordedOperation_({
+      ss: ss, operationId: operationId, actionName: actionName, boundary: APP_SECURITY_BOUNDARY, actorId: actorId,
+    }, function() {
+      var started = { status: 'SENDING' };
+      Object.keys(summary || {}).forEach(function(k) { started[k] = summary[k]; });
+      return started;
+    });
+  });
+}
+
+// items: [{ key, name, email, preError? }]。sendOne(item) は deliverMail_ の戻りを返す（例外は失敗に数える）。
+// 戻り: { sent, suppressed, suppressedReason, deliveryMode, failed: [{ item, error }], unsent: [item] }
+function sendMailItemsWithinBudget_(items, startedAtMs, sendOne) {
+  var out = { sent: 0, suppressed: 0, suppressedReason: '', deliveryMode: 'LIVE', failed: [], unsent: [] };
+  for (var i = 0; i < items.length; i += 1) {
+    var item = items[i];
+    if (Date.now() - startedAtMs > MAIL_SEND_TIME_BUDGET_MS_) {
+      out.unsent.push(item);
+      continue;
+    }
+    if (item.preError) {
+      out.failed.push({ item: item, error: item.preError });
+      continue;
+    }
+    try {
+      var delivered = sendOne(item);
+      // 配信停止・カテゴリ無効で止まった分を「送信済み」に数えない
+      if (delivered && delivered.sent === false) {
+        out.suppressed += 1;
+        out.suppressedReason = String(delivered.reason || out.suppressedReason);
+      } else {
+        out.sent += 1;
+        if (delivered && delivered.mode && delivered.mode !== 'LIVE') out.deliveryMode = delivered.mode;
+      }
+    } catch (e) {
+      out.failed.push({ item: item, error: e && e.message ? e.message : String(e) });
+    }
+  }
+  return out;
+}
+
+// 送り終えた件数の要約（記録に書く形）。extra は trainingId・notFound・excluded など
+function mailSendSummary_(total, outcome, extra) {
+  var summary = {
+    status: outcome.unsent.length ? 'PARTIAL' : 'DONE',
+    total: total,
+    sent: outcome.sent,
+    suppressed: outcome.suppressed,
+    failed: outcome.failed.length,
+    unsent: outcome.unsent.length,
+  };
+  Object.keys(extra || {}).forEach(function(k) { summary[k] = extra[k]; });
+  return summary;
+}
+
+// 送り直しで選び直す宛先のキー: 送れなかったもの（メールアドレスが無いものを除く）と、送っていないもの
+function mailRetryKeys_(outcome) {
+  var keys = [];
+  outcome.failed.forEach(function(f) { if (!f.item.preError) keys.push(f.item.key); });
+  outcome.unsent.forEach(function(item) { keys.push(item.key); });
+  return keys;
+}
+
+// 操作記録の結果JSON を書き直す（送り終えた件数）。同じ実行で一括書き込みの後なので Sheets API で読む（docs/317 P0）。
+// 戻り: 'APPLIED' / 'NOT_APPLIED' / 'UNKNOWN' / 'NOT_FOUND'。失敗しても例外にしない（メールは送った後なので）
+function updateOperationRecordResult_(ss, operationId, result) {
+  try {
+    return withScriptWriteLock_(function() {
+      var values = fetchSheetsValuesBatch_(ss, ["'" + OPERATION_RECORD_TABLE_ + "'"], 'ROWS');
+      if (!values || !values[0] || !values[0].length) return 'UNKNOWN';
+      var matrix = values[0];
+      var headers = (matrix[0] || []).map(String);
+      var idCol = headers.indexOf('操作ID');
+      var resultCol = headers.indexOf('結果JSON');
+      if (idCol < 0 || resultCol < 0) return 'NOT_FOUND';
+      for (var r = 1; r < matrix.length; r += 1) {
+        if (String(matrix[r][idCol] || '') !== operationId) continue;
+        var orig = headers.map(function(h, c) { return matrix[r][c] === undefined ? '' : matrix[r][c]; });
+        var next = orig.slice();
+        next[resultCol] = JSON.stringify(result || {});
+        var tx = createSheetWriteTx_(ss);
+        tx.headers[OPERATION_RECORD_TABLE_] = headers;
+        txUpdateRow_(tx, OPERATION_RECORD_TABLE_, r + 1, orig, next);
+        return txCommit_(tx).status;
+      }
+      return 'NOT_FOUND';
+    });
+  } catch (e) {
+    Logger.log('[mail send record] ' + (e && e.message ? e.message : String(e)));
+    return 'UNKNOWN';
+  }
+}
+
 function sendTrainingMail_(payload) {
   if (!checkAdminBySession_()) return JSON.stringify({ success: false, error: 'unauthorized' });
   if (!payload) return JSON.stringify({ success: false, error: 'パラメータが不足しています' });
@@ -1257,6 +1440,15 @@ function sendTrainingMail_(payload) {
 
   if (!subject || !body) {
     return JSON.stringify({ success: false, error: 'パラメータが不足しています' });
+  }
+  // 2026-12-20（データ・IF §15.10）: 操作ID が必須。同じ操作ID の 2 回目は送らない（二重送信を止める）
+  var startedAtMs = Date.now();
+  var operationId, actorId;
+  try {
+    operationId = normalizeOperationId_(payload.operationId);
+    actorId = operationActorOf_(payload);
+  } catch (opErr) {
+    return JSON.stringify({ success: false, error: opErr.message });
   }
 
   // targetApplyIds + trainingId から recipients を組み立てる
@@ -1336,48 +1528,61 @@ function sendTrainingMail_(payload) {
     return Utilities.newBlob(bytes, att.mimeType, att.name);
   });
 
-  var errors = [];
-  var sentCount = 0;
-  var suppressedCount = 0;
-  var suppressedReason = '';
-  for (var i = 0; i < recipients.length; i += 1) {
-    var rec = recipients[i];
-    if (!String(rec.email || '').trim()) {
-      errors.push({ applyId: rec.applyId, error: (rec.name || rec.applyId) + ': メールアドレスが登録されていません' });
-      continue;
-    }
-    try {
-      var mergeVars = { '氏名': rec.name, '事業所名': rec.officeName || '' };
-      var personalSubject = renderMergeTags_(subject, mergeVars);
-      var personalBody = renderMergeTags_(body, mergeVars);
-      var delivered = deliverMail_('TRAINING_REMINDER', rec.email, personalSubject, personalBody, {
-        from: from,
-        replyTo: replyTo,
-        attachments: commonAttachments.slice(),
-        name: '枚方市介護支援専門員連絡協議会',
-      });
-      // 2026-10-13: 配信停止・カテゴリ無効で止まった分を「送信済み」に数えない。
-      // 以前は戻り値を見ず、1 通も届かなくても「N 件送信完了」と表示していた。
-      if (delivered && delivered.sent === false) {
-        suppressedCount += 1;
-        suppressedReason = String(delivered.reason || suppressedReason);
-      } else {
-        sentCount += 1;
-      }
-    } catch (e) {
-      errors.push({ applyId: rec.applyId, error: (rec.name || rec.applyId) + ': ' + e.message });
-    }
+  // 送る前の記録（鍵の中）。書けなければ 1 通も送らない。同じ操作ID の 2 回目は前の結果を返す
+  var ss = getOrCreateDatabase_();
+  var started;
+  try {
+    started = recordMailSendStart_(ss, operationId, 'sendTrainingMail', actorId,
+      { total: recipients.length, trainingId: trainingId, notFound: notFoundCount });
+  } catch (recErr) {
+    return JSON.stringify({ success: false, error: recErr.message });
+  }
+  if (started.alreadyApplied) {
+    var prev = started.result || {};
+    return JSON.stringify({ success: true, data: {
+      sent: Number(prev.sent || 0), suppressed: Number(prev.suppressed || 0), suppressedReason: '',
+      notFound: Number(prev.notFound || 0), errors: [], unsent: Number(prev.unsent || 0), unsentNames: [], retryKeys: [],
+      status: String(prev.status || ''), operationId: operationId, alreadyApplied: true,
+    } });
   }
 
+  var items = recipients.map(function(rec) {
+    return {
+      key: rec.applyId, name: rec.name, email: String(rec.email || '').trim(), officeName: rec.officeName || '',
+      preError: String(rec.email || '').trim() ? '' : 'メールアドレスが登録されていません',
+    };
+  });
+  var outcome = sendMailItemsWithinBudget_(items, startedAtMs, function(rec) {
+    var mergeVars = { '氏名': rec.name, '事業所名': rec.officeName || '' };
+    var personalSubject = renderMergeTags_(subject, mergeVars);
+    var personalBody = renderMergeTags_(body, mergeVars);
+    // 2026-10-13: 配信停止・カテゴリ無効で止まった分を「送信済み」に数えない（sendMailItemsWithinBudget_ が数える）
+    return deliverMail_('TRAINING_REMINDER', rec.email, personalSubject, personalBody, {
+      from: from,
+      replyTo: replyTo,
+      attachments: commonAttachments.slice(),
+      name: '枚方市介護支援専門員連絡協議会',
+    });
+  });
+  var summary = mailSendSummary_(recipients.length, outcome, { trainingId: trainingId, notFound: notFoundCount });
+  var recorded = updateOperationRecordResult_(ss, operationId, summary);
+
   var resultData = {
-    sent: sentCount,
-    suppressed: suppressedCount,
-    suppressedReason: suppressedReason,
+    sent: outcome.sent,
+    suppressed: outcome.suppressed,
+    suppressedReason: outcome.suppressedReason,
     notFound: notFoundCount,
-    errors: errors.map(function(e) { return e.error; }),
+    errors: outcome.failed.map(function(f) { return (f.item.name || f.item.key) + ': ' + f.error; }),
+    unsent: outcome.unsent.length,
+    unsentNames: outcome.unsent.map(function(item) { return item.name || item.key; }),
+    retryKeys: mailRetryKeys_(outcome),
+    status: summary.status,
+    operationId: operationId,
+    alreadyApplied: false,
   };
-  if (errors.length > 0 && sentCount === 0 && suppressedCount === 0) {
-    return JSON.stringify({ success: false, error: errors[0].error, data: resultData });
+  if (recorded !== 'APPLIED') resultData.resultRecordFailed = true;
+  if (outcome.failed.length > 0 && outcome.sent === 0 && outcome.suppressed === 0 && outcome.unsent.length === 0) {
+    return JSON.stringify({ success: false, error: resultData.errors[0], data: resultData });
   }
   return JSON.stringify({ success: true, data: resultData });
 }
@@ -1908,6 +2113,10 @@ function sendBulkMemberMail_(payload) {
   var subject = String(payload.subject || '').trim();
   var body    = String(payload.body    || '').trim();
   if (!subject || !body) throw new Error('件名と本文は必須です。');
+  // 2026-12-20（データ・IF §15.10）: 操作ID が必須。同じ操作ID の 2 回目は送らない（二重送信を止める）
+  var startedAtMs = Date.now();
+  var operationId = normalizeOperationId_(payload.operationId);
+  var actorId = operationActorOf_(payload);
 
   // ── 送信元エイリアス検証 ──────────────────────────────────────
   var ownerEmail = Session.getEffectiveUser().getEmail();
@@ -1961,83 +2170,81 @@ function sendBulkMemberMail_(payload) {
     }
   }
 
-  // ── 送信ループ ────────────────────────────────────────────────
-  var errors          = [];
-  var autoAttachMissed = [];
-  var sentCount       = 0;
-  // 2026-07-03 是正: REDIRECT/SUPPRESS を「成功」と偽装しない（メール誤集約事故の再発防止）。
-  var suppressedCount = 0;
-  var deliveryMode    = 'LIVE';
-  var fileNames       = Object.keys(autoAttachMap);
-  var indvAttachMap   = payload.individualAttachments || {};
-
-  for (var i = 0; i < targetRecipients.length; i += 1) {
-    var rec = targetRecipients[i];
-    if (!rec.email) {
-      errors.push({ recipientKey: rec.recipientKey, displayName: rec.displayName, error: 'メールアドレス未登録' });
-      continue;
-    }
-
-    try {
-      // 差し込みタグ置換
-      var mergeVars = { '氏名': rec.displayName, '事業所名': rec.officeName || '', '会員番号': rec.memberId || '' };
-      var personalSubject = renderMergeTags_(subject, mergeVars);
-      var personalBody = renderMergeTags_(body, mergeVars);
-
-      var allAttachments = commonAttachments.slice();
-
-      // Drive 自動添付（2026-10-13: 拡張子を除いたファイル名が氏名と完全一致するものだけ・docs/304 M1）。
-      // 以前は部分一致の先頭 1 件で、「山田太」さんに「山田太郎.pdf」が付くなど別人の書類を送りえた。
-      if (useAutoAttach && folderId && rec.name) {
-        var wantName = String(rec.name).replace(/[\s\u3000]+/g, '');
-        var matchedFiles = [];
-        for (var j = 0; j < fileNames.length; j += 1) {
-          var baseName = fileNames[j].replace(/\.[^.]+$/, '').replace(/[\s\u3000]+/g, '');
-          if (baseName === wantName) matchedFiles.push(autoAttachMap[fileNames[j]]);
-        }
-        if (matchedFiles.length === 1) {
-          try {
-            allAttachments.push(matchedFiles[0].getBlob());
-          } catch (be) {
-            // 添付を取れないまま送らない（添付なしで送って成功に数えていた）
-            errors.push({ recipientKey: rec.recipientKey, displayName: rec.displayName, error: '自動添付ファイルを取得できなかったため送信していません' });
-            continue;
-          }
-        } else if (matchedFiles.length > 1) {
-          errors.push({ recipientKey: rec.recipientKey, displayName: rec.displayName, error: '自動添付の候補が複数あるため送信していません（同じ名前のファイルが ' + matchedFiles.length + ' 件）' });
-          continue;
-        } else {
-          autoAttachMissed.push(rec.displayName);
-        }
-      }
-
-      // 個人追加添付
-      var indvAtt = indvAttachMap[String(rec.recipientKey)];
-      if (indvAtt) {
-        var indvBytes = Utilities.base64Decode(indvAtt.base64);
-        allAttachments.push(Utilities.newBlob(indvBytes, indvAtt.mimeType, indvAtt.name));
-      }
-
-      var bulkSendRes = deliverMail_('BULK_MAIL', rec.email, personalSubject, personalBody, {
-        from: from,
-        replyTo: from,
-        name: '枚方市介護支援専門員連絡協議会',
-        attachments: allAttachments,
-      });
-      if (bulkSendRes && bulkSendRes.sent) {
-        sentCount += 1;
-        if (bulkSendRes.mode && bulkSendRes.mode !== 'LIVE') deliveryMode = bulkSendRes.mode;
-      } else {
-        suppressedCount += 1;
-      }
-    } catch (e) {
-      errors.push({ recipientKey: rec.recipientKey, displayName: rec.displayName, error: e.message });
-    }
+  // ── 送る前の記録（鍵の中）。書けなければ 1 通も送らない。同じ操作ID の 2 回目は前の結果を返す ──
+  var recordSs = getOrCreateDatabase_();
+  var started = recordMailSendStart_(recordSs, operationId, 'sendBulkMemberMail', actorId,
+    { total: targetRecipients.length, excluded: excludedCount });
+  if (started.alreadyApplied) {
+    var prev = started.result || {};
+    return {
+      sent: Number(prev.sent || 0), total: Number(prev.total || 0), errors: [], autoAttachMissed: [],
+      logId: operationId, deliveryMode: String(prev.deliveryMode || 'LIVE'), suppressedCount: Number(prev.suppressed || 0),
+      excludedCount: Number(prev.excluded || 0), unsent: Number(prev.unsent || 0), unsentNames: [], retryKeys: [],
+      status: String(prev.status || ''), operationId: operationId, alreadyApplied: true,
+    };
   }
 
+  // ── 送信ループ（鍵の外・時間の上限まで） ─────────────────────────
+  var autoAttachMissed = [];
+  var fileNames       = Object.keys(autoAttachMap);
+  var indvAttachMap   = payload.individualAttachments || {};
+  var items = targetRecipients.map(function(r) {
+    return { key: String(r.recipientKey), name: r.displayName, email: r.email, rec: r, preError: r.email ? '' : 'メールアドレス未登録' };
+  });
+
+  var outcome = sendMailItemsWithinBudget_(items, startedAtMs, function(item) {
+    var rec = item.rec;
+    // 差し込みタグ置換
+    var mergeVars = { '氏名': rec.displayName, '事業所名': rec.officeName || '', '会員番号': rec.memberId || '' };
+    var personalSubject = renderMergeTags_(subject, mergeVars);
+    var personalBody = renderMergeTags_(body, mergeVars);
+
+    var allAttachments = commonAttachments.slice();
+
+    // Drive 自動添付（2026-10-13: 拡張子を除いたファイル名が氏名と完全一致するものだけ・docs/304 M1）。
+    // 以前は部分一致の先頭 1 件で、「山田太」さんに「山田太郎.pdf」が付くなど別人の書類を送りえた。
+    if (useAutoAttach && folderId && rec.name) {
+      var wantName = String(rec.name).replace(/[\s\u3000]+/g, '');
+      var matchedFiles = [];
+      for (var j = 0; j < fileNames.length; j += 1) {
+        var baseName = fileNames[j].replace(/\.[^.]+$/, '').replace(/[\s\u3000]+/g, '');
+        if (baseName === wantName) matchedFiles.push(autoAttachMap[fileNames[j]]);
+      }
+      if (matchedFiles.length === 1) {
+        try {
+          allAttachments.push(matchedFiles[0].getBlob());
+        } catch (be) {
+          // 添付を取れないまま送らない（添付なしで送って成功に数えていた）
+          throw new Error('自動添付ファイルを取得できなかったため送信していません');
+        }
+      } else if (matchedFiles.length > 1) {
+        throw new Error('自動添付の候補が複数あるため送信していません（同じ名前のファイルが ' + matchedFiles.length + ' 件）');
+      } else {
+        autoAttachMissed.push(rec.displayName);
+      }
+    }
+
+    // 個人追加添付
+    var indvAtt = indvAttachMap[String(rec.recipientKey)];
+    if (indvAtt) {
+      var indvBytes = Utilities.base64Decode(indvAtt.base64);
+      allAttachments.push(Utilities.newBlob(indvBytes, indvAtt.mimeType, indvAtt.name));
+    }
+
+    // 2026-07-03 是正: REDIRECT/SUPPRESS を「成功」と偽装しない（sendMailItemsWithinBudget_ が数える）
+    return deliverMail_('BULK_MAIL', rec.email, personalSubject, personalBody, {
+      from: from,
+      replyTo: from,
+      name: '枚方市介護支援専門員連絡協議会',
+      attachments: allAttachments,
+    });
+  });
+  var summary = mailSendSummary_(targetRecipients.length, outcome, { excluded: excludedCount, deliveryMode: outcome.deliveryMode });
+  var recorded = updateOperationRecordResult_(recordSs, operationId, summary);
+
   // ── T_メール送信ログ記録（append-only、個人情報なし） ────────────
-  // v259: getLogSs_() 経由でログSSに書き込む。バグ修正: 以前は引数ミスで書き込まれていなかった
-  var logId = Utilities.getUuid();
+  // v259: getLogSs_() 経由でログSSに書き込む。2026-12-20: ログID は操作ID（照会と送信ログを結び付ける）
+  var logId = operationId;
   var now   = new Date().toISOString();
   try {
     appendRowsByHeaders_(getLogSs_(), 'T_メール送信ログ', [{
@@ -2046,26 +2253,34 @@ function sendBulkMemberMail_(payload) {
       '送信者メール': from,
       '件名テンプレート': subject.substring(0, 200),
       '宛先数':       targetRecipients.length,
-      '成功数':       sentCount,
-      'エラー数':     errors.length,
+      '成功数':       outcome.sent,
+      'エラー数':     outcome.failed.length,
       // 2026-07-03 是正: REDIRECT 送信をログ上も区別する（実宛先未達を「成功」と記録しない）
-      '送信種別':     deliveryMode === 'REDIRECT' ? 'BULK_MEMBER_REDIRECT' : 'BULK_MEMBER',
+      '送信種別':     outcome.deliveryMode === 'REDIRECT' ? 'BULK_MEMBER_REDIRECT' : 'BULK_MEMBER',
       '削除フラグ':   false,
     }]);
   } catch (le) {
     Logger.log('sendBulkMemberMail_: ログ記録失敗: ' + le.message);
   }
 
-  return {
-    sent:             sentCount,
+  var answer = {
+    sent:             outcome.sent,
     total:            targetRecipients.length,
-    errors:           errors.map(function(e) { return e.displayName + ': ' + e.error; }),
+    errors:           outcome.failed.map(function(f) { return f.item.name + ': ' + f.error; }),
     autoAttachMissed: autoAttachMissed,
     logId:            logId,
-    deliveryMode:     deliveryMode,
-    suppressedCount:  suppressedCount,
+    deliveryMode:     outcome.deliveryMode,
+    suppressedCount:  outcome.suppressed,
     excludedCount:    excludedCount,
+    unsent:           outcome.unsent.length,
+    unsentNames:      outcome.unsent.map(function(item) { return item.name; }),
+    retryKeys:        mailRetryKeys_(outcome),
+    status:           summary.status,
+    operationId:      operationId,
+    alreadyApplied:   false,
   };
+  if (recorded !== 'APPLIED') answer.resultRecordFailed = true;
+  return answer;
 }
 
 /**

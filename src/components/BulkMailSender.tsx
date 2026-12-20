@@ -9,7 +9,8 @@ const recipientStateLabel = (r: BulkMailRecipient): string => (r.memberType === 
 import { AdminPermissionLevel, SystemSettings } from '../types';
 import { BulkMailRecipient, EmailSendLog } from '../shared/types';
 import { BULK_MAIL_MERGE_TAGS } from '../shared/mailTemplates';
-import { ApiClient } from '../services/api';
+import { ApiClient, type BulkMailSendResult } from '../services/api';
+import { useSubmitGuard } from '../shared/useSubmitGuard';
 import type { EmailTemplate } from '../types';
 import { matchesSearchQuery } from '../utils/search';
 import { resolveMailDeliveryState } from '../shared/mailDeliveryState';
@@ -84,10 +85,10 @@ const BulkMailSender: React.FC<BulkMailSenderProps> = ({ api, settings, adminPer
   // ── 確認・送信 ───────────────────────────────────────────────
   const [showConfirm, setShowConfirm]           = useState(false);
   const [sending, setSending]                   = useState(false);
-  const [sendResult, setSendResult]             = useState<{
-    sent: number; total: number; errors: string[]; autoAttachMissed: string[]; logId: string;
-    deliveryMode?: string; suppressedCount?: number; excludedCount?: number;
-  } | null>(null);
+  const [sendResult, setSendResult]             = useState<BulkMailSendResult | null>(null);
+  // 2026-12-20（TRD §3.3 W4・docs/340 §13.3）: 送信・書式の保存・削除の二重押しを、再描画を待たない同期の印で止める
+  const sendGuard = useSubmitGuard();
+  const templateGuard = useSubmitGuard();
   // 2026-10-13: 宛先を読み込んだ時の絞り込み条件。送信時、サーバは「今の条件」で宛先を取り直し、
   // 一致しない宛先を外す。読み込み後に条件を変えると、画面の宛先と実際の宛先が食い違っていた。
   const [loadedFilterKey, setLoadedFilterKey]   = useState('');
@@ -284,7 +285,7 @@ const BulkMailSender: React.FC<BulkMailSenderProps> = ({ api, settings, adminPer
   };
 
   // ── 送信 ─────────────────────────────────────────────────────
-  const handleSend = async () => {
+  const handleSend = () => sendGuard.run(async () => {
     setShowConfirm(false);
     setSending(true);
     setSendError(null);
@@ -310,6 +311,14 @@ const BulkMailSender: React.FC<BulkMailSenderProps> = ({ api, settings, adminPer
     } finally {
       setSending(false);
     }
+  });
+
+  // 送れなかった宛先・時間の上限で送っていない宛先だけを選び直す（docs/340 §13.3。送った人に 2 通目を送らない）
+  const selectRetryTargets = () => {
+    if (!sendResult?.retryKeys?.length) return;
+    setSelectedIds(new Set(sendResult.retryKeys));
+    setExcludedIds(new Set());
+    setSendResult(null);
   };
 
   // ── 送信ログ読み込み ─────────────────────────────────────────
@@ -674,7 +683,7 @@ const BulkMailSender: React.FC<BulkMailSenderProps> = ({ api, settings, adminPer
                   type="button"
                   disabled={templateSaving || templateLoadState === 'loading' || !templateSaveNameInput.trim()}
                   className="px-3 py-1 text-xs rounded bg-primary-600 text-white hover:bg-primary-700 disabled:opacity-50 whitespace-nowrap"
-                  onClick={async () => {
+                  onClick={() => templateGuard.run(async () => {
                     if (!templateSaveNameInput.trim()) return;
                     setTemplateSaving(true);
                     try {
@@ -689,12 +698,12 @@ const BulkMailSender: React.FC<BulkMailSenderProps> = ({ api, settings, adminPer
                       });
                       setShowTemplateSaveForm(false);
                       setTemplateSaveNameInput('');
-                    } catch {
-                      alert('テンプレートの保存に失敗しました。');
+                    } catch (e) {
+                      alert('テンプレートの保存に失敗しました。' + (e instanceof Error ? `\n${e.message}` : ''));
                     } finally {
                       setTemplateSaving(false);
                     }
-                  }}
+                  })}
                 >{templateSaving ? '保存中…' : '保存'}</button>
                 <button
                   type="button"
@@ -733,15 +742,17 @@ const BulkMailSender: React.FC<BulkMailSenderProps> = ({ api, settings, adminPer
                       className="px-2 py-0.5 rounded border border-red-300 text-red-600 hover:bg-red-50 whitespace-nowrap disabled:opacity-50"
                       onClick={async () => {
                         if (!window.confirm(`「${t.name}」を削除しますか？`)) return;
-                        setTemplateDeleting(t.id);
-                        try {
-                          await api.deleteBulkMailTemplate(t.id);
-                          setTemplates(prev => prev.filter(x => x.id !== t.id));
-                        } catch {
-                          alert('テンプレートの削除に失敗しました。');
-                        } finally {
-                          setTemplateDeleting(null);
-                        }
+                        await templateGuard.run(async () => {
+                          setTemplateDeleting(t.id);
+                          try {
+                            await api.deleteBulkMailTemplate(t.id);
+                            setTemplates(prev => prev.filter(x => x.id !== t.id));
+                          } catch (e) {
+                            alert('テンプレートの削除に失敗しました。' + (e instanceof Error ? `\n${e.message}` : ''));
+                          } finally {
+                            setTemplateDeleting(null);
+                          }
+                        });
                       }}
                     >{templateDeleting === t.id ? '…' : '削除'}</button>
                   </li>
@@ -802,7 +813,7 @@ const BulkMailSender: React.FC<BulkMailSenderProps> = ({ api, settings, adminPer
         <div className="flex items-center gap-4">
           <button
             type="button"
-            disabled={sendBlockReasons.length > 0 || sending}
+            disabled={sendBlockReasons.length > 0 || sending || sendGuard.busy}
             onClick={() => setShowConfirm(true)}
             className={`${btnCls} bg-primary-600 text-white hover:bg-primary-700`}
           >
@@ -903,6 +914,31 @@ const BulkMailSender: React.FC<BulkMailSenderProps> = ({ api, settings, adminPer
                     {sendResult.autoAttachMissed.map((n, i) => <li key={i}>{n}</li>)}
                   </ul>
                 </div>
+              )}
+              {(sendResult.unsent ?? 0) > 0 && (
+                <p className="text-sm text-amber-800 bg-amber-50 rounded p-3">
+                  ⚠ 時間の上限のため、{sendResult.unsent}名にはまだ送っていません{sendResult.unsentNames?.length ? `（${sendResult.unsentNames.join('、')}）` : ''}。
+                </p>
+              )}
+              {sendResult.status === 'SENDING' && (
+                <p className="text-sm text-amber-800 bg-amber-50 rounded p-3">
+                  ⚠ 前の送信の途中で結果が分からなくなりました（操作ID: {sendResult.operationId || '不明'}）。誰に届いたか分からないため、同じ内容を送り直さないでください。
+                </p>
+              )}
+              {sendResult.alreadyApplied && sendResult.status !== 'SENDING' && (
+                <p className="text-sm text-slate-600">この送信は前に受け付け済みです。もう一度は送っていません。</p>
+              )}
+              {sendResult.resultRecordFailed && (
+                <p className="text-sm text-amber-800">送信は終わりましたが、送った件数の記録を書き直せませんでした。</p>
+              )}
+              {(sendResult.retryKeys?.length ?? 0) > 0 && (
+                <button
+                  type="button"
+                  onClick={selectRetryTargets}
+                  className="inline-flex min-h-[44px] items-center px-3 py-2 text-xs rounded border border-slate-300 bg-white hover:bg-slate-50"
+                >
+                  送れなかった宛先だけを選ぶ（{sendResult.retryKeys!.length}名）
+                </button>
               )}
             </>
           )}

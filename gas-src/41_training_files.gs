@@ -133,11 +133,19 @@ function regenerateThumbnailForTraining_(payload) {
     if (!newThumbUrl) {
       return { trainingId: trainingId, thumbnailUrl: '', thumbnailGenerationStatus: 'pending', reason: 'thumbnail_not_ready' };
     }
-    updateTrainingThumbnailUrlByRowId_(ss, trainingId, newThumbUrl);
-    if (oldThumb) trashFileFromUrlIfPossible_(oldThumb);
-    clearAllDataCache_();
-    clearAdminDashboardCache_();
-    clearTrainingManagementCache_();
+    // 2026-12-20（docs/340 §13・W2・W5）: PNG を作るのは鍵の外（PDF の変換を最大 25 秒待つ）。
+    // 研修の行は鍵の中で読み直し、URL と更新日時を 1 回で書く。書けなかったら新しい PNG をゴミ箱へ移し、
+    // 書けたか分からないときは残す（行が新しい PNG を指しているかもしれない）。古い PNG は書けた後に移す
+    var status = writeTrainingThumbnailUrl_(ss, trainingId, newThumbUrl);
+    if (status === 'NOT_APPLIED' || status === 'NOT_FOUND') {
+      trashFileFromUrlIfPossible_(newThumbUrl);
+      return { trainingId: trainingId, thumbnailUrl: '', thumbnailGenerationStatus: 'failed', reason: status === 'NOT_FOUND' ? 'training_not_found' : 'write_failed' };
+    }
+    if (status !== 'APPLIED') {
+      return { trainingId: trainingId, thumbnailUrl: '', thumbnailGenerationStatus: 'failed', reason: 'write_unknown' };
+    }
+    if (oldThumb && oldThumb !== newThumbUrl) trashFileFromUrlIfPossible_(oldThumb);
+    clearTrainingCachesSafely_();
     return { trainingId: trainingId, thumbnailUrl: newThumbUrl, thumbnailGenerationStatus: 'generated' };
   } catch (e) {
     Logger.log('regenerateThumbnailForTraining_: error trainingId=' + trainingId + ' msg=' + e.message);
@@ -387,6 +395,20 @@ function regenerateAllThumbnails(payload) {
   clearAdminDashboardCache_();
   clearTrainingManagementCache_();
   return result;
+}
+
+// 研修の案内状サムネイルURL と更新日時を、鍵の中で読み直してから 1 回の一括書き込みで書く（記録なし・1 行の上書き）。
+// 戻り: 'APPLIED' / 'NOT_APPLIED' / 'UNKNOWN' / 'NOT_FOUND'（研修が無い・削除された）。列の欠け・ID の重複は止めて知らせる
+function writeTrainingThumbnailUrl_(ss, trainingId, thumbUrl) {
+  return withScriptWriteLock_(function() {
+    var table = readTableForWrite_(ss, TRAINING_TABLE_, ['研修ID', '案内状サムネイルURL', '更新日時', '削除フラグ'], '研修の登録');
+    var found = findUniqueRowForWrite_(ss, table, '研修ID', trainingId, '研修の登録');
+    if (!found || toBoolean_(found.row['削除フラグ'])) return 'NOT_FOUND';
+    var tx = createSheetWriteTx_(ss);
+    tx.headers[TRAINING_TABLE_] = table.headers;
+    txUpdateFoundRow_(tx, TRAINING_TABLE_, found, { '案内状サムネイルURL': thumbUrl, '更新日時': new Date().toISOString() });
+    return txCommit_(tx).status;
+  });
 }
 
 function updateTrainingThumbnailUrlByRowId_(ss, trainingId, thumbUrl) {
