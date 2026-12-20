@@ -1,4 +1,4 @@
-// BUILD_INPUT_SHA256: 08949041e1040827d06a81deb5448557822c83ae9545a2f24733382e0f0090cf
+// BUILD_INPUT_SHA256: dd31659a416e2cb7174a70147ef02b6165439b4cdf05fd91437b4bc92a74327b
 // gas-src/00_core_env.gs — 環境（本番かどうか）・DB の ID・設定のキー。
 // build はこのフォルダの .gs を名前順につなげてから 3 つの split を作る（scripts/lib/gas-source.mjs）。
 
@@ -21262,6 +21262,11 @@ function normalizeClaimRecord_(record) {
   if (!String(out['数量'] || '').trim()) out['数量'] = 1;
   if (!String(out['単価'] || '').trim()) out['単価'] = Number(out['請求金額'] || 0);
   if (!String(out['業務分類コード'] || '').trim()) out['業務分類コード'] = '';
+  // 活動日はシートで日付の値になる（文字列の日付も日付として書くため）。そのまま返すと
+  // 画面に UTC の時刻（東京の前日の 15 時）が出る。東京の日付の文字列にして返す。
+  if (Object.prototype.toString.call(out['活動日']) === '[object Date]') {
+    out['活動日'] = Utilities.formatDate(out['活動日'], 'Asia/Tokyo', 'yyyy-MM-dd');
+  }
   return out;
 }
 

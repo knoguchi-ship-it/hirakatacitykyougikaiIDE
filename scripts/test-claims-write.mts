@@ -162,6 +162,7 @@ function load(db: ReturnType<typeof newDb>, boundary: 'member' | 'admin') {
       getUuid: function() { deps.uuid += 1; return 'UUID-' + deps.uuid; },
       base64Decode: function(s) { return Array.from(Buffer.from(String(s), 'base64')); },
       newBlob: function(bytes, mime, name) { return { bytes: bytes, mime: mime, name: name }; },
+      formatDate: function(d, tz, fmt) { if (tz !== 'Asia/Tokyo' || fmt !== 'yyyy-MM-dd') throw new Error('formatDate ' + tz + ' ' + fmt); return new Date(d.getTime() + 9 * 3600000).toISOString().slice(0, 10); },
     };
     var Logger = { log: function() {} };
     var console = { log: function() {}, warn: function() {}, error: function() {} };
@@ -756,3 +757,14 @@ test('★配線: 会員・管理の生成物に新しい書き込みが入って
   assert.notEqual(at, -1);
   assert.ok(memberCode.slice(at, at + 6000).includes('runOfficerMoneyWrite_('), '会員の生成物の添付が古い');
 });
+
+test('請求の読み出し: 活動日が日付の値でも yyyy-MM-dd（東京）で返す（2026-12-20 ステージングで前日の UTC の時刻が出た）', () => {
+  const db = newDb();
+  const { gas } = load(db, 'member');
+  // 東京の 2026-12-19 0 時 = UTC の 2026-12-18 15 時。シートは日付の文字列を日付の値にして持つ
+  const asDate = gas.normalizeClaimRecord_({ '請求ID': 'C1', '活動日': new Date('2026-12-18T15:00:00.000Z') });
+  assert.equal(asDate['活動日'], '2026-12-19');
+  const asText = gas.normalizeClaimRecord_({ '請求ID': 'C2', '活動日': '2026-12-19' });
+  assert.equal(asText['活動日'], '2026-12-19', '文字列はそのまま');
+});
+
