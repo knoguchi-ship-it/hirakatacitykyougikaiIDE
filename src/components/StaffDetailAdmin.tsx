@@ -1,6 +1,7 @@
 ﻿import React, { useState } from 'react';
 import { Staff, StaffRole } from '../types';
 import { api } from '../services/api';
+import { useSubmitGuard } from '../shared/useSubmitGuard';
 import MasterOptionList from './MasterOptionList';
 import { normalizeKana } from '../utils/kanaNormalize';
 
@@ -64,6 +65,8 @@ const StaffDetailAdmin: React.FC<StaffDetailAdminProps> = ({ staff, memberId, of
   // v372.5: 状態変更時の確認モーダル制御
   const initialStatus = staff.status || 'ENROLLED';
   const [saving, setSaving] = useState(false);
+  // 2026-12-20（UI/UX §7・TRD §3.3 W4・docs/340 §11）: 送信中の 2 回目の押下を同期の印で弾き、保存・「戻る」を止める
+  const { busy: submitting, run: runGuarded } = useSubmitGuard();
   const [error, setError] = useState<string | null>(null);
   const [touched, setTouched] = useState<Record<string, boolean>>({});
   const [validationErrors, setValidationErrors] = useState<Record<string, string>>({});
@@ -146,7 +149,7 @@ const StaffDetailAdmin: React.FC<StaffDetailAdminProps> = ({ staff, memberId, of
     setStatusConfirmPending(null);
   };
 
-  const performSave = async () => {
+  const performSave = () => runGuarded(async () => {
     setSaving(true);
     try {
       // v376: kana 列を全角カタカナに正規化
@@ -177,7 +180,7 @@ const StaffDetailAdmin: React.FC<StaffDetailAdminProps> = ({ staff, memberId, of
       setSaving(false);
       setStatusConfirmPending(null);
     }
-  };
+  });
 
   const handleSave = async () => {
     setError(null);
@@ -204,7 +207,8 @@ const StaffDetailAdmin: React.FC<StaffDetailAdminProps> = ({ staff, memberId, of
       <nav aria-label="パンくず">
         <button
           onClick={onBack}
-          className="text-sm text-primary-600 hover:underline focus:outline-none focus:ring-2 focus:ring-primary-500 rounded"
+          disabled={submitting}
+          className="text-sm text-primary-600 hover:underline focus:outline-none focus:ring-2 focus:ring-primary-500 rounded disabled:opacity-50 disabled:cursor-not-allowed"
         >
           &larr; 事業所職員一覧に戻る
         </button>
@@ -447,7 +451,7 @@ const StaffDetailAdmin: React.FC<StaffDetailAdminProps> = ({ staff, memberId, of
       <div className="flex justify-end">
         <button
           onClick={handleSave}
-          disabled={saving}
+          disabled={saving || submitting}
           className="px-6 py-2 bg-primary-600 text-white rounded-lg hover:bg-primary-700 focus:outline-none focus:ring-2 focus:ring-primary-500 disabled:opacity-50"
         >
           {saving ? '保存中...' : '保存'}

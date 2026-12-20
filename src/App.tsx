@@ -28,6 +28,7 @@ import StaffDetailAdmin from './components/StaffDetailAdmin';
 import { AdminDashboardData, AdminDashboardMemberRow, AdminDashboardStaffRow, AdminPermissionData, AdminPermissionEntry, AdminPermissionLevel, Member, MemberType, Staff, StaffRole, SystemSettings, Training, TrainingFieldConfig, DEFAULT_FIELD_CONFIG, RoleDefinition, MenuRegistryEntry, Regulation, ScreenTextTemplate, ScreenTextTemplatePurpose } from './types';
 import { TRAINING_OPTIONAL_FIELD_DEFS } from './components/TrainingManagement';
 import { api, type AdminLoginResult, type MemberLoginResult, type MemberPortalLookup } from './services/api';
+import { createSubmitGuard } from './shared/operationOutcome';
 import ScreenTextTemplatePicker from './components/ScreenTextTemplatePicker';
 import { canAccessMenu, canUseLinePost, canManageLinePost } from './shared/rbac-util';
 import { callApi, setApiPreviewRole } from './shared/api-base';
@@ -749,6 +750,9 @@ const App: React.FC = () => {
   const [businessStaffStatusFilter, setBusinessStaffStatusFilter] = useState<BusinessStaffStatusFilter>('ALL');
   const [businessStaffDrafts, setBusinessStaffDrafts] = useState<Record<string, BusinessStaffDraft>>({});
   const [businessStaffSaving, setBusinessStaffSaving] = useState(false);
+  // 2026-12-20（UI/UX §7・TRD §3.3 W4・docs/340 §11）: 職員の一覧の保存は、再描画を待たない印で 2 回目の押下を止める（操作ID は api.updateStaff がつける）
+  const businessStaffSaveGuardRef = useRef<ReturnType<typeof createSubmitGuard> | null>(null);
+  if (!businessStaffSaveGuardRef.current) businessStaffSaveGuardRef.current = createSubmitGuard();
   const [businessStaffSaveMessage, setBusinessStaffSaveMessage] = useState<string | null>(null);
   const [businessStaffSaveError, setBusinessStaffSaveError] = useState<string | null>(null);
   const [selectedMemberForDetailId, setSelectedMemberForDetailId] = useState<string | null>(null);
@@ -1662,7 +1666,7 @@ const App: React.FC = () => {
     setCurrentView('staff-detail');
   };
 
-  const saveBusinessStaffDrafts = async () => {
+  const saveBusinessStaffDrafts = () => businessStaffSaveGuardRef.current!.run(async () => {
     if (dirtyBusinessStaffRows.length === 0 || businessStaffSaving) return;
     const invalidRow = dirtyBusinessStaffRows.find(row => (
       !row.draft.name.trim()
@@ -1708,7 +1712,7 @@ const App: React.FC = () => {
     } finally {
       setBusinessStaffSaving(false);
     }
-  };
+  });
 
   const memberPageTypeLabel = useMemo(() => {
     if (!currentIdentity) return '未選択';

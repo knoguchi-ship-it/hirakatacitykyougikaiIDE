@@ -6,6 +6,7 @@ import MasterOptionList from './MasterOptionList';
 import { EMAIL_PATTERN, CARE_MANAGER_NO_PATTERN, CARE_MANAGER_NO_RELAXED_PATTERN, POSTAL_CODE_PATTERN, PHONE_PATTERN } from '../shared/validators';
 import { AnnualFeeRecord, Member, MemberType, PaymentStatus, Staff, StaffRole, AdminDashboardMemberRow, ConvertMemberTypePayload, ConvertMemberTypeResult } from '../types';
 import { api } from '../services/api';
+import { useSubmitGuard } from '../shared/useSubmitGuard';
 import PostalCodeInput from './PostalCodeInput';
 import { matchesSearchQuery } from '../utils/search';
 import { isValidFullwidthKatakana, normalizeKana } from '../utils/kanaNormalize';
@@ -291,6 +292,9 @@ const MemberDetailAdmin: React.FC<MemberDetailAdminProps> = ({ member, businessM
     else setSuccessMsg(message);
   };
   const [actionLoading, setActionLoading] = useState<string | null>(null);
+  // 2026-12-20（UI/UX §7・TRD §3.3 W4・docs/340 §11）: 保存・退会・除籍・職員の権限と状態・認証の操作は送信中に止める。
+  // 2 回目の押下は同期の印で弾き（createSubmitGuard）、submitting は画面の表示（ボタン・「戻る」を止める）にだけ使う
+  const { busy: submitting, run: runGuarded } = useSubmitGuard();
   // v376.55/56: パスワード管理 — 認証アカウント一覧（発行済/未発行）/ 発行・リセット結果モーダル
   const [authAccounts, setAuthAccounts] = useState<Array<{ issued: boolean; authId: string; loginId: string; method: string; active: boolean; locked: boolean; unit: 'MEMBER' | 'STAFF'; memberId: string; staffId: string; personName: string }> | null>(null);
   const [authAccountsLoading, setAuthAccountsLoading] = useState(false);
@@ -682,21 +686,26 @@ const MemberDetailAdmin: React.FC<MemberDetailAdminProps> = ({ member, businessM
     if (!isStaffDirty) {
       delete payload.staff;
     }
-    try {
-      setSaving(true);
-      setError(null);
-      setSuccessMsg(null);
-      await api.updateMember(payload as Member);
-      setForm(nextForm as EditableMemberForm);
-      setInitialSnapshot(normalizeEditableMember(nextForm as EditableMemberForm));
-      setDraftStaffErrors({});
-      setSuccessMsg('会員情報を更新しました。');
-      onSaved(nextForm);
-    } catch (e) {
-      showError(e instanceof Error ? e.message : '保存に失敗しました。');
-    } finally {
-      setSaving(false);
-    }
+    await runGuarded(async () => {
+      try {
+        setSaving(true);
+        setError(null);
+        setSuccessMsg(null);
+        const saved = await api.updateMember(payload as Member);
+        setForm(nextForm as EditableMemberForm);
+        setInitialSnapshot(normalizeEditableMember(nextForm as EditableMemberForm));
+        setDraftStaffErrors({});
+        // 監査ログ（別のスプレッドシート）を書けなくても保存は済んでいる（データ・IF §15.8・TRD §3.3 E2）
+        setSuccessMsg(saved?.auditLogFailed
+          ? '会員情報を更新しました。ただし監査ログを書けませんでした（システム担当に通知済み）。'
+          : '会員情報を更新しました。');
+        onSaved(nextForm);
+      } catch (e) {
+        showError(e instanceof Error ? e.message : '保存に失敗しました。');
+      } finally {
+        setSaving(false);
+      }
+    });
   };
 
   const updateAnnualFeeDraft = (year: number, patch: Partial<AnnualFeeEditDraft>) => {
@@ -794,18 +803,20 @@ const MemberDetailAdmin: React.FC<MemberDetailAdminProps> = ({ member, businessM
 
   const handleResetPassword = async (authId: string, loginId: string) => {
     if (!confirm(`ログインID「${loginId}」のパスワードをリセットしますか？\n\n新しいパスワードが発行され、現在のパスワードは無効になります。ロックも解除されます。`)) return;
-    try {
-      setActionLoading('reset-' + authId);
-      setError(null);
-      const res = await api.adminResetMemberPassword(authId);
-      setResetResult({ loginId: res.loginId, newPassword: res.newPassword, issued: false });
-      // 一覧のロック状態表示を更新（再取得）
-      await handleLoadAuthAccounts();
-    } catch (e) {
-      showError(e instanceof Error ? e.message : 'パスワードリセットに失敗しました。');
-    } finally {
-      setActionLoading(null);
-    }
+    await runGuarded(async () => {
+      try {
+        setActionLoading('reset-' + authId);
+        setError(null);
+        const res = await api.adminResetMemberPassword(authId);
+        setResetResult({ loginId: res.loginId, newPassword: res.newPassword, issued: false });
+        // 一覧のロック状態表示を更新（再取得）
+        await handleLoadAuthAccounts();
+      } catch (e) {
+        showError(e instanceof Error ? e.message : 'パスワードリセットに失敗しました。');
+      } finally {
+        setActionLoading(null);
+      }
+    });
   };
 
   // v376.78: ロックだけを解除する（パスワードは変えない）。
@@ -813,49 +824,55 @@ const MemberDetailAdmin: React.FC<MemberDetailAdminProps> = ({ member, businessM
   // 利用者へ新しいパスワードを伝え直す必要があった（SOW U-26）。
   const handleUnlockAccount = async (authId: string, loginId: string) => {
     if (!confirm(`ログインID「${loginId}」のロックを解除しますか？\n\nパスワードは変わりません。失敗回数を 0 に戻し、ロックを解除します。`)) return;
-    try {
-      setActionLoading('unlock-' + authId);
-      setError(null);
-      await api.adminUnlockMemberAccount(authId);
-      await handleLoadAuthAccounts();
-    } catch (e) {
-      showError(e instanceof Error ? e.message : 'ロックの解除に失敗しました。');
-    } finally {
-      setActionLoading(null);
-    }
+    await runGuarded(async () => {
+      try {
+        setActionLoading('unlock-' + authId);
+        setError(null);
+        await api.adminUnlockMemberAccount(authId);
+        await handleLoadAuthAccounts();
+      } catch (e) {
+        showError(e instanceof Error ? e.message : 'ロックの解除に失敗しました。');
+      } finally {
+        setActionLoading(null);
+      }
+    });
   };
 
   // v376.56: 未発行ユニットへログインID+初期パスワードを発行
   const handleIssueCredential = async (unitMemberId: string, unitStaffId: string, personName: string) => {
     if (!confirm(`${personName || '(氏名なし)'} にログインID・初期パスワードを新規発行しますか？\n\nログインIDと初期パスワードが生成されます。`)) return;
-    try {
-      setActionLoading('issue-' + (unitStaffId || 'self'));
-      setError(null);
-      const res = await api.adminIssueMemberCredential(unitMemberId, unitStaffId || undefined);
-      setResetResult({ loginId: res.loginId, newPassword: res.newPassword, issued: true });
-      await handleLoadAuthAccounts();
-    } catch (e) {
-      showError(e instanceof Error ? e.message : '認証アカウントの発行に失敗しました。');
-    } finally {
-      setActionLoading(null);
-    }
+    await runGuarded(async () => {
+      try {
+        setActionLoading('issue-' + (unitStaffId || 'self'));
+        setError(null);
+        const res = await api.adminIssueMemberCredential(unitMemberId, unitStaffId || undefined);
+        setResetResult({ loginId: res.loginId, newPassword: res.newPassword, issued: true });
+        await handleLoadAuthAccounts();
+      } catch (e) {
+        showError(e instanceof Error ? e.message : '認証アカウントの発行に失敗しました。');
+      } finally {
+        setActionLoading(null);
+      }
+    });
   };
 
   // ── 退会処理（個人/賛助 即時退会） ──
   const handleWithdraw = async () => {
     if (!confirm('会員を退会処理しますか？この操作は会員の状態を「退会済」に変更し、ログインアカウントを無効化します。')) return;
-    try {
-      setActionLoading('withdraw');
-      setError(null);
-      await api.withdrawMember(String(form.id));
-      finishWithNotice('退会処理が完了しました。');
-      onSaved();
-      onBack();
-    } catch (e) {
-      showError(e instanceof Error ? e.message : '退会処理に失敗しました。');
-    } finally {
-      setActionLoading(null);
-    }
+    await runGuarded(async () => {
+      try {
+        setActionLoading('withdraw');
+        setError(null);
+        await api.withdrawMember(String(form.id));
+        finishWithNotice('退会処理が完了しました。');
+        onSaved();
+        onBack();
+      } catch (e) {
+        showError(e instanceof Error ? e.message : '退会処理に失敗しました。');
+      } finally {
+        setActionLoading(null);
+      }
+    });
   };
 
   // ── v126: 事業所会員の予約退会（翌年度4/1無効化） ──
@@ -872,52 +889,58 @@ const MemberDetailAdmin: React.FC<MemberDetailAdminProps> = ({ member, businessM
       `・年度末までキャンセル可能です\n\n` +
       `よろしいですか？`
     )) return;
-    try {
-      setActionLoading('scheduleWithdraw');
-      setError(null);
-      await api.scheduleWithdrawMember(String(form.id));
-      finishWithNotice(`退会を予約しました（${nextFyDate}に無効化されます）。`);
-      onSaved();
-      onBack();
-    } catch (e) {
-      showError(e instanceof Error ? e.message : '退会予約に失敗しました。');
-    } finally {
-      setActionLoading(null);
-    }
+    await runGuarded(async () => {
+      try {
+        setActionLoading('scheduleWithdraw');
+        setError(null);
+        await api.scheduleWithdrawMember(String(form.id));
+        finishWithNotice(`退会を予約しました（${nextFyDate}に無効化されます）。`);
+        onSaved();
+        onBack();
+      } catch (e) {
+        showError(e instanceof Error ? e.message : '退会予約に失敗しました。');
+      } finally {
+        setActionLoading(null);
+      }
+    });
   };
 
   // ── v126: 予約退会キャンセル ──
   const handleCancelScheduledWithdraw = async () => {
     if (!confirm('退会予定をキャンセルしますか？会員状態が「在籍中」に戻ります。')) return;
-    try {
-      setActionLoading('cancelWithdraw');
-      setError(null);
-      await api.cancelScheduledWithdraw(String(form.id));
-      finishWithNotice('退会予定をキャンセルしました。');
-      onSaved();
-      onBack();
-    } catch (e) {
-      showError(e instanceof Error ? e.message : '退会キャンセルに失敗しました。');
-    } finally {
-      setActionLoading(null);
-    }
+    await runGuarded(async () => {
+      try {
+        setActionLoading('cancelWithdraw');
+        setError(null);
+        await api.cancelScheduledWithdraw(String(form.id));
+        finishWithNotice('退会予定をキャンセルしました。');
+        onSaved();
+        onBack();
+      } catch (e) {
+        showError(e instanceof Error ? e.message : '退会キャンセルに失敗しました。');
+      } finally {
+        setActionLoading(null);
+      }
+    });
   };
 
   // ── 除籍処理 ──
   const handleRemoveStaff = async (staffId: string, staffName: string) => {
     if (!confirm(`${staffName} を事業所から除籍しますか？ログインアカウントは無効化されます。`)) return;
-    try {
-      setActionLoading('remove-' + staffId);
-      setError(null);
-      await api.removeStaffFromOffice(String(form.id), staffId);
-      finishWithNotice(`${staffName} を除籍しました。`);
-      onSaved();
-      onBack();
-    } catch (e) {
-      showError(e instanceof Error ? e.message : '除籍処理に失敗しました。');
-    } finally {
-      setActionLoading(null);
-    }
+    await runGuarded(async () => {
+      try {
+        setActionLoading('remove-' + staffId);
+        setError(null);
+        await api.removeStaffFromOffice(String(form.id), staffId);
+        finishWithNotice(`${staffName} を除籍しました。`);
+        onSaved();
+        onBack();
+      } catch (e) {
+        showError(e instanceof Error ? e.message : '除籍処理に失敗しました。');
+      } finally {
+        setActionLoading(null);
+      }
+    });
   };
 
   // 2026-10-31: 応答が失われて照会で反映済みと分かったとき・同じ操作が反映済みだったときの添え書き（docs/316 §6）
@@ -1060,45 +1083,47 @@ const MemberDetailAdmin: React.FC<MemberDetailAdminProps> = ({ member, businessM
       if (!confirm(msg)) return;
     }
 
-    const saveKey = `${staff.id}-${field}`;
-    setInlineSaving(prev => ({ ...prev, [saveKey]: true }));
-    try {
-      const result = await api.updateStaff({
-        staffId: staff.id,
-        memberId: String(form.id),
-        lastName: staff.lastName || '',
-        firstName: staff.firstName || '',
-        lastKana: staff.lastKana || '',
-        firstKana: staff.firstKana || '',
-        name: staff.name || '',
-        kana: staff.kana || '',
-        email: staff.email || '',
-        careManagerNumber: staff.careManagerNumber || '',
-        role: field === 'role' ? newValue : staff.role,
-        status: field === 'status' ? newValue : staff.status,
-        joinedDate: staff.joinedDate || '',
-        mailingPreference: staff.mailingPreference || 'YES',
-      });
-      // サーバー応答を反映（除籍時の権限強制降格を即時反映）
-      const nextForm = {
-        ...form,
-        staff: ((form.staff as Staff[]) || []).map(s =>
-          s.id === staff.id ? {
-            ...s,
-            [field]: newValue,
-            ...(result.role != null ? { role: result.role } : {}),
-            ...(result.status != null ? { status: result.status } : {}),
-          } : s
-        ),
-      } as EditableMemberForm;
-      setForm(nextForm);
-      setInitialSnapshot(normalizeEditableMember(nextForm));
-      onSaved({ ...(nextForm as Member), staff: sanitizeStaffList((nextForm.staff as EditableStaff[]) || []) });
-    } catch (e) {
-      showError(e instanceof Error ? e.message : `${staff.name}の更新に失敗しました。`);
-    } finally {
-      setInlineSaving(prev => ({ ...prev, [saveKey]: false }));
-    }
+    await runGuarded(async () => {
+      const saveKey = `${staff.id}-${field}`;
+      setInlineSaving(prev => ({ ...prev, [saveKey]: true }));
+      try {
+        const result = await api.updateStaff({
+          staffId: staff.id,
+          memberId: String(form.id),
+          lastName: staff.lastName || '',
+          firstName: staff.firstName || '',
+          lastKana: staff.lastKana || '',
+          firstKana: staff.firstKana || '',
+          name: staff.name || '',
+          kana: staff.kana || '',
+          email: staff.email || '',
+          careManagerNumber: staff.careManagerNumber || '',
+          role: field === 'role' ? newValue : staff.role,
+          status: field === 'status' ? newValue : staff.status,
+          joinedDate: staff.joinedDate || '',
+          mailingPreference: staff.mailingPreference || 'YES',
+        });
+        // サーバー応答を反映（除籍時の権限強制降格を即時反映）
+        const nextForm = {
+          ...form,
+          staff: ((form.staff as Staff[]) || []).map(s =>
+            s.id === staff.id ? {
+              ...s,
+              [field]: newValue,
+              ...(result.role != null ? { role: result.role } : {}),
+              ...(result.status != null ? { status: result.status } : {}),
+            } : s
+          ),
+        } as EditableMemberForm;
+        setForm(nextForm);
+        setInitialSnapshot(normalizeEditableMember(nextForm));
+        onSaved({ ...(nextForm as Member), staff: sanitizeStaffList((nextForm.staff as EditableStaff[]) || []) });
+      } catch (e) {
+        showError(e instanceof Error ? e.message : `${staff.name}の更新に失敗しました。`);
+      } finally {
+        setInlineSaving(prev => ({ ...prev, [saveKey]: false }));
+      }
+    });
   };
 
   const staffList = ((form.staff as EditableStaff[]) || []);
@@ -1173,7 +1198,7 @@ const MemberDetailAdmin: React.FC<MemberDetailAdminProps> = ({ member, businessM
   return (
     <div className="space-y-6">
       <div className="flex items-center gap-4">
-        <button onClick={onBack} className="text-sm text-primary-600 hover:underline">&larr; 会員一覧に戻る</button>
+        <button onClick={onBack} disabled={submitting} className="text-sm text-primary-600 hover:underline disabled:opacity-50 disabled:cursor-not-allowed">&larr; 会員一覧に戻る</button>
         <h2 className="text-2xl font-bold text-slate-800">会員詳細編集</h2>
         <span className="text-sm text-slate-500">会員ID: {form.id}</span>
       </div>
@@ -1866,7 +1891,7 @@ const MemberDetailAdmin: React.FC<MemberDetailAdminProps> = ({ member, businessM
                     <select
                       value={s.role}
                       onChange={e => handleInlineStaffUpdate(s, 'role', e.target.value)}
-                      disabled={!!inlineSaving[`${s.id}-role`] || s.status === 'LEFT'}
+                      disabled={submitting || !!inlineSaving[`${s.id}-role`] || s.status === 'LEFT'}
                       className="border border-slate-300 rounded px-2 py-1 text-sm bg-white focus:ring-2 focus:ring-primary-500 focus:outline-none disabled:opacity-50"
                       aria-label={`${s.name} の区分`}
                     >
@@ -1878,7 +1903,7 @@ const MemberDetailAdmin: React.FC<MemberDetailAdminProps> = ({ member, businessM
                     <select
                       value={s.status}
                       onChange={e => handleInlineStaffUpdate(s, 'status', e.target.value)}
-                      disabled={!!inlineSaving[`${s.id}-status`]}
+                      disabled={submitting || !!inlineSaving[`${s.id}-status`]}
                       className={`border rounded px-2 py-1 text-sm bg-white focus:ring-2 focus:ring-primary-500 focus:outline-none disabled:opacity-50 ${
                         s.status === 'LEFT' ? 'border-red-300 text-red-600' : 'border-green-300 text-green-700'
                       }`}
@@ -1900,7 +1925,7 @@ const MemberDetailAdmin: React.FC<MemberDetailAdminProps> = ({ member, businessM
                     {s.status !== 'LEFT' && s.role !== 'REPRESENTATIVE' && (
                       <button
                         onClick={() => handleRemoveStaff(s.id, s.name)}
-                        disabled={actionLoading === 'remove-' + s.id}
+                        disabled={submitting || actionLoading === 'remove-' + s.id}
                         className="px-2 py-1 rounded border border-red-300 text-red-600 text-xs hover:bg-red-50 disabled:opacity-50"
                       >
                         {actionLoading === 'remove-' + s.id ? '処理中...' : '除籍'}
@@ -1924,12 +1949,12 @@ const MemberDetailAdmin: React.FC<MemberDetailAdminProps> = ({ member, businessM
       <div className="flex gap-3">
         <button
           onClick={handleSave}
-          disabled={saving || !isDirty}
+          disabled={submitting || saving || !isDirty}
           className="px-6 py-3 rounded-lg bg-primary-600 text-white font-medium hover:bg-primary-700 disabled:opacity-50"
         >
           {saving ? '保存中...' : isDirty ? '保存' : '変更なし'}
         </button>
-        <button onClick={onBack} className="px-6 py-3 rounded-lg border border-slate-300 text-slate-700 hover:bg-slate-50">
+        <button onClick={onBack} disabled={submitting} className="px-6 py-3 rounded-lg border border-slate-300 text-slate-700 hover:bg-slate-50 disabled:opacity-50 disabled:cursor-not-allowed">
           キャンセル
         </button>
       </div>
@@ -1943,7 +1968,7 @@ const MemberDetailAdmin: React.FC<MemberDetailAdminProps> = ({ member, businessM
             <div className="flex items-center gap-4">
               <button
                 onClick={handleScheduleWithdraw}
-                disabled={actionLoading === 'scheduleWithdraw'}
+                disabled={submitting || actionLoading === 'scheduleWithdraw'}
                 className="px-4 py-2 rounded-lg border border-red-300 text-red-600 font-medium hover:bg-red-50 disabled:opacity-50"
               >
                 {actionLoading === 'scheduleWithdraw' ? '処理中...' : '事業所会員を退会する'}
@@ -1957,7 +1982,7 @@ const MemberDetailAdmin: React.FC<MemberDetailAdminProps> = ({ member, businessM
             <div className="flex items-center gap-4">
               <button
                 onClick={handleCancelScheduledWithdraw}
-                disabled={actionLoading === 'cancelWithdraw'}
+                disabled={submitting || actionLoading === 'cancelWithdraw'}
                 className="px-4 py-2 rounded-lg border border-green-300 text-green-700 font-medium hover:bg-green-50 disabled:opacity-50"
               >
                 {actionLoading === 'cancelWithdraw' ? '処理中...' : '退会をキャンセルする'}
@@ -1978,7 +2003,7 @@ const MemberDetailAdmin: React.FC<MemberDetailAdminProps> = ({ member, businessM
             <div className="flex items-center gap-4">
               <button
                 onClick={handleWithdraw}
-                disabled={actionLoading === 'withdraw'}
+                disabled={submitting || actionLoading === 'withdraw'}
                 className="px-4 py-2 rounded-lg border border-red-300 text-red-600 font-medium hover:bg-red-50 disabled:opacity-50"
               >
                 {actionLoading === 'withdraw' ? '処理中...' : '退会処理'}
@@ -2053,7 +2078,7 @@ const MemberDetailAdmin: React.FC<MemberDetailAdminProps> = ({ member, businessM
                         {acc.locked && (
                           <button
                             onClick={() => handleUnlockAccount(acc.authId, acc.loginId)}
-                            disabled={actionLoading === 'unlock-' + acc.authId || acc.method !== 'PASSWORD'}
+                            disabled={submitting || actionLoading === 'unlock-' + acc.authId || acc.method !== 'PASSWORD'}
                             className="px-3 py-2 min-h-[44px] rounded-lg border border-red-300 text-red-700 text-sm font-medium hover:bg-red-50 disabled:opacity-50"
                             title="パスワードは変えずに、ロックと失敗回数だけを戻します"
                           >
@@ -2062,7 +2087,7 @@ const MemberDetailAdmin: React.FC<MemberDetailAdminProps> = ({ member, businessM
                         )}
                         <button
                           onClick={() => handleResetPassword(acc.authId, acc.loginId)}
-                          disabled={actionLoading === 'reset-' + acc.authId || acc.method !== 'PASSWORD'}
+                          disabled={submitting || actionLoading === 'reset-' + acc.authId || acc.method !== 'PASSWORD'}
                           className="px-3 py-2 min-h-[44px] rounded-lg border border-amber-300 text-amber-700 text-sm font-medium hover:bg-amber-50 disabled:opacity-50"
                           title={acc.method !== 'PASSWORD' ? 'パスワード認証以外はリセットできません' : ''}
                         >
@@ -2075,7 +2100,7 @@ const MemberDetailAdmin: React.FC<MemberDetailAdminProps> = ({ member, businessM
                     ) : (
                       <button
                         onClick={() => handleIssueCredential(acc.memberId, acc.staffId, acc.personName)}
-                        disabled={actionLoading === 'issue-' + (acc.staffId || 'self')}
+                        disabled={submitting || actionLoading === 'issue-' + (acc.staffId || 'self')}
                         className="px-3 py-2 min-h-[44px] rounded-lg border border-green-300 text-green-700 text-sm font-medium hover:bg-green-50 disabled:opacity-50"
                       >
                         {actionLoading === 'issue-' + (acc.staffId || 'self') ? '発行中...' : 'ログインID・パスワードを発行'}
