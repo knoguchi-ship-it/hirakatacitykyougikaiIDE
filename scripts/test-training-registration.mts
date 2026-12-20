@@ -164,12 +164,13 @@ function loadSave() {
     }
     function getOrCreateDatabase_() { return { getSheetByName: function() { return null; } }; }
   `;
-  return loadGas(['normalizeTrainingLifecycleStatus_', 'saveTrainingLocked_'], stubs).saveTrainingLocked_;
+  // 2026-12-20（docs/340 §13）: 新規は操作ID が必須（DB を開く前に確かめる）
+  return loadGas(['normalizeTrainingLifecycleStatus_', 'normalizeOperationId_', 'saveTrainingLocked_'], stubs).saveTrainingLocked_;
 }
 const PAYLOAD = {
   title: '★研修', date: '2026-11-20T14:00', organizer: '協議会', location: '会館', summary: '概要', inquiryPerson: '事務局',
   inquiryPhone: '072-000-0000', capacity: 30, fees: [{ label: '会員', amount: 0 }], applicationOpenDate: '2026-11-01',
-  applicationCloseDate: '2026-11-20', applicationUrl: '', fieldConfig: {},
+  applicationCloseDate: '2026-11-20', applicationUrl: '', fieldConfig: {}, operationId: '7b2d9e3f-3333-4444-8555-000000000001',
 };
 
 test('サーバーの保存も同じ確認を通し、誤りをまとめて止める（書き込む前）', () => {
@@ -195,7 +196,7 @@ test('サーバー: 定員の項目が無効なら 0（定員なし）で保存�
 test('保存は申込の受付と同じスクリプトロックの中で行う（1.1 #5: 申込者数の上書き防止）', () => {
   const fn = extractFunction('saveTraining_');
   assert.match(fn, /LockService\.getScriptLock\(\)/);
-  assert.match(fn, /return saveTrainingLocked_\(payload\)/);
+  assert.match(fn, /saveTrainingLocked_\(payload\)/);
   assert.match(fn, /releaseLock\(\)/);
 });
 

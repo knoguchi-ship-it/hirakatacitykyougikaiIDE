@@ -10,6 +10,7 @@
 import React, { useEffect, useState } from 'react';
 import { ApiClient } from '../services/api';
 import { EmailTemplate } from '../types';
+import { useSubmitGuard } from '../shared/useSubmitGuard';
 
 interface MailTemplateManagerProps {
   api: ApiClient;
@@ -33,6 +34,9 @@ const MailTemplateManager: React.FC<MailTemplateManagerProps> = ({
   const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState<string>('');
   const [err, setErr] = useState<string | null>(null);
+  // 2026-12-20（TRD §3.3 W4・docs/340 §13）: 保存・削除の二重押しを、再描画を待たない同期の印で止める
+  const guard = useSubmitGuard();
+  const failure = (label: string, e: unknown) => `${label}${e instanceof Error && e.message ? `（${e.message}）` : ''}`;
 
   useEffect(() => {
     let alive = true;
@@ -48,22 +52,27 @@ const MailTemplateManager: React.FC<MailTemplateManagerProps> = ({
   const handleOverwrite = async () => {
     if (!loadedTemplate) return;
     if (!window.confirm(`テンプレート「${loadedTemplate.name}」を現在の件名・本文で上書き保存しますか？`)) return;
-    setSaving(true); setErr(null);
-    try {
-      const saved = await api.saveMailTemplate({ id: loadedTemplate.id, category, name: loadedTemplate.name, subject, body });
-      setTemplates((prev) => prev.map((t) => (t.id === saved.id ? saved : t)));
-    } catch { setErr('上書き保存に失敗しました'); } finally { setSaving(false); }
+    await guard.run(async () => {
+      setSaving(true); setErr(null);
+      try {
+        const saved = await api.saveMailTemplate({ id: loadedTemplate.id, category, name: loadedTemplate.name, subject, body });
+        setTemplates((prev) => prev.map((t) => (t.id === saved.id ? saved : t)));
+      } catch (e) { setErr(failure('上書き保存に失敗しました', e)); } finally { setSaving(false); }
+    });
   };
 
   const handleSaveNew = async () => {
     if (!newName.trim()) return;
-    setSaving(true); setErr(null);
-    try {
-      const saved = await api.saveMailTemplate({ category, name: newName.trim(), subject, body });
-      setTemplates((prev) => [saved, ...prev]);
-      setLoadedId(saved.id);
-      setShowNew(false); setNewName('');
-    } catch { setErr('保存に失敗しました'); } finally { setSaving(false); }
+    await guard.run(async () => {
+      setSaving(true); setErr(null);
+      try {
+        const saved = await api.saveMailTemplate({ category, name: newName.trim(), subject, body });
+        // 同じ操作の 2 回目（前に受け付け済み）は一覧に 2 件並べない
+        setTemplates((prev) => [saved, ...prev.filter((t) => t.id !== saved.id)]);
+        setLoadedId(saved.id);
+        setShowNew(false); setNewName('');
+      } catch (e) { setErr(failure('保存に失敗しました', e)); } finally { setSaving(false); }
+    });
   };
 
   const handleLoad = (t: EmailTemplate) => {
@@ -74,12 +83,14 @@ const MailTemplateManager: React.FC<MailTemplateManagerProps> = ({
 
   const handleDelete = async (t: EmailTemplate) => {
     if (!window.confirm(`「${t.name}」を削除しますか？`)) return;
-    setDeleting(t.id); setErr(null);
-    try {
-      await api.deleteMailTemplate(t.id);
-      setTemplates((prev) => prev.filter((x) => x.id !== t.id));
-      if (loadedId === t.id) setLoadedId('');
-    } catch { setErr('削除に失敗しました'); } finally { setDeleting(''); }
+    await guard.run(async () => {
+      setDeleting(t.id); setErr(null);
+      try {
+        await api.deleteMailTemplate(t.id);
+        setTemplates((prev) => prev.filter((x) => x.id !== t.id));
+        if (loadedId === t.id) setLoadedId('');
+      } catch (e) { setErr(failure('削除に失敗しました', e)); } finally { setDeleting(''); }
+    });
   };
 
   return (
@@ -89,7 +100,7 @@ const MailTemplateManager: React.FC<MailTemplateManagerProps> = ({
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            disabled={!loadedTemplate || saving}
+            disabled={!loadedTemplate || saving || guard.busy}
             className="text-xs px-2 py-1 rounded border border-emerald-300 text-emerald-700 bg-emerald-50 hover:bg-emerald-100 disabled:opacity-40"
             title={loadedTemplate ? `「${loadedTemplate.name}」を上書き` : '先にテンプレートを読み込むと上書きできます'}
             aria-describedby={loadedTemplate ? undefined : overwriteReasonId}
@@ -120,7 +131,7 @@ const MailTemplateManager: React.FC<MailTemplateManagerProps> = ({
             className="flex-1 min-w-[160px] border border-slate-300 rounded px-2 py-1 text-xs"
           />
           <button
-            type="button" disabled={saving || !newName.trim()}
+            type="button" disabled={saving || guard.busy || !newName.trim()}
             className="px-3 py-1 text-xs rounded bg-primary-600 text-white hover:bg-primary-700 disabled:opacity-50"
             onClick={handleSaveNew}
           >{saving ? '保存中…' : '保存'}</button>

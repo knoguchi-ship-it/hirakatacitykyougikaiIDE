@@ -592,3 +592,32 @@ Webhook URL は **この表・DB・API 応答・ログの対象外**であり、
 - 応答に入る一覧（`templates`）は、書く計画に使った表から作る（一括書き込みの後に SpreadsheetApp で読み直さない）
 - 監査ログ（`T_監査ログ`）を書くのはロールの 4 種の操作と CSV の出力だけ。ロールは書けた後・鍵の外で 1 回にまとめて書き、失敗しても保存は取り消さない（TRD §3.3 W2 の例外）。**管理者権限の変更の監査ログは未（operator の判断待ち・`docs/340` §14.4）**
 - 画面は通信が失敗したときだけ `getOperationResult` で照会する。照会で戻ったとき記録に一覧が無い action（定型文・書式の複製）は、画面の部品（`api.ts`）が一覧を読み直して返す
+
+### 15.10 適用済みの action（研修の登録・メールの送信・メールの書式・2026-12-20・`docs/340` §13）
+
+応答 `data` は今までの形に `operationId`・`alreadyApplied` を足したもの（操作ID を当てた action だけ）。同じ操作ID の 2 回目（`alreadyApplied: true`）は書かず、メールを送らず、キャッシュの消去・Drive の操作もしない。
+
+| action（すべて admin） | `operationId` | 結果の要約（`結果JSON`） | 応答 `data` |
+|---|---|---|---|
+| `saveTraining`（`id` なし＝新規） | **必須** | `{ trainingId, created: true }` | 今どおり（研修の内容と受付の状態）に `operationId`・`alreadyApplied`。2 回目は記録した研修ID で同じ形を返す |
+| `saveTraining`（`id` あり＝変更） | 使わない（1 行の上書き・§15.1 の対象外） | 記録しない | 今どおり |
+| `softDeleteTraining` | **必須** | `{ trainingId, applicantCount, deleted: true, alreadyDeleted? }` | 同じものに `operationId`・`alreadyApplied` |
+| `restoreTraining` | **必須** | `{ trainingId, restored: true, alreadyActive? }` | 同上 |
+| `uploadTrainingFile`・`setupTrainingFileFolder` | 使わない（DB に書かない・§15.5 の LINE と同じ） | — | 今どおり |
+| `regenerateThumbnailForTraining` | 使わない（1 行の上書き） | — | 今どおり。書けたか確かめられなかったときは `thumbnailGenerationStatus: 'failed'`・`reason: 'write_unknown'` |
+| `generateTrainingEmail` | 使わない（DB に書かない） | — | 今どおり |
+| `sendTrainingMail` | **必須** | 送る前: `{ status: 'SENDING', total, trainingId, notFound }`。送り終えたら `{ status: 'DONE' \| 'PARTIAL', total, sent, suppressed, failed, unsent, trainingId, notFound }`（件数だけ。**宛先・氏名・件名・本文を入れない**） | `{ sent, suppressed, suppressedReason, notFound, errors, unsent, unsentNames, retryKeys, status, operationId, alreadyApplied, resultRecordFailed? }`。`retryKeys` は申込ID |
+| `sendBulkMemberMail` | **必須** | 同上（`trainingId`・`notFound` の代わりに `excluded`。送り終えたら `deliveryMode` も） | 今どおり（`sent`・`total`・`errors`・`autoAttachMissed`・`logId`・`deliveryMode`・`suppressedCount`・`excludedCount`）に `unsent`・`unsentNames`・`retryKeys`（宛先キー）・`status`・`operationId`・`alreadyApplied`・`resultRecordFailed?`。`logId` は操作ID と同じ |
+| `sendTrainingReminder` | `dryRun: false` のときだけ**必須**（下見は読むだけ） | `sendTrainingMail` と同じ形（`notFound` なし） | 今どおりに `failedCount`・`errors`・`status`・`unsent`・`operationId`・`alreadyApplied`・`resultRecordFailed?`（1 通の失敗で止めず、残りを送る） |
+| `saveMailTemplate`・`saveCredentialEmailTemplate`（`id` なし＝新規） | **必須** | `{ id, created: true, savedAt }`（件名・本文を入れない） | 今どおり（書式の内容）に `operationId`・`alreadyApplied` |
+| 同（`id` あり＝変更） | 使わない（1 行の上書き） | 記録しない | 今どおり |
+| `deleteMailTemplate`・`deleteCredentialEmailTemplate` | **必須** | `{ deletedId }` | 同じものに `operationId`・`alreadyApplied` |
+| `saveBulkMailTemplate`（`id` なし＝新規） | **必須** | `{ id, created: true, savedAt }` | 今どおり（`{ id, name, subject, body, savedAt }`）に `operationId`・`alreadyApplied` |
+| 同（`id` あり＝変更） | 使わない（同じ id の上書き） | 記録しない | 今どおり |
+| `deleteBulkMailTemplate` | **必須** | `{ deletedId }` | 同じものに `operationId`・`alreadyApplied` |
+
+- メールの送信: 送る前の記録（`SENDING`）を鍵の中で書き、メールは鍵の外で送る。処理の開始から 4 分 30 秒を過ぎたら残りを送らず（`unsent`・`status: 'PARTIAL'`）、記録を件数で書き直す。照会（`getOperationResult`）で `status: 'SENDING'` が返ったら、送信の途中で結果が分からなくなった印で、同じ内容を送り直さない
+- 研修の表は、`研修ID`・`研修名`・`開催日`・`研修状態コード`・`削除フラグ`・`更新日時` の列が無い・同じ研修ID が 2 行あるときは書かずに止め、要確認通知（`ANOMALY`）に出す。`開催日` は日時、`開催終了時刻` は時刻のセルとして書く（以前の `setValues` と同じ型）
+- 研修の変更は差分セルだけを書き、`申込者数` は書かない（公開・会員の申込が同じ間に書いた数を戻さない）
+- 一括メールの書式は `T_システム設定` の `BULK_MAIL_TEMPLATES` の 1 行だけを書く（設定の表の全行を書き戻さない）。書けた後に設定のキャッシュを捨てる
+- 画面は操作ID を当てた action で通信が失敗したときだけ `getOperationResult` で照会する

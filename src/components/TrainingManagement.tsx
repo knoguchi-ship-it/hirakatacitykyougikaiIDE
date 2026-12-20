@@ -14,6 +14,7 @@ import { formatTrainingDateJa } from '../shared/trainingDate.mjs';
 import { EMAIL_PATTERN, PHONE_PATTERN } from '../shared/validators';
 import { toJstYmd, validateTrainingRegistration } from '../shared/trainingRules.mjs';
 import { useRevealOnChange, FIRST_ERROR_SELECTOR } from '../shared/useRevealOnChange';
+import { useSubmitGuard } from '../shared/useSubmitGuard';
 
 interface Props {
   trainings: Training[];
@@ -138,6 +139,10 @@ const TrainingManagement: React.FC<Props> = ({ trainings, onSave, onDelete, onRe
   const [filterStatus, setFilterStatus] = useState<'ALL' | 'OPEN' | 'CLOSED' | 'DELETED'>('ALL');
   const [filterKeyword, setFilterKeyword] = useState('');
   const [deleting, setDeleting] = useState(false);
+  // 2026-12-20（TRD §3.3 W4・docs/340 §13）: 保存・削除・復元・サムネイルの再生成の二重押しを、再描画を待たない同期の印で止める
+  const saveGuard = useSubmitGuard();
+  const deleteGuard = useSubmitGuard();
+  const thumbnailGuard = useSubmitGuard();
 
   // 利用可能な年度（既存研修の開催日から派生 + 今年度を必ず含む）
   const availableYears = useMemo(() => {
@@ -182,31 +187,37 @@ const TrainingManagement: React.FC<Props> = ({ trainings, onSave, onDelete, onRe
       ? `\n※既に申込が ${applicantCount} 件あります。申込履歴は保持されますが、研修自体は一覧から非表示になります。`
       : '';
     if (!window.confirm(`研修「${form.title}」を削除しますか?\n削除後も「削除済」フィルタから復元可能です。${warning}`)) return;
-    setDeleting(true);
-    try {
-      await onDelete(form.id);
-      window.alert('研修を削除しました。');
-      closeDetail(); // v376.16: モーダルを閉じ、退避中の新規入力を復元
-    } catch (e) {
-      window.alert('削除に失敗しました: ' + (e instanceof Error ? e.message : String(e)));
-    } finally {
-      setDeleting(false);
-    }
+    const trainingId = form.id;
+    await deleteGuard.run(async () => {
+      setDeleting(true);
+      try {
+        await onDelete(trainingId);
+        window.alert('研修を削除しました。');
+        closeDetail(); // v376.16: モーダルを閉じ、退避中の新規入力を復元
+      } catch (e) {
+        window.alert('削除に失敗しました: ' + (e instanceof Error ? e.message : String(e)));
+      } finally {
+        setDeleting(false);
+      }
+    });
   };
 
   const handleRestore = async () => {
     if (!form.id || !onRestore) return;
     if (!window.confirm(`研修「${form.title}」を復元しますか?`)) return;
-    setDeleting(true);
-    try {
-      await onRestore(form.id);
-      window.alert('研修を復元しました。');
-      closeDetail(); // v376.16: モーダルを閉じ、退避中の新規入力を復元
-    } catch (e) {
-      window.alert('復元に失敗しました: ' + (e instanceof Error ? e.message : String(e)));
-    } finally {
-      setDeleting(false);
-    }
+    const trainingId = form.id;
+    await deleteGuard.run(async () => {
+      setDeleting(true);
+      try {
+        await onRestore(trainingId);
+        window.alert('研修を復元しました。');
+        closeDetail(); // v376.16: モーダルを閉じ、退避中の新規入力を復元
+      } catch (e) {
+        window.alert('復元に失敗しました: ' + (e instanceof Error ? e.message : String(e)));
+      } finally {
+        setDeleting(false);
+      }
+    });
   };
 
   // 新規登録は常に操作できる。既存の研修は canOperateTraining で決める
@@ -488,46 +499,48 @@ const TrainingManagement: React.FC<Props> = ({ trainings, onSave, onDelete, onRe
     const primaryContact = inquiryPhone || inquiryEmail;
     const primaryType = inquiryPhone ? 'PHONE' : 'EMAIL';
 
-    setSaving(true);
-    setSaveError(null);
-    setSaveSuccess(false);
-    try {
-      const saved = await onSave({
-        ...form,
-        // 2026-10-13: 申込開始日・締切日を「無効」にしたら空で保存する。以前は古い日付が残り、
-        // 画面に出ない締切日で受付の判定が続いていた（「締切なし」のつもりでも受付が閉じた）。
-        applicationOpenDate: isFieldOn('applicationOpenDate') ? form.applicationOpenDate : '',
-        applicationCloseDate: isFieldOn('applicationCloseDate') ? form.applicationCloseDate : '',
-        inquiryPerson,
-        inquiryPhone,
-        inquiryEmail,
-        inquiryContactValue: primaryContact,
-        inquiryContactType: primaryType,
-        askMemberNumber: effectiveAskMemberNumber,
-      });
-      if (wasNew) {
-        // v376.16: 新規作成（inline 右ペイン）成功後は空の新規フォームへ戻し、次の登録に備える。
-        // 右ペインは isNew のときのみ表示されるため、ここで isNew を維持しないと空白化する。
-        setForm(buildEmptyForm(effectiveDefault));
-        setUploadedFileName('');
-        setSettingsOpen(false);
-        if (fileInputRef.current) fileInputRef.current.value = '';
-      } else {
-        // 既存更新（モーダル）はモーダルを開いたまま最新値を反映
-        setForm({
-          ...saved,
-          date: normalizeDateTime(saved.date),
-          applicationOpenDate: normalizeDateOnly(saved.applicationOpenDate),
-          applicationCloseDate: normalizeDateOnly(saved.applicationCloseDate),
+    await saveGuard.run(async () => {
+      setSaving(true);
+      setSaveError(null);
+      setSaveSuccess(false);
+      try {
+        const saved = await onSave({
+          ...form,
+          // 2026-10-13: 申込開始日・締切日を「無効」にしたら空で保存する。以前は古い日付が残り、
+          // 画面に出ない締切日で受付の判定が続いていた（「締切なし」のつもりでも受付が閉じた）。
+          applicationOpenDate: isFieldOn('applicationOpenDate') ? form.applicationOpenDate : '',
+          applicationCloseDate: isFieldOn('applicationCloseDate') ? form.applicationCloseDate : '',
+          inquiryPerson,
+          inquiryPhone,
+          inquiryEmail,
+          inquiryContactValue: primaryContact,
+          inquiryContactType: primaryType,
+          askMemberNumber: effectiveAskMemberNumber,
         });
+        if (wasNew) {
+          // v376.16: 新規作成（inline 右ペイン）成功後は空の新規フォームへ戻し、次の登録に備える。
+          // 右ペインは isNew のときのみ表示されるため、ここで isNew を維持しないと空白化する。
+          setForm(buildEmptyForm(effectiveDefault));
+          setUploadedFileName('');
+          setSettingsOpen(false);
+          if (fileInputRef.current) fileInputRef.current.value = '';
+        } else {
+          // 既存更新（モーダル）はモーダルを開いたまま最新値を反映
+          setForm({
+            ...saved,
+            date: normalizeDateTime(saved.date),
+            applicationOpenDate: normalizeDateOnly(saved.applicationOpenDate),
+            applicationCloseDate: normalizeDateOnly(saved.applicationCloseDate),
+          });
+        }
+        setSaveSuccess(true);
+        setTimeout(() => setSaveSuccess(false), 3000);
+      } catch (error) {
+        setSaveError(error instanceof Error ? error.message : '保存に失敗しました。');
+      } finally {
+        setSaving(false);
       }
-      setSaveSuccess(true);
-      setTimeout(() => setSaveSuccess(false), 3000);
-    } catch (error) {
-      setSaveError(error instanceof Error ? error.message : '保存に失敗しました。');
-    } finally {
-      setSaving(false);
-    }
+    });
   };
 
   const inputCls =
@@ -807,8 +820,8 @@ const TrainingManagement: React.FC<Props> = ({ trainings, onSave, onDelete, onRe
                     {form.id && (
                       <button
                         type="button"
-                        disabled={thumbnailStatus === 'regenerating'}
-                        onClick={async () => {
+                        disabled={thumbnailStatus === 'regenerating' || thumbnailGuard.busy}
+                        onClick={() => thumbnailGuard.run(async () => {
                           setThumbnailStatus('regenerating');
                           setThumbnailStatusMsg('サムネイルを再生成中...');
                           try {
@@ -828,7 +841,7 @@ const TrainingManagement: React.FC<Props> = ({ trainings, onSave, onDelete, onRe
                             setThumbnailStatus('failed');
                             setThumbnailStatusMsg(e instanceof Error ? e.message : 'サムネイル再生成に失敗しました。');
                           }
-                        }}
+                        })}
                         className="inline-flex min-h-[44px] items-center gap-2 px-3 py-2 text-xs rounded border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-50"
                       >
                         {thumbnailStatus === 'regenerating' ? '再生成中...' : 'サムネイル再生成'}
@@ -931,7 +944,7 @@ const TrainingManagement: React.FC<Props> = ({ trainings, onSave, onDelete, onRe
       <div className="flex justify-end pt-2">
         <button
           type="submit"
-          disabled={saving || uploading}
+          disabled={saving || uploading || saveGuard.busy}
           className="bg-primary-600 hover:bg-primary-700 disabled:opacity-50 text-white px-6 py-2 rounded-lg text-sm font-medium"
         >
           {saving ? '保存中...' : isNew ? '登録する' : '変更を保存'}
