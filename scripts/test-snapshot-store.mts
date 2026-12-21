@@ -66,7 +66,7 @@ const SNAP_FNS = ['utf8ByteLength_', 'encodeSnapshotPayload_', 'decodeSnapshotPa
   'markSnapshotStale_', 'snapshotNeedsRebuild_', 'getOrBuildSnapshot_'];
 const SNAP_VARS = ['SNAPSHOT_FORMAT_', 'SNAPSHOT_PREFIX_', 'SNAPSHOT_STALE_PREFIX_', 'SNAPSHOT_CHUNK_BYTES_', 'SNAPSHOT_TOTAL_LIMIT_BYTES_'];
 
-function buildStore(opts: { props?: ReturnType<typeof fakeProps>; lockOk?: boolean; now?: { t: number }; dbModifiedMs?: number | null } = {}) {
+function buildStore(opts: { props?: ReturnType<typeof fakeProps>; lockOk?: boolean; now?: { t: number }; dbModifiedMs?: number | null; dbId?: string } = {}) {
   const props = opts.props || fakeProps();
   const clock = opts.now || { t: 1_800_000_000_000 };
   const warnings: string[] = [];
@@ -79,6 +79,7 @@ function buildStore(opts: { props?: ReturnType<typeof fakeProps>; lockOk?: boole
     var LockService = { getScriptLock: function() { return { tryLock: function() { return deps.lockOk; }, releaseLock: function() {} }; } };
     var console = { warn: function(m) { deps.warnings.push(String(m)); }, log: function() {} };
     var Date = deps.Date;
+    var DB_SPREADSHEET_ID_FIXED = deps.dbId;
     function getOrCreateDatabase_() { return { getId: function() { return 'DB'; } }; }
     function getDbLastModifiedMs_() { return deps.dbModifiedMs; }
     ${SNAP_VARS.map(extractVar).join('\n')}
@@ -86,7 +87,7 @@ function buildStore(opts: { props?: ReturnType<typeof fakeProps>; lockOk?: boole
     return { write: writeSnapshot_, read: readSnapshot_, stale: markSnapshotStale_, needs: snapshotNeedsRebuild_, getOrBuild: getOrBuildSnapshot_,
       CHUNK: SNAPSHOT_CHUNK_BYTES_, LIMIT: SNAPSHOT_TOTAL_LIMIT_BYTES_ };
   `);
-  const s = f({ props, Utilities, lockOk: opts.lockOk !== false, warnings, Date: FakeDate, dbModifiedMs: opts.dbModifiedMs === undefined ? clock.t - 60_000 : opts.dbModifiedMs });
+  const s = f({ props, Utilities, lockOk: opts.lockOk !== false, warnings, Date: FakeDate, dbId: opts.dbId || 'DB', dbModifiedMs: opts.dbModifiedMs === undefined ? clock.t - 60_000 : opts.dbModifiedMs });
   return { s, props, clock, warnings };
 }
 
@@ -136,6 +137,23 @@ test('完成品: 分割の一部が欠けた・壊れた・形式が違うもの
   assert.equal(s.read('dashboard', broken), null);
   const pointer = JSON.parse(all['SNAP:dashboard']);
   assert.equal(s.read('dashboard', { ...all, 'SNAP:dashboard': JSON.stringify({ ...pointer, format: 999 }) }), null);
+});
+
+test('完成品: 作った DB の ID を持ち、今の DB と違う・持っていないものは使わない（TRD §3.2.1・2026-12-21 本番障害）', () => {
+  const props = fakeProps();
+  const made = buildStore({ props, dbId: 'EMPTY-DB' });
+  made.s.write('dashboard', { memberCount: 0 }, { dbModifiedAtMs: made.clock.t + 999_999, buildStartedAtMs: made.clock.t });
+  assert.equal(JSON.parse(props.store.get('SNAP:dashboard')!).dbId, 'EMPTY-DB', '作った DB の ID を持っていない');
+  assert.equal(made.s.read('dashboard', props.getProperties()).data.memberCount, 0, '同じ DB なら使う');
+  // DB を本番に戻した後: DB の最終更新日時が古く見えても、ID が違うので使わない
+  const back = buildStore({ props, dbId: 'PROD-DB', now: made.clock });
+  assert.equal(back.s.read('dashboard', props.getProperties()), null, '別の DB で作った完成品を使った');
+  assert.equal(back.s.needs(back.s.read('dashboard', props.getProperties()), made.clock.t - 1, made.clock.t, 3_600_000), true);
+  // ID を持たない古い完成品も使わない（一度だけ作り直される）
+  const pointer = JSON.parse(props.store.get('SNAP:dashboard')!);
+  delete pointer.dbId;
+  props.store.set('SNAP:dashboard', JSON.stringify(pointer));
+  assert.equal(made.s.read('dashboard', props.getProperties()), null, 'DB の ID を持たない完成品を使った');
 });
 
 test('完成品: 古い印は、印より前に作り始めたものにだけ効く（作り直しの途中の書き込みを取りこぼさない）', () => {
@@ -285,11 +303,92 @@ test('配線: マスタは完成品（REST 1 回で作る）・設定とダッ�
 test('配線: 時間トリガー refreshSnapshotsJob（実在のトリガーか MASTER・10 分ごと・死活の一覧に載る・管理 split だけ）', () => {
   const job = extractFunction('refreshSnapshotsJob');
   assert.match(job, /^function refreshSnapshotsJob\(e\) \{\s+assertTriggerOrMasterOperator_\(e, 'refreshSnapshotsJob'\);/);
-  assert.match(job, /snapshotNeedsRebuild_\(/);
+  assert.match(job, /rebuildAdminSnapshots_\(ss, false\)/);
+  assert.match(extractFunction('rebuildAdminSnapshots_'), /snapshotNeedsRebuild_\(/);
   assert.match(job, /recordJobHeartbeat_\('refreshSnapshotsJob'\)/);
   assert.match(extractFunction('setupScheduledTriggers'), /newTrigger\('refreshSnapshotsJob'\)\.timeBased\(\)\.everyMinutes\(10\)/);
   const jobsBlock = gas.slice(gas.indexOf('var SCHEDULED_JOBS_ = ['), gas.indexOf('];', gas.indexOf('var SCHEDULED_JOBS_ = [')));
   assert.match(jobsBlock, /name: 'refreshSnapshotsJob'/);
   const registry = fs.readFileSync(path.join(ROOT, 'scripts', 'gas-boundary-utils.mjs'), 'latin1');
   assert.equal(registry.split("'refreshSnapshotsJob'").length - 1, 2, '管理の最上位関数と定期ジョブの一覧の 2 か所');
+});
+
+// ── 2026-12-21 TRD §3.2.1: 強制的な作り直し（rebuildAllSnapshots_APPLY）と、時間トリガーとの共有 ─────────
+function buildRebuilder(opts: { props?: ReturnType<typeof fakeProps>; now?: { t: number } } = {}) {
+  const props = opts.props || fakeProps();
+  const clock = opts.now || { t: 1_800_000_000_000 };
+  const calls: string[] = [];
+  const RealDate = Date;
+  function FakeDate(this: unknown, ...a: unknown[]) { return a.length ? new (RealDate as any)(...a) : new RealDate(clock.t); }
+  (FakeDate as any).now = () => (clock.t += 1); // 本物の時計と同じく進む（古い印と作り始めの時刻が同じ瞬間にならない）
+  const f = new Function('deps', `
+    var PropertiesService = { getScriptProperties: function() { return deps.props; } };
+    var Utilities = deps.Utilities;
+    var LockService = { getScriptLock: function() { return { tryLock: function() { return true; }, releaseLock: function() {} }; } };
+    var console = { warn: function() {}, log: function(m) { deps.calls.push('log'); } };
+    var Date = deps.Date;
+    var DB_SPREADSHEET_ID_FIXED = 'PROD-DB';
+    var MASTER_OPTIONS_MEMO_ = null;
+    var SNAPSHOT_MAX_AGE_SETTINGS_MS_ = 3600000, SNAPSHOT_MAX_AGE_DASHBOARD_MS_ = 3600000;
+    function mastersSnapshotMaxAgeMs_() { return 3600000; }
+    function getDbLastModifiedMs_() { return deps.dbModified; }
+    function getOrCreateDatabase_() { deps.calls.push('openDb'); return { getId: function() { return 'PROD-DB'; }, getName: function() { return '本番DB'; } }; }
+    function buildAllMasterOptions_() { deps.calls.push('build:masters'); return { m: 1 }; }
+    function getSystemSettings_() { deps.calls.push('build:settings'); return { s: 1 }; }
+    function buildDashboardSnapshotData_() { deps.calls.push('build:dashboard'); return { memberCount: 237 }; }
+    function getAdminAuthSnapshot_() { deps.calls.push('auth:get'); }
+    function clearAdminPermissionCaches_() { deps.calls.push('auth:clear'); }
+    function clearAllDataCache_() { deps.calls.push('cache:allData'); }
+    function clearAdminDashboardCache_() { deps.calls.push('cache:dashboard'); markSnapshotStale_('dashboard'); }
+    function clearTrainingManagementCache_() { deps.calls.push('cache:training'); }
+    function invalidateMasterOptionsCache_() { deps.calls.push('cache:masters'); markSnapshotStale_('masters'); markSnapshotStale_('settings'); }
+    function assertMasterOperator_(n) { deps.calls.push('assert:' + n); return { loginId: 'master@example.org', isMaster: true }; }
+    ${SNAP_VARS.map(extractVar).join('\n')}
+    ${SNAP_FNS.map(extractFunction).join('\n')}
+    ${extractFunction('rebuildAdminSnapshots_')}
+    ${extractFunction('rebuildAllSnapshots_APPLY')}
+    return { rebuild: rebuildAdminSnapshots_, tool: rebuildAllSnapshots_APPLY, read: readSnapshot_ };
+  `);
+  const api = f({ props, Utilities, Date: FakeDate, calls, clock, dbModified: clock.t - 60_000 });
+  return { api, props, calls, clock };
+}
+
+test('作り直し: 時間トリガーの経路（force なし）は新しい完成品を作らない・強制は鮮度を見ずに全部作り、管理者認証も消して作る', () => {
+  const r = buildRebuilder();
+  const first = r.api.rebuild({}, false);
+  assert.deepEqual(first.report, { masters: 'rebuilt', settings: 'rebuilt', dashboard: 'rebuilt', auth: 'checked' });
+  r.calls.length = 0;
+  const second = r.api.rebuild({}, false);
+  assert.deepEqual(second.report, { masters: 'fresh', settings: 'fresh', dashboard: 'fresh', auth: 'checked' });
+  assert.ok(!r.calls.some((c) => c.startsWith('build:') || c === 'auth:clear'), r.calls.join(' / '));
+  r.calls.length = 0;
+  const forced = r.api.rebuild({}, true);
+  assert.deepEqual(forced.report, { masters: 'rebuilt', settings: 'rebuilt', dashboard: 'rebuilt', auth: 'rebuilt' });
+  assert.ok(r.calls.indexOf('auth:clear') < r.calls.indexOf('auth:get'), '管理者認証を消してから作っていない');
+  assert.equal(forced.failed, false);
+});
+
+test('保守ツール rebuildAllSnapshots_APPLY: 先頭で MASTER を確かめ、キャッシュを捨ててから全部作り直し、DB の ID・名前と結果を返す', () => {
+  const r = buildRebuilder();
+  r.api.rebuild({}, false); // 新しい完成品がある状態
+  r.calls.length = 0;
+  const out = JSON.parse(r.api.tool());
+  assert.equal(r.calls[0], 'assert:rebuildAllSnapshots_APPLY', '最初に実行者を確かめていない');
+  const lastClear = Math.max(...['cache:allData', 'cache:dashboard', 'cache:training', 'cache:masters'].map((c) => r.calls.indexOf(c)));
+  assert.ok(!['cache:allData', 'cache:dashboard', 'cache:training', 'cache:masters'].some((c) => r.calls.indexOf(c) < 0), r.calls.join(' / '));
+  assert.ok(lastClear < r.calls.indexOf('build:masters'), 'キャッシュを捨てる前に作り直した');
+  assert.deepEqual(out.snapshots, { masters: 'rebuilt', settings: 'rebuilt', dashboard: 'rebuilt', auth: 'rebuilt' });
+  assert.equal(out.ok, true);
+  assert.equal(out.dbId, 'PROD-DB');
+  assert.equal(out.dbName, '本番DB');
+  // 作り直した完成品は古い印を受けていない（印より後に作り始めた）
+  for (const name of ['masters', 'settings', 'dashboard']) {
+    const snap = r.api.read(name, r.props.getProperties());
+    assert.ok(snap && snap.stale === false, `${name} が古いまま`);
+  }
+});
+
+test('保守ツールの登録: 管理の最上位関数と保守ツールの 2 か所・公開と会員には無い', () => {
+  const registry = fs.readFileSync(path.join(ROOT, 'scripts', 'gas-boundary-utils.mjs'), 'latin1');
+  assert.equal(registry.split("'rebuildAllSnapshots_APPLY'").length - 1, 2);
 });

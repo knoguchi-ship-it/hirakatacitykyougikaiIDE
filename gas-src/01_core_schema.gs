@@ -668,52 +668,32 @@ var DEMO_TRANSFER_ACCOUNT = {
 
 // ── 研修案内PDF サムネイル バッチ生成（時間ベーストリガーで定期実行）──────────
 
-/**
- * GASが参照するDBスプレッドシートIDを明示設定する。
- */
-function setDatabaseSpreadsheetId(spreadsheetId) {
-  if (!spreadsheetId) {
-    throw new Error('スプレッドシートIDが未指定です。');
-  }
-  SpreadsheetApp.openById(spreadsheetId);
-  PropertiesService.getScriptProperties().setProperty(DB_SPREADSHEET_ID_KEY, spreadsheetId);
-  return getDbInfo_();
-}
+// 開けなかったときに待つ時間（ミリ秒）。要素の数がやり直しの回数（TRD §1.8.1 D2）
+var DB_OPEN_RETRY_WAITS_MS_ = [500, 1500];
 
+// DB を開く（TRD §1.8.1）。名前は経緯で残す（D4）: **DB は作らない**。作るのは人が実行する保守ツールだけ。
+// 開く ID は DB_SPREADSHEET_ID_FIXED の 1 つ（D1）。プロパティ DB_SPREADSHEET_ID は読まない・書かない。
+// 2026-12-21 本番障害: 以前はプロパティ → 固定 ID の両方が一瞬開けないと新しい空の表を作って以後そちらを使い、
+// 管理者全員がホワイトリスト未登録で締め出された。
 function getOrCreateDatabase_() {
-  var scriptProperties = PropertiesService.getScriptProperties();
-  // E1（TRD §1.8）: 本番でないプロジェクトは上書きの DB だけを開く。プロパティ DB_SPREADSHEET_ID（本番 DB が
-  // 残っているかもしれない）は読まず、開けなくても新しい表を作らない。
-  if (!isProductionScript_()) {
-    if (!DB_SPREADSHEET_ID_FIXED) {
-      throw new Error('本番でないプロジェクトの DB が設定されていません。スクリプトプロパティ DB_SPREADSHEET_ID_OVERRIDE に'
-        + 'ステージングの DB を設定してください（本番 DB は指定できません・docs/334 §10）。');
-    }
-    return SpreadsheetApp.openById(DB_SPREADSHEET_ID_FIXED);
+  var id = DB_SPREADSHEET_ID_FIXED;
+  if (!id) {
+    // E1（TRD §1.8）: 本番でないプロジェクトで上書きが無い・本番 DB を指している
+    throw new Error('本番でないプロジェクトの DB が設定されていません。スクリプトプロパティ DB_SPREADSHEET_ID_OVERRIDE に'
+      + 'ステージングの DB を設定してください（本番 DB は指定できません・docs/334 §10）。');
   }
-  var spreadsheetId = scriptProperties.getProperty(DB_SPREADSHEET_ID_KEY);
-  if (spreadsheetId) {
+  var lastError = null;
+  for (var attempt = 0; attempt <= DB_OPEN_RETRY_WAITS_MS_.length; attempt += 1) {
+    if (attempt > 0) Utilities.sleep(DB_OPEN_RETRY_WAITS_MS_[attempt - 1]);
     try {
-      return SpreadsheetApp.openById(spreadsheetId);
+      return SpreadsheetApp.openById(id);
     } catch (e) {
-      // 参照不能なら再作成
+      lastError = e;
     }
   }
-
-  if (DB_SPREADSHEET_ID_FIXED) {
-    try {
-      var fixed = SpreadsheetApp.openById(DB_SPREADSHEET_ID_FIXED);
-      scriptProperties.setProperty(DB_SPREADSHEET_ID_KEY, DB_SPREADSHEET_ID_FIXED);
-      return fixed;
-    } catch (e2) {
-      // 固定IDが参照不能の場合のみ新規作成する
-    }
-  }
-
-  var created = SpreadsheetApp.create(DB_SPREADSHEET_NAME);
-  created.setSpreadsheetTimeZone(DB_TIME_ZONE_EXPECTED_); // TRD §3: 日時のセルを日本時間で解釈させる
-  scriptProperties.setProperty(DB_SPREADSHEET_ID_KEY, created.getId());
-  return created;
+  throw new Error('DB を開けません（ID ' + id + '・' + (DB_OPEN_RETRY_WAITS_MS_.length + 1) + ' 回試しました）。'
+    + '新しい DB は作りません。DB の場所と共有の設定を確かめてください: '
+    + (lastError && lastError.message ? lastError.message : String(lastError)));
 }
 
 /**

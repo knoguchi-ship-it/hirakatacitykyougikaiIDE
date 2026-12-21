@@ -117,6 +117,7 @@ function writeSnapshot_(name, data, meta) {
       builtAtMs: Date.now(),
       buildStartedAtMs: meta && typeof meta.buildStartedAtMs === 'number' ? meta.buildStartedAtMs : Date.now(),
       dbModifiedAtMs: meta && typeof meta.dbModifiedAtMs === 'number' ? meta.dbModifiedAtMs : -1,
+      dbId: DB_SPREADSHEET_ID_FIXED, // 作った DB（TRD §3.2.1）。今の DB と違えば読む側が使わない
     });
     // 切り替えの間は新旧 2 世代が並ぶ。その合計で上限を見る
     var total = 0;
@@ -144,6 +145,9 @@ function readSnapshot_(name, all) {
   var pointer = null;
   try { pointer = JSON.parse(all[SNAPSHOT_PREFIX_ + name] || 'null'); } catch (e) { return null; }
   if (!pointer || pointer.format !== SNAPSHOT_FORMAT_ || !pointer.gen || !(pointer.count > 0)) return null;
+  // 別の DB で作った・DB の ID を持たない完成品は使わない（TRD §3.2.1）。DB の最終更新日時は別の DB どうしで比べられない
+  // （2026-12-21 本番障害: 空の DB で作った完成品が、本番 DB に戻した後も使われた）
+  if (!pointer.dbId || pointer.dbId !== DB_SPREADSHEET_ID_FIXED) return null;
   var parts = [];
   for (var i = 0; i < pointer.count; i += 1) {
     var v = all[SNAPSHOT_PREFIX_ + name + ':' + pointer.gen + ':' + i];

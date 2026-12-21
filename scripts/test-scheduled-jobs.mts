@@ -249,11 +249,11 @@ test('DB の時刻帯を読めないときも知らせる（黙って正常に�
   assert.equal(h.notices.length, 1);
 });
 
-test('DB の時刻帯は管理画面を開く 2 経路で確かめ、新しく作る DB・ログ DB には最初から設定する', () => {
+test('DB の時刻帯は管理画面を開く 2 経路で確かめ、新しく作るログ DB には最初から設定する（DB は通常の処理では作らない・TRD §1.8.1）', () => {
   assert.match(extractGasFunction('buildAdminBootRefresh_'), /reportDbTimeZoneMismatch_\(ss\)/);
   const entry = gasSrc.indexOf("if (action === 'getAdminInitData')");
   assert.ok(gasSrc.slice(entry, entry + 1500).includes('reportDbTimeZoneMismatch_('), '初期データの経路で確かめていない');
-  assert.match(extractGasFunction('getOrCreateDatabase_'), /created\.setSpreadsheetTimeZone\(DB_TIME_ZONE_EXPECTED_\)/);
+  assert.ok(!extractGasFunction('getOrCreateDatabase_').includes('SpreadsheetApp.create'), 'getOrCreateDatabase_ が DB を作る（TRD §1.8.1 D3）');
   assert.match(extractGasFunction('setupLogSpreadsheet'), /logSs\.setSpreadsheetTimeZone\(DB_TIME_ZONE_EXPECTED_\)/);
   assert.ok(hasFunction(artifacts.admin, 'reportDbTimeZoneMismatch_'), '管理者 split の生成物に無い');
 });

@@ -2022,6 +2022,30 @@ function describeDatabaseState_LOG() {
   return out;
 }
 
+// 2026-12-21 TRD §3.2.1: 管理プロジェクトの完成品と期限つきのキャッシュを、鮮度を見ずに捨てて今の DB から作り直す。
+// 使うとき: DB の ID を替えた・画面の件数やマスタがおかしい・写しが別の DB で作られた疑いがある（2026-12-21 本番障害）。
+// 書くのは写し（スクリプトプロパティ・CacheService）だけ。正本（DB）には書かない。
+// 公開・会員プロジェクトの完成品はそれぞれのプロジェクトにあり、DB の ID が違えば次の読みで作り直される。
+function rebuildAllSnapshots_APPLY() {
+  assertMasterOperator_('rebuildAllSnapshots_APPLY');
+  var ss = getOrCreateDatabase_();
+  // 期限つきのキャッシュを先に捨てる（作り直しの中の読みが古いキャッシュを拾わない）
+  clearAllDataCache_();
+  clearAdminDashboardCache_();
+  clearTrainingManagementCache_();
+  invalidateMasterOptionsCache_(); // 設定のキャッシュも捨てる
+  var result = rebuildAdminSnapshots_(ss, true);
+  var out = {
+    ok: !result.failed,
+    dbId: ss.getId(),
+    dbName: ss.getName(),
+    snapshots: result.report,
+    note: '公開・会員プロジェクトの完成品は対象外（DB の ID が違えば次の読みで作り直されます）',
+  };
+  console.log('[rebuildAllSnapshots_APPLY] ' + JSON.stringify(out));
+  return JSON.stringify(out);
+}
+
 function dbStateIndex_(snap) {
   var idx = {};
   if (snap) snap.headers.forEach(function(h, i) { if (h && idx[h] == null) idx[h] = i; });

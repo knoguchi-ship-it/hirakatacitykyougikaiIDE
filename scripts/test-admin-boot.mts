@@ -109,6 +109,7 @@ function harness(over: Partial<Deps> = {}) {
       return deps.session;
     }
     function isActionAllowedForSession_(name, session) { return session.allowed.indexOf(name) !== -1; }
+    var DB_SPREADSHEET_ID_FIXED = 'DB'; // 完成品は作った DB の ID を持ち、今の DB と同じときだけ使われる（TRD §3.2.1）
     function getOrCreateDatabase_() { deps.calls.push('openDb'); return { getId: function() { return 'DB'; } }; }
     function initializeSchemaIfNeeded_() { deps.calls.push('schema'); }
     function getDbLastModifiedMs_() { deps.calls.push('dbModified'); return deps.dbModifiedMs; }
@@ -284,7 +285,7 @@ test('マスタの完成品の上限は管理 60 分・公開と会員 10 分。
   assert.equal(harness({ boundary: 'admin' }).g.mastersMaxAge(), 60 * 60 * 1000);
   assert.equal(harness({ boundary: 'public' }).g.mastersMaxAge(), 10 * 60 * 1000);
   assert.equal(harness({ boundary: 'member' }).g.mastersMaxAge(), 10 * 60 * 1000);
-  for (const fn of ['readAllMasterOptions_', 'refreshSnapshotsJob']) {
+  for (const fn of ['readAllMasterOptions_', 'rebuildAdminSnapshots_']) { // 時間トリガーと保守ツールが共有する作り直し（TRD §3.2.1）
     const body = extractFunction(fn);
     assert.match(body, /mastersSnapshotMaxAgeMs_\(\)/, `${fn} が上限の関数を使っていない`);
     assert.doesNotMatch(body, /SNAPSHOT_MAX_AGE_MASTERS_MS_/, `${fn} が 10 分を直に使っている`);

@@ -1,4 +1,4 @@
-// BUILD_INPUT_SHA256: 585434ebb5ffafdaacad4fc750281deb88ed63239e47740a72bd52e312fc2b32
+// BUILD_INPUT_SHA256: 03d9aa7f75517299e8ce4980b98fa4dda944479d3e4c9e400e97ba09bf6e8c7a
 // gas-src/00_core_env.gs — 環境（本番かどうか）・DB の ID・設定のキー。
 // build はこのフォルダの .gs を名前順につなげてから 3 つの split を作る（scripts/lib/gas-source.mjs）。
 
@@ -720,44 +720,32 @@ var DEMO_TRANSFER_ACCOUNT = {
 
 // ── 研修案内PDF サムネイル バッチ生成（時間ベーストリガーで定期実行）──────────
 
-/**
- * GASが参照するDBスプレッドシートIDを明示設定する。
- */
+// 開けなかったときに待つ時間（ミリ秒）。要素の数がやり直しの回数（TRD §1.8.1 D2）
+var DB_OPEN_RETRY_WAITS_MS_ = [500, 1500];
 
+// DB を開く（TRD §1.8.1）。名前は経緯で残す（D4）: **DB は作らない**。作るのは人が実行する保守ツールだけ。
+// 開く ID は DB_SPREADSHEET_ID_FIXED の 1 つ（D1）。プロパティ DB_SPREADSHEET_ID は読まない・書かない。
+// 2026-12-21 本番障害: 以前はプロパティ → 固定 ID の両方が一瞬開けないと新しい空の表を作って以後そちらを使い、
+// 管理者全員がホワイトリスト未登録で締め出された。
 function getOrCreateDatabase_() {
-  var scriptProperties = PropertiesService.getScriptProperties();
-  // E1（TRD §1.8）: 本番でないプロジェクトは上書きの DB だけを開く。プロパティ DB_SPREADSHEET_ID（本番 DB が
-  // 残っているかもしれない）は読まず、開けなくても新しい表を作らない。
-  if (!isProductionScript_()) {
-    if (!DB_SPREADSHEET_ID_FIXED) {
-      throw new Error('本番でないプロジェクトの DB が設定されていません。スクリプトプロパティ DB_SPREADSHEET_ID_OVERRIDE に'
-        + 'ステージングの DB を設定してください（本番 DB は指定できません・docs/334 §10）。');
-    }
-    return SpreadsheetApp.openById(DB_SPREADSHEET_ID_FIXED);
+  var id = DB_SPREADSHEET_ID_FIXED;
+  if (!id) {
+    // E1（TRD §1.8）: 本番でないプロジェクトで上書きが無い・本番 DB を指している
+    throw new Error('本番でないプロジェクトの DB が設定されていません。スクリプトプロパティ DB_SPREADSHEET_ID_OVERRIDE に'
+      + 'ステージングの DB を設定してください（本番 DB は指定できません・docs/334 §10）。');
   }
-  var spreadsheetId = scriptProperties.getProperty(DB_SPREADSHEET_ID_KEY);
-  if (spreadsheetId) {
+  var lastError = null;
+  for (var attempt = 0; attempt <= DB_OPEN_RETRY_WAITS_MS_.length; attempt += 1) {
+    if (attempt > 0) Utilities.sleep(DB_OPEN_RETRY_WAITS_MS_[attempt - 1]);
     try {
-      return SpreadsheetApp.openById(spreadsheetId);
+      return SpreadsheetApp.openById(id);
     } catch (e) {
-      // 参照不能なら再作成
+      lastError = e;
     }
   }
-
-  if (DB_SPREADSHEET_ID_FIXED) {
-    try {
-      var fixed = SpreadsheetApp.openById(DB_SPREADSHEET_ID_FIXED);
-      scriptProperties.setProperty(DB_SPREADSHEET_ID_KEY, DB_SPREADSHEET_ID_FIXED);
-      return fixed;
-    } catch (e2) {
-      // 固定IDが参照不能の場合のみ新規作成する
-    }
-  }
-
-  var created = SpreadsheetApp.create(DB_SPREADSHEET_NAME);
-  created.setSpreadsheetTimeZone(DB_TIME_ZONE_EXPECTED_); // TRD §3: 日時のセルを日本時間で解釈させる
-  scriptProperties.setProperty(DB_SPREADSHEET_ID_KEY, created.getId());
-  return created;
+  throw new Error('DB を開けません（ID ' + id + '・' + (DB_OPEN_RETRY_WAITS_MS_.length + 1) + ' 回試しました）。'
+    + '新しい DB は作りません。DB の場所と共有の設定を確かめてください: '
+    + (lastError && lastError.message ? lastError.message : String(lastError)));
 }
 
 /**
@@ -2240,6 +2228,7 @@ function writeSnapshot_(name, data, meta) {
       builtAtMs: Date.now(),
       buildStartedAtMs: meta && typeof meta.buildStartedAtMs === 'number' ? meta.buildStartedAtMs : Date.now(),
       dbModifiedAtMs: meta && typeof meta.dbModifiedAtMs === 'number' ? meta.dbModifiedAtMs : -1,
+      dbId: DB_SPREADSHEET_ID_FIXED, // 作った DB（TRD §3.2.1）。今の DB と違えば読む側が使わない
     });
     // 切り替えの間は新旧 2 世代が並ぶ。その合計で上限を見る
     var total = 0;
@@ -2267,6 +2256,9 @@ function readSnapshot_(name, all) {
   var pointer = null;
   try { pointer = JSON.parse(all[SNAPSHOT_PREFIX_ + name] || 'null'); } catch (e) { return null; }
   if (!pointer || pointer.format !== SNAPSHOT_FORMAT_ || !pointer.gen || !(pointer.count > 0)) return null;
+  // 別の DB で作った・DB の ID を持たない完成品は使わない（TRD §3.2.1）。DB の最終更新日時は別の DB どうしで比べられない
+  // （2026-12-21 本番障害: 空の DB で作った完成品が、本番 DB に戻した後も使われた）
+  if (!pointer.dbId || pointer.dbId !== DB_SPREADSHEET_ID_FIXED) return null;
   var parts = [];
   for (var i = 0; i < pointer.count; i += 1) {
     var v = all[SNAPSHOT_PREFIX_ + name + ':' + pointer.gen + ':' + i];
@@ -9067,6 +9059,10 @@ var SCHEDULED_JOBS_ = [
  * Drive が 5 分以上かけて生成する大きい PDF も時間経過で hasThumbnail=true に
  * なるため、繰り返し trigger で最終的に救済される。
  */
+// 管理プロジェクトの完成品（マスタ・設定・ダッシュボード・管理者認証）を作り直す。時間トリガー refreshSnapshotsJob と
+// 保守ツール rebuildAllSnapshots_APPLY が共有する（TRD §3.2.1）。force=false は必要なものだけ（無い・形式が違う・別の DB・
+// 古い印・DB の最終更新日時が新しい・上限超え）、force=true は鮮度を見ずに全部。1 つが失敗しても他は続ける。
+
 // 2026-11-12 docs/332 S1: 画面の完成品を裏で作り直す（10 分ごと）。冷えた状態で開いても、完成品は必ずある。
 // 無い・形式が違う・古い印・DB の最終更新日時が新しい・経過時間の上限を超えたものだけ作り直す（何も変わっていなければ書かない）。
 // 1 つが失敗しても他は続ける。全部うまくいったときだけ死活の記録を残す。
@@ -9286,6 +9282,11 @@ var SHEETS_PROBE_FILE_PREFIX_ = '★E2E移行検証_';
 // 2026-10-19: DB の今の状態を数えるだけの診断（読むだけ・書き込みなし・監査ログにも書かない）。
 // シートごとの行数・削除済み・定義との差（planTableColumnNormalization_ の方針）と、ID 参照の孤児の件数。
 // セルの値は返さない（件数と列名だけ）。
+
+// 2026-12-21 TRD §3.2.1: 管理プロジェクトの完成品と期限つきのキャッシュを、鮮度を見ずに捨てて今の DB から作り直す。
+// 使うとき: DB の ID を替えた・画面の件数やマスタがおかしい・写しが別の DB で作られた疑いがある（2026-12-21 本番障害）。
+// 書くのは写し（スクリプトプロパティ・CacheService）だけ。正本（DB）には書かない。
+// 公開・会員プロジェクトの完成品はそれぞれのプロジェクトにあり、DB の ID が違えば次の読みで作り直される。
 
 
 
