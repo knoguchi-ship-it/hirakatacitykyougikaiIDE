@@ -280,6 +280,26 @@ function rehearseSchemaMigrationOnCopy_APPLY() {
   return out;
 }
 
+function rebuildAllSnapshots_APPLY() {
+  assertMasterOperator_('rebuildAllSnapshots_APPLY');
+  var ss = getOrCreateDatabase_();
+  // 期限つきのキャッシュを先に捨てる（作り直しの中の読みが古いキャッシュを拾わない）
+  clearAllDataCache_();
+  clearAdminDashboardCache_();
+  clearTrainingManagementCache_();
+  invalidateMasterOptionsCache_(); // 設定のキャッシュも捨てる
+  var result = rebuildAdminSnapshots_(ss, true);
+  var out = {
+    ok: !result.failed,
+    dbId: ss.getId(),
+    dbName: ss.getName(),
+    snapshots: result.report,
+    note: '公開・会員プロジェクトの完成品は対象外（DB の ID が違えば次の読みで作り直されます）',
+  };
+  console.log('[rebuildAllSnapshots_APPLY] ' + JSON.stringify(out));
+  return JSON.stringify(out);
+}
+
 function previewTestDataPurge_LOG() {
   var session = assertMasterOperator_('previewTestDataPurge_LOG');
   var plan = buildTestDataPurgePlan_(getOrCreateDatabase_());

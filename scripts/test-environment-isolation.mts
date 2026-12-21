@@ -41,7 +41,8 @@ function extractDbIdPrelude(): string {
   return gas.slice(start, end + 5);
 }
 
-type Env = { scriptId: string | Error; props: Record<string, string>; openable: Set<string>; secret: string | Error };
+type Env = { scriptId: string | Error; props: Record<string, string>; openable: Set<string>; secret: string | Error;
+  openableAfterSleeps?: number; recoverIds?: string[] };
 
 function load(env: Env) {
   const calls: string[] = [];
@@ -73,6 +74,13 @@ function load(env: Env) {
   const Utilities = {
     base64Decode: (s: string) => Array.from(Buffer.from(s, 'base64')),
     newBlob: (bytes: number[]) => ({ getDataAsString: () => Buffer.from(bytes).toString('utf8') }),
+    sleep: (ms: number) => {
+      calls.push(`sleep ${ms}`);
+      // 一時的に開けない DB: 待った後は開けるようになる
+      if (env.openableAfterSleeps !== undefined && calls.filter((c) => c.startsWith('sleep')).length >= env.openableAfterSleeps) {
+        for (const id of env.recoverIds || []) env.openable.add(id);
+      }
+    },
   };
   const CacheService = { getScriptCache: () => ({ get: () => null, put: () => {} }) };
   const Logger = { log: () => {} };
@@ -80,6 +88,7 @@ function load(env: Env) {
   const src = [
     "var DB_SPREADSHEET_ID_KEY = 'DB_SPREADSHEET_ID';",
     "var DB_SPREADSHEET_NAME = 'テストDB';",
+    gas.slice(gas.indexOf('\nvar DB_OPEN_RETRY_WAITS_MS_ =') + 1, gas.indexOf(';', gas.indexOf('\nvar DB_OPEN_RETRY_WAITS_MS_ =')) + 1),
     extractDbIdPrelude(),
     extractFunction('isProductionScript_'),
     extractFunction('getOrCreateDatabase_'),
@@ -155,12 +164,42 @@ test('E1 本番でない: 上書きの DB が開けなければ止める（新�
   assert.ok(!calls.some((c) => c.startsWith('create')), calls.join(' / '));
 });
 
-test('E1 本番: getOrCreateDatabase_ は今と同じ（プロパティ → 固定 ID）', () => {
-  const a = load({ scriptId: PROD_PUBLIC, props: { DB_SPREADSHEET_ID: PROD_DB }, openable: openAll, secret: 'x' });
-  assert.equal(a.api.getOrCreateDatabase_().getId(), PROD_DB);
-  const b = load({ scriptId: PROD_PUBLIC, props: {}, openable: openAll, secret: 'x' });
-  assert.equal(b.api.getOrCreateDatabase_().getId(), PROD_DB);
-  assert.ok(b.calls.includes(`setProperty DB_SPREADSHEET_ID=${PROD_DB}`));
+// ── §1.8.1 DB を開く規則（全環境・2026-12-21 本番障害: 開けなかった瞬間に空の DB が作られ、以後そちらを使い続けた） ──
+const OTHER_DB = 'EMPTY_DB_MADE_BY_ACCIDENT';
+
+test('D1 本番: 固定 ID（本番 DB）だけを開き、プロパティ DB_SPREADSHEET_ID が別の表を指していても読まない・書かない', () => {
+  const { api, calls } = load({ scriptId: PROD_ADMIN, props: { DB_SPREADSHEET_ID: OTHER_DB }, openable: new Set([PROD_DB, OTHER_DB]), secret: 'x' });
+  assert.equal(api.getOrCreateDatabase_().getId(), PROD_DB);
+  assert.ok(!calls.includes(`openById ${OTHER_DB}`), calls.join(' / '));
+  assert.ok(!calls.some((c) => c.startsWith('setProperty DB_SPREADSHEET_ID')), calls.join(' / '));
+});
+
+test('D1 本番: 上書き DB_SPREADSHEET_ID_OVERRIDE があればそれを開く（DB を替えるときの経路）', () => {
+  const { api } = load({ scriptId: PROD_ADMIN, props: { DB_SPREADSHEET_ID_OVERRIDE: STAGING_DB, DB_SPREADSHEET_ID: PROD_DB }, openable: openAll, secret: 'x' });
+  assert.equal(api.getOrCreateDatabase_().getId(), STAGING_DB);
+});
+
+test('D2 一時的に開けない: 待ってやり直し、開けたらその DB を返す（新しい表を作らない）', () => {
+  const { api, calls } = load({ scriptId: PROD_MEMBER, props: {}, openable: new Set(), secret: 'x', openableAfterSleeps: 1, recoverIds: [PROD_DB] });
+  assert.equal(api.getOrCreateDatabase_().getId(), PROD_DB);
+  assert.equal(calls.filter((c) => c === `openById ${PROD_DB}`).length, 2, calls.join(' / '));
+  assert.ok(!calls.some((c) => c.startsWith('create')), calls.join(' / '));
+});
+
+for (const scriptId of [PROD_PUBLIC, PROD_MEMBER, PROD_ADMIN]) {
+  test(`D3 本番（${scriptId.slice(0, 6)}…）: やり直しても開けなければ DB の ID を含むエラーで止める・新しい表を作らない・プロパティを書かない`, () => {
+    const { api, calls } = load({ scriptId, props: { DB_SPREADSHEET_ID: OTHER_DB }, openable: new Set([OTHER_DB]), secret: 'x' });
+    assert.throws(() => api.getOrCreateDatabase_(), (e: Error) => e.message.includes(PROD_DB) && e.message.includes('作りません'));
+    const opens = calls.filter((c) => c === `openById ${PROD_DB}`).length;
+    assert.ok(opens >= 2 && opens <= 4, `やり直しの回数が想定外: ${opens}`);
+    assert.ok(calls.some((c) => c.startsWith('sleep')), 'やり直しの前に待っていない');
+    assert.ok(!calls.some((c) => c.startsWith('create') || c.startsWith('setProperty') || c === `openById ${OTHER_DB}`), calls.join(' / '));
+  });
+}
+
+test('D3 ソース: getOrCreateDatabase_ に DB を作る処理・プロパティ DB_SPREADSHEET_ID の読み書きが無い', () => {
+  assert.ok(!extractFunction('getOrCreateDatabase_').includes('SpreadsheetApp.create'), 'getOrCreateDatabase_ が DB を作る');
+  assert.ok(!extractFunction('getOrCreateDatabase_').includes('DB_SPREADSHEET_ID_KEY'), 'getOrCreateDatabase_ がプロパティ DB_SPREADSHEET_ID を読む・書く');
 });
 
 // ── E2 pepper ───────────────────────────────────────────

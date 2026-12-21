@@ -1755,7 +1755,7 @@ function buildAdminAuthSnapshot_(ss, dbModifiedAtMs) {
     entry.permLabel = masterLabel_(ss, 'M_管理者権限', permCode);
     entry.role = entry.roleId ? snapshotRole_(getRoleByIdCached_(ss, entry.roleId)) : null;
   }
-  return { v: 2, builtAtMs: Date.now(), dbModifiedAtMs: dbModifiedAtMs, admins: admins };
+  return { v: 2, builtAtMs: Date.now(), dbModifiedAtMs: dbModifiedAtMs, dbId: ss.getId(), admins: admins };
 }
 
 function snapshotRole_(role) {
@@ -1776,7 +1776,10 @@ function getAdminAuthSnapshot_(ss) {
   var snap = null;
   try { snap = JSON.parse(props.getProperty(ADMIN_AUTH_SNAPSHOT_KEY_) || 'null'); } catch (e) { snap = null; }
   var ageMs = snap && typeof snap.builtAtMs === 'number' ? Date.now() - snap.builtAtMs : -1;
+  // 作った DB の ID が今の DB と違う・持たないものは使わない（TRD §1.4・§3.2.1・2026-12-21 本番障害: 空の DB で作った
+  // 完成品が、DB を戻した後も DB の最終更新日時の比べ合いで「新しい」と見なされ、管理者全員を締め出し続けた）
   var usable = !!(snap && snap.v === 2 && snap.admins && typeof snap.admins === 'object'
+    && snap.dbId && snap.dbId === DB_SPREADSHEET_ID_FIXED
     && typeof snap.dbModifiedAtMs === 'number' && ageMs >= 0 && ageMs < ADMIN_AUTH_SNAPSHOT_MAX_AGE_MS_);
   var modifiedMs = null;
   var modifiedRead = false;

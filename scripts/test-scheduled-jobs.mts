@@ -181,3 +181,11 @@ test('死活確認は管理者 split の生成物から引数なしで実行で�
   assert.ok(hasFunction(artifacts.admin, 'checkScheduledJobHealth'), 'operator 用の入口が admin に無い');
   assert.ok(hasFunction(artifacts.admin, 'setupScheduledTriggers'), 'トリガー再作成の入口が admin に無い');
 });
+
+// ── 2026-12-21 本番障害: DB を開けないときに新しい DB を作らない（TRD §1.8.1 D3）──
+test('getOrCreateDatabase_ は DB を作らない（TRD §1.8.1 D3）', () => {
+  const start = gasSrc.indexOf('function getOrCreateDatabase_(');
+  assert.notEqual(start, -1);
+  const body = gasSrc.slice(start, gasSrc.indexOf('\n}\n', start));
+  assert.ok(!body.includes('SpreadsheetApp.create'), 'getOrCreateDatabase_ が DB を作る');
+});

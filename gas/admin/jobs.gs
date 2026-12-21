@@ -109,41 +109,9 @@ function setupScheduledTriggers() {
 function refreshSnapshotsJob(e) {
   assertTriggerOrMasterOperator_(e, 'refreshSnapshotsJob');
   var ss = getOrCreateDatabase_();
-  var dbModified = getDbLastModifiedMs_(ss);
-  var all = PropertiesService.getScriptProperties().getProperties();
-  var report = {};
-  var failed = false;
-  var jobs = [
-    { name: 'masters', maxAgeMs: mastersSnapshotMaxAgeMs_(), build: function() {
-      MASTER_OPTIONS_MEMO_ = null;
-      var built = buildAllMasterOptions_(ss);
-      MASTER_OPTIONS_MEMO_ = built; // 続く設定の作り直しで使う
-      return built;
-    } },
-    { name: 'settings', maxAgeMs: SNAPSHOT_MAX_AGE_SETTINGS_MS_, build: function() { return getSystemSettings_(); } },
-    { name: 'dashboard', maxAgeMs: SNAPSHOT_MAX_AGE_DASHBOARD_MS_, build: buildDashboardSnapshotData_ },
-  ];
-  jobs.forEach(function(job) {
-    try {
-      var snap = readSnapshot_(job.name, all);
-      if (!snapshotNeedsRebuild_(snap, dbModified, Date.now(), job.maxAgeMs)) { report[job.name] = 'fresh'; return; }
-      var startedAt = Date.now();
-      var data = job.build();
-      var saved = writeSnapshot_(job.name, data, { dbModifiedAtMs: dbModified === null ? -1 : dbModified, buildStartedAtMs: startedAt });
-      report[job.name] = saved ? 'rebuilt' : 'not-saved';
-      if (!saved) failed = true;
-    } catch (err) {
-      failed = true;
-      report[job.name] = 'error: ' + (err && err.message ? err.message : String(err));
-    }
-  });
-  try {
-    getAdminAuthSnapshot_(ss); // 認証の完成品は自分の鮮度の規則で作り直す
-    report.auth = 'checked';
-  } catch (authErr) {
-    failed = true;
-    report.auth = 'error: ' + (authErr && authErr.message ? authErr.message : String(authErr));
-  }
+  var result = rebuildAdminSnapshots_(ss, false);
+  var report = result.report;
+  var failed = result.failed;
   console.log('[refreshSnapshotsJob] ' + JSON.stringify(report));
   if (!failed) recordJobHeartbeat_('refreshSnapshotsJob');
   return JSON.stringify(report);

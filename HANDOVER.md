@@ -1,5 +1,9 @@
 # 開発引継ぎ（Current State）
 
+## ▶ hotfix ブランチ `hotfix/db-no-create`（2026-12-22）
+
+**このブランチは本番 `fba6914`（v376.150）に、main の `12fef11`（DB を作らない・完成品に DB の ID・`rebuildAllSnapshots_APPLY`）だけを当てたもの。** 作業の記録と経緯の正本は main の HANDOVER 冒頭「本番障害と修正（2026-12-21 夕）」。仕様は TRD 1.7.1（main の 2.5 と同じ規則）。main の未リリースの 54 本は読み込みの速さの調査が済むまで本番に出さない（operator 判断 2026-12-22）。
+
 ## gas-src を領域ごとのファイルに分けた（2026-11-15・ClaudeCode・本番は v376.149 のまま）
 
 - `gas-src/Code.full.gs`（約 3.5 万行）を `gas-src/00_core_env.gs` 〜 `92_migration_roster.gs` の **25 ファイル**に分けた。build と検査は `scripts/lib/gas-source.mjs` の `readGasSource()` で名前の順につなげたものを読む（TRD §構成）。

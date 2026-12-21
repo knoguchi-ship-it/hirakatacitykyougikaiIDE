@@ -210,12 +210,10 @@ function setupScheduledTriggers() {
  * Drive が 5 分以上かけて生成する大きい PDF も時間経過で hasThumbnail=true に
  * なるため、繰り返し trigger で最終的に救済される。
  */
-// 2026-11-12 docs/332 S1: 画面の完成品を裏で作り直す（10 分ごと）。冷えた状態で開いても、完成品は必ずある。
-// 無い・形式が違う・古い印・DB の最終更新日時が新しい・経過時間の上限を超えたものだけ作り直す（何も変わっていなければ書かない）。
-// 1 つが失敗しても他は続ける。全部うまくいったときだけ死活の記録を残す。
-function refreshSnapshotsJob(e) {
-  assertTriggerOrMasterOperator_(e, 'refreshSnapshotsJob');
-  var ss = getOrCreateDatabase_();
+// 管理プロジェクトの完成品（マスタ・設定・ダッシュボード・管理者認証）を作り直す。時間トリガー refreshSnapshotsJob と
+// 保守ツール rebuildAllSnapshots_APPLY が共有する（TRD §3.2.1）。force=false は必要なものだけ（無い・形式が違う・別の DB・
+// 古い印・DB の最終更新日時が新しい・上限超え）、force=true は鮮度を見ずに全部。1 つが失敗しても他は続ける。
+function rebuildAdminSnapshots_(ss, force) {
   var dbModified = getDbLastModifiedMs_(ss);
   var all = PropertiesService.getScriptProperties().getProperties();
   var report = {};
@@ -232,8 +230,10 @@ function refreshSnapshotsJob(e) {
   ];
   jobs.forEach(function(job) {
     try {
-      var snap = readSnapshot_(job.name, all);
-      if (!snapshotNeedsRebuild_(snap, dbModified, Date.now(), job.maxAgeMs)) { report[job.name] = 'fresh'; return; }
+      if (!force) {
+        var snap = readSnapshot_(job.name, all);
+        if (!snapshotNeedsRebuild_(snap, dbModified, Date.now(), job.maxAgeMs)) { report[job.name] = 'fresh'; return; }
+      }
       var startedAt = Date.now();
       var data = job.build();
       var saved = writeSnapshot_(job.name, data, { dbModifiedAtMs: dbModified === null ? -1 : dbModified, buildStartedAtMs: startedAt });
@@ -245,12 +245,25 @@ function refreshSnapshotsJob(e) {
     }
   });
   try {
-    getAdminAuthSnapshot_(ss); // 認証の完成品は自分の鮮度の規則で作り直す
-    report.auth = 'checked';
+    if (force) clearAdminPermissionCaches_(); // 管理者認証の完成品を消し、次の行で正本から作る
+    getAdminAuthSnapshot_(ss); // force でなければ自分の鮮度の規則で作り直す
+    report.auth = force ? 'rebuilt' : 'checked';
   } catch (authErr) {
     failed = true;
     report.auth = 'error: ' + (authErr && authErr.message ? authErr.message : String(authErr));
   }
+  return { report: report, failed: failed };
+}
+
+// 2026-11-12 docs/332 S1: 画面の完成品を裏で作り直す（10 分ごと）。冷えた状態で開いても、完成品は必ずある。
+// 無い・形式が違う・古い印・DB の最終更新日時が新しい・経過時間の上限を超えたものだけ作り直す（何も変わっていなければ書かない）。
+// 1 つが失敗しても他は続ける。全部うまくいったときだけ死活の記録を残す。
+function refreshSnapshotsJob(e) {
+  assertTriggerOrMasterOperator_(e, 'refreshSnapshotsJob');
+  var ss = getOrCreateDatabase_();
+  var result = rebuildAdminSnapshots_(ss, false);
+  var report = result.report;
+  var failed = result.failed;
   console.log('[refreshSnapshotsJob] ' + JSON.stringify(report));
   if (!failed) recordJobHeartbeat_('refreshSnapshotsJob');
   return JSON.stringify(report);

@@ -49,6 +49,8 @@ export const ADMIN_TOP_LEVEL_FUNCTIONS = [
   'dryRunGcpPhaseB_LOG',
   // 2026-10-19: DB の状態（行数・定義との差・ID 参照の孤児）を数えるだけの診断（読むだけ）
   'describeDatabaseState_LOG',
+  // 2026-12-21 TRD §3.2.1: 完成品とキャッシュを鮮度を見ずに捨てて今の DB から作り直す（DB を替えた・写しがおかしいとき）
+  'rebuildAllSnapshots_APPLY',
   // 2026-10-31 docs/317 P: Sheets API 一括更新の実地確認（一時スプレッドシートだけ・最後にゴミ箱へ）
   'probeSheetsBatchUpdate_APPLY',
   // 2026-10-31 docs/317 E: 会員・職員移行の隔離 E2E（一時スプレッドシートだけ・2 回に分けて実行）
@@ -121,6 +123,8 @@ export const ADMIN_MAINTENANCE_TOOL_FUNCTIONS = [
   'rehearseDriveReorgRoundTrip_APPLY',
   'setupStagingStores_APPLY',
   'seedStagingTestData_APPLY',
+  // 2026-12-21 TRD §3.2.1: 完成品の強制的な作り直し
+  'rebuildAllSnapshots_APPLY',
 ];
 
 // gas/admin/dryrun.gs に分離する（editor で見つけやすくするため）。

@@ -180,6 +180,7 @@ function buildServer(opts: { email: string; asStaff?: boolean; preview?: unknown
     var Logger = { log: function() {} }, console = { log: function() {}, warn: function() {} };
     var MENU_REGISTRY = [{ id: 'dashboard' }], LEGACY_ROLE_TO_MENUS = { ADMIN: ['dashboard'] }, LEGACY_ROLE_TRAINING_SCOPE = {};
     var _previewAdminSession = deps.preview || null;
+    var DB_SPREADSHEET_ID_FIXED = deps.dbId;
     var _apiProfile = null;
     ${extractFunction('apiProfileMark_')}
     function getOrCreateDatabase_() { return deps.ss; }
@@ -203,7 +204,7 @@ function buildServer(opts: { email: string; asStaff?: boolean; preview?: unknown
     lookups,
     urlFetch: fakeSheetsRest((n) => ss.matrixOf(n), (n, h) => ss.noteHeaders(n, h)),
     tableDefs: { T_認証アカウント: authDef },
-    ss, history, preview: opts.preview, Date: FakeDate,
+    ss, history, preview: opts.preview, Date: FakeDate, dbId: 'DB-ID',
     Session: { getActiveUser: () => ({ getEmail: () => user.email }) },
     CacheService: { getScriptCache: () => cache },
     PropertiesService: { getScriptProperties: () => props },
@@ -213,6 +214,25 @@ function buildServer(opts: { email: string; asStaff?: boolean; preview?: unknown
 }
 
 const snapshotText = (props: ReturnType<typeof fakeProps>) => [...props.store.values()].join('\n');
+
+test('T0: 別の DB（空）で作った完成品は、DB を戻した後に使わず作り直す（2026-12-21 本番障害の再現）', () => {
+  const { srv, props, cache, clock, drive, history } = buildServer({ email: 'admin@example.org' });
+  // 空の DB で作られた完成品: 管理者 0 人・作った時刻は今・DB の最終更新日時は本番 DB より新しく見える・確認済みの印もある
+  const emptySnap = { v: 2, builtAtMs: clock.t, dbModifiedAtMs: drive.modifiedMs + 3_600_000, admins: {}, dbId: 'EMPTY-DB' };
+  props.store.set('ADMIN_AUTH_SNAPSHOT_V1', JSON.stringify(emptySnap));
+  cache.store.set('admin_auth_snap_ok_v1', String(clock.t));
+  const s = srv.check();
+  assert.equal(s.loginId, 'admin@example.org', '空の DB の完成品で判定した');
+  assert.ok(!history.some((h) => h.result === 'FAILURE'), JSON.stringify(history));
+  assert.equal(JSON.parse(props.store.get('ADMIN_AUTH_SNAPSHOT_V1')!).dbId, 'DB-ID', '作り直した完成品が今の DB の ID を持っていない');
+});
+
+test('T0b: DB の ID を持たない（古い形の）完成品も使わない', () => {
+  const { srv, props, cache, clock, drive } = buildServer({ email: 'admin@example.org' });
+  props.store.set('ADMIN_AUTH_SNAPSHOT_V1', JSON.stringify({ v: 2, builtAtMs: clock.t, dbModifiedAtMs: drive.modifiedMs + 1, admins: {} }));
+  cache.store.set('admin_auth_snap_ok_v1', String(clock.t));
+  assert.equal(srv.check().loginId, 'admin@example.org');
+});
 
 test('T1: 2 回目以降（30 秒以内）はどのシートも読まない・マスタもロール表も読まない（権限名とロールは完成品にある）', () => {
   const { srv, ss, lookups } = buildServer({ email: 'admin@example.org' });
