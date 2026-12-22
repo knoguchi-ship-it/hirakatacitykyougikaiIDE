@@ -15,6 +15,9 @@
 - ステージング（2026-12-22）: `12fef11` で prerelease 通過 → public 版 26／member 版 26／admin 版 27。管理画面が開く（会員 4 件）。エディタ ▶ で `rebuildAllSnapshots_APPLY` を実行 → ok・masters／settings／dashboard／auth すべて rebuilt・約 8 秒。その後も管理画面は開く
 - 障害の再現（2026-12-22・ステージング）: operator が `DB_SPREADSHEET_ID_OVERRIDE` を存在しない ID に一時変更 → 管理画面は 404 で止まり、実行ログに「DB を開けません（ID …・3 回試しました）。新しい DB は作りません。」。ドライブに新しい DB は無し（検索で 0 件・既存の DB は同じ検索で見つかる）。元に戻して管理画面が開くことを確認
 - 本番リリース後: 一度 `rebuildAllSnapshots_APPLY` を流す（流さなくても次の読みで作り直される）
+- **修正だけの版（hotfix）**（2026-12-22・operator 判断「読込速度は非常に大事」）: ブランチ `hotfix/db-no-create` = 本番 `fba6914` ＋ `ccd5942`（この修正）＋ `aeaafb2`（main と同じ lock・開発依存の critical 勧告）。prerelease 通過。ステージングは今この版（public 27／member 27／admin 28）。main は admin 27 に残る
+- 読み込みの比較（ステージング・管理画面を開いてダッシュボードが出るまで・温まった後）: main（v27）は 4.7・4.4・4.8・4.5・3.8／3.2・4.3・4.0・4.2・4.3・4.0 秒＝中央値 **4.3 秒**、hotfix（v28）は 2.8・3.1・2.9・3.3／4.6・4.3・5.4・5.5・3.9・4.3・4.6 秒＝中央値 **4.3 秒**。API（getAdminDashboardData）はどちらも 1.9〜4.4 秒。**差は測れる大きさに無い（回ごとのばらつき ±1 秒の方が大きい）**。デプロイ直後の 1 回目は両方とも 60 秒以上応答しないことがあった（既知の ③）
+- GitHub へ push 済み（main `3076124`・`hotfix/db-no-create`）。gh の既定のアカウントは別（knoguchi-del）なので、push は所有者 knoguchi-ship-it のトークンをその 1 回だけ使う
 - 気づき（未対応）: `getLogSs_` はログ DB を開けないと黙って本番 DB へ書く（同じ型の「黙った切り替え」）
 
 ## ▶ 再開の入口（2026-12-21 未明・ClaudeCode がハンドオフ・文脈の上限のため）
