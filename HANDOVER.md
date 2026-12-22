@@ -13,6 +13,7 @@
 - 保守ツール `rebuildAllSnapshots_APPLY`（管理・MASTER・エディタ ▶）: 完成品とキャッシュを鮮度を見ずに捨てて作り直し、DB の ID・名前と結果をログに出す。時間トリガーと共有する `rebuildAdminSnapshots_(ss, force)` に作り直しを一本化
 - 検査: test:environment-isolation（D1〜D3・修正前に 7 件落ちることを確認）・test:admin-auth-snapshot（T0・T0b で障害を再現）・test:snapshot-store（DB の ID・ツール）。prerelease 通過
 - ステージング（2026-12-22）: `12fef11` で prerelease 通過 → public 版 26／member 版 26／admin 版 27。管理画面が開く（会員 4 件）。エディタ ▶ で `rebuildAllSnapshots_APPLY` を実行 → ok・masters／settings／dashboard／auth すべて rebuilt・約 8 秒。その後も管理画面は開く
+- 障害の再現（2026-12-22・ステージング）: operator が `DB_SPREADSHEET_ID_OVERRIDE` を存在しない ID に一時変更 → 管理画面は 404 で止まり、実行ログに「DB を開けません（ID …・3 回試しました）。新しい DB は作りません。」。ドライブに新しい DB は無し（検索で 0 件・既存の DB は同じ検索で見つかる）。元に戻して管理画面が開くことを確認
 - 本番リリース後: 一度 `rebuildAllSnapshots_APPLY` を流す（流さなくても次の読みで作り直される）
 - 気づき（未対応）: `getLogSs_` はログ DB を開けないと黙って本番 DB へ書く（同じ型の「黙った切り替え」）
 
