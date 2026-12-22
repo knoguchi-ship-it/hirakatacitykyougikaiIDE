@@ -3,15 +3,17 @@
 ## ▶ 本番障害と修正（2026-12-21 夕・ClaudeCode）
 
 **障害**: 本番の管理画面が管理者全員 404（アプリの「ページが見つかりません」＝自動認証失敗の隠蔽画面）。ログDB `T_ログイン履歴` に「ホワイトリスト未登録（セッション認証）」が並ぶ。
-- 原因: 管理プロジェクトのプロパティ `DB_SPREADSHEET_ID` が空の新 DB `1NkXZI_ncPWv7s9R3kuPQIge9uzftO4OKn1kjkoNB7dA`（「シート1」だけ）を指していた。`getOrCreateDatabase_` はプロパティと固定 ID の両方が一瞬開けないと新しい DB を作り、以後そちらを使っていた。切替は 12/08 16:10 JST（最後の管理ログイン成功）以降。空 DB に書かれたデータは無い（誰も入れなかった）。本番 DB は無事（会員 237・職員 193 を確認）
-- 緊急措置（operator が手で）: `DB_SPREADSHEET_ID` を本番 `1GVlIzOG…` に戻す → まだ 404 → `ADMIN_AUTH_SNAPSHOT_V1` を消して入れた。会員一覧が 0 件 → `SNAP:masters`・`SNAP:settings`・`SNAP:dashboard` を消して 10 分待つ手順を案内。公開・会員プロジェクトは問題なし（operator 確認）
-- **未了**: 空 DB `1NkXZI…` のゴミ箱移動（operator の承認待ち・原因確定まで証拠として残す）／会員一覧の 0 件が直ったかの operator の確認
+- 原因: 管理プロジェクトのプロパティ `DB_SPREADSHEET_ID` が空の新 DB `1NkXZI_ncPWv7s9R3kuPQIge9uzftO4OKn1kjkoNB7dA`（「シート1」だけ）を指していた。`getOrCreateDatabase_` はプロパティと固定 ID の両方が一瞬開けないと新しい DB を作り、以後そちらを使っていた。空 DB の作成日は 2026/12/16（マイドライブ・オーナー k.noguchi）＝切替は 12/16。空 DB に書かれたデータは無い（誰も入れなかった）。本番 DB は無事（会員 237・職員 193 を確認）
+- 緊急措置（operator が手で）: `DB_SPREADSHEET_ID` を本番 `1GVlIzOG…` に戻す → まだ 404 → `ADMIN_AUTH_SNAPSHOT_V1` を消して入れた。会員一覧が 0 件 → `SNAP:masters`・`SNAP:settings`・`SNAP:dashboard` を消したら即座に戻った（2026-12-22 operator 確認）。公開・会員プロジェクトは問題なし（operator 確認）
+- 空 DB `1NkXZI…` は 2026-12-22 operator の承認でゴミ箱へ（30 日で完全削除）
 
-**修正（未コミット→この節の直後にコミット・本番は未リリース）**: TRD 2.5（§1.8.1・§3.2.1）
+**修正（`12fef11`・ステージング済み・本番は未リリース＝operator の承認待ち）**: TRD 2.5（§1.8.1・§3.2.1）
 - D1〜D3: `getOrCreateDatabase_` は DB を作らない・開くだけ。開く ID は `DB_SPREADSHEET_ID_FIXED` の 1 つ（プロパティ `DB_SPREADSHEET_ID` は読まない・書かない）、2 回待ってやり直してから ID 入りのエラーで止める。使われていなかった `setDatabaseSpreadsheetId` を削除
 - 完成品（`SNAP:*` と管理者認証）に作った DB の ID を持たせ、今の DB と違う・持たないものは使わない（リリース直後に 1 回ずつ作り直しが起きる）
 - 保守ツール `rebuildAllSnapshots_APPLY`（管理・MASTER・エディタ ▶）: 完成品とキャッシュを鮮度を見ずに捨てて作り直し、DB の ID・名前と結果をログに出す。時間トリガーと共有する `rebuildAdminSnapshots_(ss, force)` に作り直しを一本化
 - 検査: test:environment-isolation（D1〜D3・修正前に 7 件落ちることを確認）・test:admin-auth-snapshot（T0・T0b で障害を再現）・test:snapshot-store（DB の ID・ツール）。prerelease 通過
+- ステージング（2026-12-22）: `12fef11` で prerelease 通過 → public 版 26／member 版 26／admin 版 27。管理画面が開く（会員 4 件）。エディタ ▶ で `rebuildAllSnapshots_APPLY` を実行 → ok・masters／settings／dashboard／auth すべて rebuilt・約 8 秒。その後も管理画面は開く
+- 本番リリース後: 一度 `rebuildAllSnapshots_APPLY` を流す（流さなくても次の読みで作り直される）
 - 気づき（未対応）: `getLogSs_` はログ DB を開けないと黙って本番 DB へ書く（同じ型の「黙った切り替え」）
 
 ## ▶ 再開の入口（2026-12-21 未明・ClaudeCode がハンドオフ・文脈の上限のため）
