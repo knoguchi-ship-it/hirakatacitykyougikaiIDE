@@ -4,6 +4,7 @@ import { masterLabel } from '../shared/masterOptions';
 import { callApi } from '../shared/api-base';
 import { useSubmitGuard } from '../shared/useSubmitGuard';
 import { submitWithOutcomeCheck, type OperationLookup } from '../shared/operationOutcome';
+import { useRefreshOnReturn } from '../shared/viewKeepAlive';
 
 // ── 型定義 ────────────────────────────────────────────────────────────────────
 
@@ -281,22 +282,28 @@ const ChangeRequestConsole: React.FC = () => {
   // 変更内容を一度でも開いた申請。開かずに承認させない（中身を見ずに承認する事故を防ぐ）。
   const [viewed, setViewed] = useState<Set<string>>(new Set());
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    setLoadError(null);
+  // silent: 戻ったときの裏の取り直し（TRD §1.3.2）。読込の表示を出さず、失敗は呼び出し元へ投げる
+  const loadData = useCallback(async (silent: boolean) => {
+    if (!silent) {
+      setLoading(true);
+      setLoadError(null);
+    }
     try {
       const payload: Record<string, string> = {};
       if (statusFilter) payload.status = statusFilter;
       const data = await callApi<ChangeRequest[]>('getAdminChangeRequests', payload);
       setRequests(data ?? []);
     } catch (e) {
+      if (silent) throw e;
       setLoadError(e instanceof Error ? e.message : 'データ取得に失敗しました');
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   }, [statusFilter]);
+  const load = useCallback(() => loadData(false), [loadData]);
+  const { notifyLoaded } = useRefreshOnReturn(() => loadData(true));
 
-  useEffect(() => { load(); }, [load]);
+  useEffect(() => { void load().finally(notifyLoaded); }, [load, notifyLoaded]);
 
   const toggleExpand = (id: string) => setExpanded(prev => {
     setViewed(v => (v.has(id) ? v : new Set(v).add(id)));

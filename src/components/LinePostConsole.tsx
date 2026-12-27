@@ -11,6 +11,7 @@ import {
 } from '../shared/types';
 import LinePostEditorModal, { LinePreview, LinePostEditorForm } from './LinePostEditorModal';
 import DriveDownloadLink from './DriveDownloadLink';
+import { useRefreshOnReturn } from '../shared/viewKeepAlive';
 
 // v374.1: 公式LINE投稿依頼コンソール（管理者ポータル）
 // LINE 担当者向け依頼データ集約所。手動投稿前提（自動投稿せず）。
@@ -62,9 +63,12 @@ const LinePostConsole: React.FC<LinePostConsoleProps> = ({ api, trainings, canMa
   // 状態の変更・削除の送信中は、一覧の操作ボタンをまとめて止める（二重押しは同期的な印で弾く・UI/UX §7・TRD §3.3 W4）
   const { busy, run } = useSubmitGuard();
 
-  const loadList = useCallback(async () => {
-    setLoading(true);
-    setError(null);
+  // silent: 戻ったときの裏の取り直し（TRD §1.3.2）。読込の表示を出さず、失敗は呼び出し元へ投げる
+  const loadListInner = useCallback(async (silent: boolean) => {
+    if (!silent) {
+      setLoading(true);
+      setError(null);
+    }
     try {
       const r = await api.listLinePostRequests({
         status: statusFilter,
@@ -75,13 +79,16 @@ const LinePostConsole: React.FC<LinePostConsoleProps> = ({ api, trainings, canMa
       setItems(r.items);
       setHasMore(r.hasMore === true);
     } catch (e) {
+      if (silent) throw e;
       setError(e instanceof Error ? e.message : '一覧取得に失敗しました');
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   }, [api, statusFilter, targetTypeFilter, keyword]);
+  const loadList = useCallback(() => loadListInner(false), [loadListInner]);
+  const { notifyLoaded } = useRefreshOnReturn(() => loadListInner(true));
 
-  useEffect(() => { void loadList(); }, [loadList]);
+  useEffect(() => { void loadList().finally(notifyLoaded); }, [loadList, notifyLoaded]);
 
   const trainingLabel = useCallback((id: string): string => {
     const t = trainings.find((x) => x.id === id);

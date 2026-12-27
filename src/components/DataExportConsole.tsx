@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { api } from '../services/api';
+import { useRefreshOnReturn } from '../shared/viewKeepAlive';
 
 /**
  * v376.68: 汎用データエクスポート（CSV）コンソール。
@@ -28,21 +29,27 @@ const DataExportConsole: React.FC = () => {
   const [includeDeleted, setIncludeDeleted] = useState(false);
   const [keyword, setKeyword] = useState('');
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    setError(null);
+  // silent: 戻ったときの裏の取り直し（TRD §1.3.2）。読込の表示を出さず、失敗は呼び出し元へ投げる
+  const loadInner = useCallback(async (silent: boolean) => {
+    if (!silent) {
+      setLoading(true);
+      setError(null);
+    }
     try {
       const res = await api.listExportableTables();
       setTables(Array.isArray(res.tables) ? res.tables : []);
       setMaxRows(Number(res.maxRows || 0));
     } catch (e) {
+      if (silent) throw e;
       setError(e instanceof Error ? e.message : '出力できるテーブルの取得に失敗しました。');
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   }, []);
+  const load = useCallback(() => loadInner(false), [loadInner]);
+  const { notifyLoaded } = useRefreshOnReturn(() => loadInner(true));
 
-  useEffect(() => { void load(); }, [load]);
+  useEffect(() => { void load().finally(notifyLoaded); }, [load, notifyLoaded]);
 
   const filtered = useMemo(() => {
     const k = keyword.trim();

@@ -8,6 +8,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import type { AppRuntimeConfig } from '../services/api';
 import { GasTransportError } from './operationOutcome.ts';
+import { noteActionSucceeded } from './dataGeneration.ts';
 
 declare const google: any;
 
@@ -92,6 +93,8 @@ export function callApi<T>(action: string, payload?: unknown): Promise<T> {
         try {
           const parsed = JSON.parse(result);
           if (parsed.success) {
+            // 書き込みの成功はデータの世代を進める（残した画面が戻ったときに取り直す・TRD §1.3.2）
+            noteActionSucceeded(action);
             resolve(parsed.data as T);
           } else {
             reject(new Error(parsed.error || 'API error'));

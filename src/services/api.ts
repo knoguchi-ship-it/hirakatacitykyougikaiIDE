@@ -22,6 +22,7 @@ import { callGcpApi, withPreviewRole } from '../shared/api-base';
 import { GasTransportError, convertWithOutcomeCheck } from '../shared/memberConversionOutcome';
 import { createOperationIdKeeper, createOperationIdsByAction, submitWithOutcomeCheck, type OperationLookup } from '../shared/operationOutcome';
 import { setMasterOptions } from '../shared/masterOptions';
+import { noteActionSucceeded } from '../shared/dataGeneration';
 import type { LinePostNotification } from '../shared/linePostNotice';
 import { AdminDashboardData, AdminPermissionData, AnnualFeeAdminData, AnnualFeeAdminRecord, RoleDefinition, MenuRegistryEntry } from '../types';
 
@@ -793,6 +794,7 @@ class GasApiClient implements ApiClient {
             if (parsed.success) {
               // マスタの選択肢・名称はここで受け取り、画面は masterOptions から引く
               setMasterOptions(parsed.data?.masters);
+              noteActionSucceeded('updateSystemSettings');
               resolve(parsed.data || { defaultBusinessStaffLimit: 10, trainingHistoryLookbackMonths: 18, annualFeePaymentGuidance: '' });
             }
             else reject(new Error(parsed.error || 'API Error'));
@@ -1130,7 +1132,11 @@ class GasApiClient implements ApiClient {
         .withSuccessHandler((result: string) => {
           try {
             const parsed = JSON.parse(result);
-            if (parsed.success) resolve(parsed.data);
+            if (parsed.success) {
+              // 書き込みの成功はデータの世代を進める（残した画面が戻ったときに取り直す・TRD §1.3.2）
+              noteActionSucceeded(action);
+              resolve(parsed.data);
+            }
             else reject(new Error(parsed.error || 'API Error'));
           } catch {
             reject(new Error('Failed to parse response from GAS'));

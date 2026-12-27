@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { getMemberTypeMaster, useMemberTypeMaster, memberTypeMasterLabel } from '../shared/memberTypeMaster';
 import { getMasterOptions } from '../shared/masterOptions';
 import { api } from '../services/api';
+import { useRefreshOnReturn } from '../shared/viewKeepAlive';
 import {
   AdminPermissionLevel,
   AnnualFeeAdminData,
@@ -282,9 +283,13 @@ const AnnualFeeManagement: React.FC<Props> = ({ onChanged, onDirtyChange, onOpen
     return () => clearTimeout(timer);
   }, [error, failedKeys]);
 
-  const load = useCallback(async (year?: number) => {
-    setLoading(true);
-    setError(null);
+  // silent: 戻ったときの裏の取り直し（TRD §1.3.2）。読込の表示を出さず、失敗は呼び出し元へ投げる
+  const load = useCallback(async (year?: number, options: { silent?: boolean } = {}) => {
+    const silent = options.silent === true;
+    if (!silent) {
+      setLoading(true);
+      setError(null);
+    }
     try {
       const next = await api.getAnnualFeeAdminData(year);
       const normalized: AnnualFeeAdminData = {
@@ -298,15 +303,22 @@ const AnnualFeeManagement: React.FC<Props> = ({ onChanged, onDirtyChange, onOpen
       setDateErrors({});
       setFailedKeys(null);
     } catch (e) {
+      if (silent) throw e;
       setError(e instanceof Error ? e.message : '年会費データの読み込みに失敗しました。');
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   }, []);
 
+  const { notifyLoaded } = useRefreshOnReturn(() => {
+    // 未保存の変更があるときは取り直さない（入力を消さない）
+    if (hasUnsavedChangesRef.current) return undefined;
+    return load(selectedYearRef.current, { silent: true });
+  });
+
   useEffect(() => {
-    void load();
-  }, [load]);
+    void load().finally(notifyLoaded);
+  }, [load, notifyLoaded]);
 
   useEffect(() => {
     const dialog = yearChangeDialogRef.current;
@@ -438,6 +450,10 @@ const AnnualFeeManagement: React.FC<Props> = ({ onChanged, onDirtyChange, onOpen
   }, [data.records, editableRows, rawDateTexts]);
 
   const hasUnsavedChanges = allDirtyRecords.length > 0;
+  const hasUnsavedChangesRef = useRef(hasUnsavedChanges);
+  hasUnsavedChangesRef.current = hasUnsavedChanges;
+  const selectedYearRef = useRef(selectedYear);
+  selectedYearRef.current = selectedYear;
 
   useEffect(() => {
     onDirtyChange?.(hasUnsavedChanges);

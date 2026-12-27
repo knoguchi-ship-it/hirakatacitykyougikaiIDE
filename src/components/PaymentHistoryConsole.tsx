@@ -16,6 +16,7 @@ import {
 } from '../shared/types';
 import { officerPersonKey, officerPersonRefFromKey } from '../shared/officerPerson';
 import { useSubmitGuard } from '../shared/useSubmitGuard';
+import { useRefreshOnReturn } from '../shared/viewKeepAlive';
 
 /** 請求管理から渡される請求。支払い登録の明細に結び付け、保存時にサーバが請求を「支払い済み」にする */
 interface InitialClaim { claimId: string; memberId: string; staffId?: string; amount: number; typeCode: string }
@@ -114,9 +115,12 @@ const PaymentHistoryConsole: React.FC<PaymentHistoryConsoleProps> = ({ api, init
     onInitialClaimConsumed?.();
   }, [initialClaim, onInitialClaimConsumed]);
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    setLoadError(null);
+  // silent: 戻ったときの裏の取り直し（TRD §1.3.2）。読込の表示を出さず、失敗は呼び出し元へ投げる
+  const loadData = useCallback(async (silent: boolean) => {
+    if (!silent) {
+      setLoading(true);
+      setLoadError(null);
+    }
     try {
       const [m, o, p] = await Promise.all([
         api.getOfficerMasterData(),
@@ -127,13 +131,16 @@ const PaymentHistoryConsole: React.FC<PaymentHistoryConsoleProps> = ({ api, init
       setOfficerData(o);
       setPayments(p);
     } catch (e: any) {
+      if (silent) throw e;
       setLoadError(e?.message || '読み込みに失敗しました。');
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   }, [api]);
+  const load = useCallback(() => loadData(false), [loadData]);
+  const { notifyLoaded } = useRefreshOnReturn(() => loadData(true));
 
-  useEffect(() => { void load(); }, [load]);
+  useEffect(() => { void load().finally(notifyLoaded); }, [load, notifyLoaded]);
 
   // docs/307 F31（2026-10-25）: 受取人は役員本人。事業所職員の役員は会員ID が空なので、人は人物キー
   // （個人・賛助は会員ID、職員は職員ID）で区別する。以前は会員ID で区別し、職員の役員を選ぶと値が空になって登録できなかった。

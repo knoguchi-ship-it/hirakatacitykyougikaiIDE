@@ -18,6 +18,7 @@ import {
   ClaimRecord,
   OfficerMasterData,
 } from '../shared/types';
+import { useRefreshOnReturn } from '../shared/viewKeepAlive';
 
 interface ClaimManagementConsoleProps {
   api: ApiClient;
@@ -122,9 +123,12 @@ const ClaimManagementConsole: React.FC<ClaimManagementConsoleProps> = ({ api, on
   const approvingId = pending && pending.startsWith('approve:') ? pending.slice('approve:'.length) : null;
   const deletingId = pending && pending.startsWith('delete:') ? pending.slice('delete:'.length) : null;
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    setLoadError(null);
+  // silent: 戻ったときの裏の取り直し（TRD §1.3.2）。読込の表示を出さず、失敗は呼び出し元へ投げる
+  const loadData = useCallback(async (silent: boolean) => {
+    if (!silent) {
+      setLoading(true);
+      setLoadError(null);
+    }
     try {
       const [m, c] = await Promise.all([
         api.getOfficerMasterData(),
@@ -133,13 +137,16 @@ const ClaimManagementConsole: React.FC<ClaimManagementConsoleProps> = ({ api, on
       setMasterData(m);
       setClaims(c);
     } catch (e: any) {
+      if (silent) throw e;
       setLoadError(e?.message || '読み込みに失敗しました。');
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   }, [api]);
+  const load = useCallback(() => loadData(false), [loadData]);
+  const { notifyLoaded } = useRefreshOnReturn(() => loadData(true));
 
-  useEffect(() => { void load(); }, [load]);
+  useEffect(() => { void load().finally(notifyLoaded); }, [load, notifyLoaded]);
 
   const typeMap = useMemo(() => Object.fromEntries((masterData?.paymentTypes ?? []).map(t => [t.種別コード, t.種別名])), [masterData]);
   const orgMap = useMemo(() => Object.fromEntries((masterData?.organizations ?? []).map(o => [o.組織コード, o.組織名])), [masterData]);

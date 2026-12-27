@@ -11,6 +11,7 @@ import {
 import { matchesSearchQuery } from '../utils/search';
 import { useRevealOnChange } from '../shared/useRevealOnChange';
 import { useRetainedOperationIds, useSubmitGuard } from '../shared/useSubmitGuard';
+import { useRefreshOnReturn } from '../shared/viewKeepAlive';
 
 interface OfficerManagementProps {
   api: ApiClient;
@@ -60,20 +61,26 @@ const OfficerManagement: React.FC<OfficerManagementProps> = ({ api }) => {
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    setLoadError(null);
+  // silent: 戻ったときの裏の取り直し（TRD §1.3.2）。読込の表示を出さず、失敗は呼び出し元へ投げる
+  const loadData = useCallback(async (silent: boolean) => {
+    if (!silent) {
+      setLoading(true);
+      setLoadError(null);
+    }
     try {
       const o = await api.getOfficerManagementData();
       setOfficerData(o);
     } catch (e: any) {
+      if (silent) throw e;
       setLoadError(e?.message || 'データの読み込みに失敗しました。');
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   }, [api]);
+  const load = useCallback(() => loadData(false), [loadData]);
+  const { notifyLoaded } = useRefreshOnReturn(() => loadData(true));
 
-  useEffect(() => { void load(); }, [load]);
+  useEffect(() => { void load().finally(notifyLoaded); }, [load, notifyLoaded]);
 
   if (loading) {
     return <div className="mx-auto max-w-5xl p-6 text-center text-sm text-slate-500">読み込み中…</div>;

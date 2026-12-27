@@ -3,6 +3,8 @@ import { memberTypeLabel as sharedMemberTypeLabel } from './shared/memberTypes.m
 import { setMemberTypeMaster, getMemberTypeMaster, useMemberTypeMaster } from './shared/memberTypeMaster';
 import { masterLabel, setMasterOptions, useMasterOptions } from './shared/masterOptions';
 import { takeAdminBoot, refreshNoticeAgeMinutes } from './utils/adminBoot';
+import { KeepAliveHostContext, type KeepAliveHost } from './shared/viewKeepAlive';
+import { getDataGeneration, shouldRevalidateOnReturn, type ViewDataStamp } from './shared/dataGeneration';
 import { computeTenureYears } from './shared/memberTenure';
 import Sidebar from './components/Sidebar';
 import RolePreviewBar from './components/RolePreviewBar';
@@ -360,6 +362,46 @@ const AdminSettingsSection: React.FC<AdminSettingsSectionProps> = ({
     <div className="border-t border-slate-200 px-5 py-5 sm:px-6 sm:py-6">{children}</div>
   </details>
 );
+
+// 2026-12-27 TRD §1.3.2・docs/341: メニューを切り替えても待たない。
+// データを自分で取る画面は、一度組み立てたら別のメニューへ移っても消さずに隠す（keep-alive）。
+const KEEP_ALIVE_VIEWS: readonly View[] = [
+  'change-requests', 'annual-fee-manage', 'payment-history', 'claim-management', 'roster-export',
+  'mailing-list-export', 'officer-management', 'bulk-mail', 'line-post', 'member-delete', 'data-export',
+];
+const isKeepAliveView = (view: string): view is View => (KEEP_ALIVE_VIEWS as readonly string[]).includes(view);
+// 先読み（docs/341 §3.3）: 最初の画面が出て手が空いたら、許可された画面を隠したまま組み立てる。遅い画面から。
+// データ管理は開いてから検索する画面なので先読みしない。問題が出たら PREFETCH_ENABLED を false にしてリリースする。
+const PREFETCH_ENABLED = true;
+const PREFETCH_ORDER: readonly View[] = [
+  'payment-history', 'claim-management', 'change-requests', 'annual-fee-manage', 'officer-management',
+  'mailing-list-export', 'roster-export', 'line-post', 'bulk-mail', 'data-export',
+];
+const PREFETCH_CONCURRENCY = 2;
+// 初めての読込の終わりを知らせない画面（一括メールなど）で先読みが止まらないための上限
+const PREFETCH_READY_TIMEOUT_MS = 20 * 1000;
+// renderContent が「残した画面を出す」ことを示す印（同じものかどうかで比べる）
+const KEEP_ALIVE_SLOT = <React.Fragment />;
+const stampNow = (): ViewDataStamp => ({ generation: getDataGeneration(), at: Date.now() });
+
+const KeptViewFrame: React.FC<{
+  view: string;
+  active: boolean;
+  onLoaded: (view: string) => void;
+  onRefreshResult: (view: string, ok: boolean) => void;
+  children: React.ReactNode;
+}> = ({ view, active, onLoaded, onRefreshResult, children }) => {
+  const host = useMemo<KeepAliveHost>(() => ({
+    active,
+    onLoaded: () => onLoaded(view),
+    onRefreshResult: (ok: boolean) => onRefreshResult(view, ok),
+  }), [active, view, onLoaded, onRefreshResult]);
+  return (
+    <div hidden={!active} data-keep-alive-view={view}>
+      <KeepAliveHostContext.Provider value={host}>{children}</KeepAliveHostContext.Provider>
+    </div>
+  );
+};
 
 const App: React.FC = () => {
   // ラベルと入力欄を結び付ける id（見えているラベルだけでは支援技術に伝わらない）
@@ -1249,6 +1291,12 @@ const App: React.FC = () => {
   // （applySystemSettings が systemSettingsLoaded を true にする）だけで再実行される。
   // 以前はそこで読み込み中表示に戻して同じ 221KB を取り直し、表示が毎回約 5 秒遅れていた（docs/301）。
   const adminInitFetchedRef = useRef(false);
+  // TRD §1.3.2: 会員一覧（ダッシュボード）・研修管理・権限管理に戻ったときの取り直しの判断（取り始めの世代と時刻）
+  const adminInitStampRef = useRef<ViewDataStamp | null>(null);
+  const trainingManageStampRef = useRef<ViewDataStamp | null>(null);
+  const permissionStampRef = useRef<ViewDataStamp | null>(null);
+  const adminDashboardDataRef = useRef<AdminDashboardData | null>(null);
+  adminDashboardDataRef.current = adminDashboardData;
   useEffect(() => {
     if (!isAuthenticated) {
       adminInitFetchedRef.current = false;
@@ -1264,29 +1312,41 @@ const App: React.FC = () => {
     if (userRole === 'ADMIN' && currentView === 'admin') {
       if (adminInitFetchedRef.current) return;
       adminInitFetchedRef.current = true;
+      // 起動時に先行取得した結果があれば 1 回だけ使う。失敗（権限なし等）なら通常どおり取り直し、
+      // エラーはこちらの呼び出しで表に出す。
+      const prefetched = adminInitPrefetchRef.current;
+      adminInitPrefetchRef.current = null;
+      // TRD §1.3.2: 戻ってきたとき（表示するデータがある）は、取ってから書き込みがあったか 60 秒を超えたときだけ、
+      // 表示はそのまま裏で取り直す。読込の表示は初めての読込だけ。
+      const returning = !prefetched && adminDashboardDataRef.current !== null;
+      if (returning && adminInitStampRef.current && !shouldRevalidateOnReturn(adminInitStampRef.current, stampNow())) return;
+      adminInitStampRef.current = stampNow();
       // v150: 統合APIで1回のround-tripでdashboard+settingsを取得
       (async () => {
         try {
-          setAdminDashboardLoading(true);
-          setAdminDashboardError(null);
-          // 起動時に先行取得した結果があれば 1 回だけ使う。失敗（権限なし等）なら通常どおり取り直し、
-          // エラーはこちらの呼び出しで表に出す。
-          const prefetched = adminInitPrefetchRef.current;
-          adminInitPrefetchRef.current = null;
+          if (!returning) {
+            setAdminDashboardLoading(true);
+            setAdminDashboardError(null);
+          }
           const { dashboard, settings } = (prefetched && await prefetched) || await callWithConnectionRetry(() => api.getAdminInitData());
           setAdminDashboardData(dashboard);
           applySystemSettings(settings);
+          if (returning) setKeptViewRefreshFailed('admin', false);
         } catch (error) {
           console.error('Admin init failed:', error);
-          setAdminDashboardError(error instanceof Error ? error.message : '管理コンソールの読み込みに失敗しました。');
+          if (returning) setKeptViewRefreshFailed('admin', true);
+          else setAdminDashboardError(error instanceof Error ? error.message : '管理コンソールの読み込みに失敗しました。');
         } finally {
-          setAdminDashboardLoading(false);
+          if (!returning) setAdminDashboardLoading(false);
         }
       })();
       return;
     }
 
     if (userRole === 'ADMIN' && currentView === 'training-manage') {
+      // TRD §1.3.2: 取ってあれば、書き込みがあったか 60 秒を超えたときだけ取り直す（表示は前のまま）
+      if (trainingManagementLoaded && trainingManageStampRef.current && !shouldRevalidateOnReturn(trainingManageStampRef.current, stampNow())) return;
+      trainingManageStampRef.current = stampNow();
       loadTrainingManagementData().catch(() => undefined);
       return;
     }
@@ -1315,6 +1375,9 @@ const App: React.FC = () => {
     }
 
     if (userRole === 'ADMIN' && currentView === 'system-permissions') {
+      // TRD §1.3.2: 取ってあれば、書き込みがあったか 60 秒を超えたときだけ取り直す（表示は前のまま）
+      if (adminPermissionData && permissionStampRef.current && !shouldRevalidateOnReturn(permissionStampRef.current, stampNow())) return;
+      permissionStampRef.current = stampNow();
       loadAdminPermissionData().catch(() => undefined);
       return;
     }
@@ -2243,6 +2306,64 @@ const App: React.FC = () => {
     return canAccessMenu(effectiveRbac, menuId);
   };
 
+  // ── TRD §1.3.2・docs/341: 開いた画面を残す（keep-alive）・戻ったら裏で取り直す・先読み ──────────────
+  const keepAliveEnabled = isAdminShell && isAuthenticated && userRole === 'ADMIN';
+  const [keptViews, setKeptViews] = useState<View[]>([]);
+  const [keptViewRefreshFailed, setKeptViewRefreshFailedState] = useState<Record<string, boolean>>({});
+  const setKeptViewRefreshFailed = useCallback((view: string, failed: boolean) => {
+    setKeptViewRefreshFailedState((prev) => (Boolean(prev[view]) === failed ? prev : { ...prev, [view]: failed }));
+  }, []);
+  const prefetchPendingRef = useRef<Set<string>>(new Set());
+  const [prefetchArmed, setPrefetchArmed] = useState(false);
+  const [prefetchTick, setPrefetchTick] = useState(0);
+  const handleKeptViewLoaded = useCallback((view: string) => {
+    if (prefetchPendingRef.current.delete(view)) setPrefetchTick((t) => t + 1);
+  }, []);
+  const handleKeptViewRefreshResult = useCallback((view: string, ok: boolean) => {
+    setKeptViewRefreshFailed(view, !ok);
+  }, [setKeptViewRefreshFailed]);
+
+  // 開いた画面を残す（組み立ては描画のときに足すので、ここは状態をそろえるだけ）
+  useEffect(() => {
+    if (!keepAliveEnabled || !isKeepAliveView(currentView)) return;
+    setKeptViews((prev) => (prev.includes(currentView) ? prev : [...prev, currentView]));
+  }, [keepAliveEnabled, currentView]);
+
+  // ロール視点プレビューのロールを替えた・ログアウトしたら、残した画面と先読みをすべて捨てる（R4）
+  useEffect(() => {
+    setKeptViews([]);
+    setKeptViewRefreshFailedState({});
+    prefetchPendingRef.current = new Set();
+    setPrefetchArmed(false);
+  }, [previewRoleId, keepAliveEnabled]);
+
+  // 先読みを始める: 最初の画面が出て、手が空いたら（R6）
+  useEffect(() => {
+    if (!PREFETCH_ENABLED || !keepAliveEnabled || prefetchArmed || adminDashboardLoading || !effectiveRbac) return;
+    const arm = () => setPrefetchArmed(true);
+    const w = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (handle: number) => void;
+    };
+    if (typeof w.requestIdleCallback === 'function') {
+      const handle = w.requestIdleCallback(arm, { timeout: 5000 });
+      return () => w.cancelIdleCallback?.(handle);
+    }
+    const timer = window.setTimeout(arm, 3000);
+    return () => window.clearTimeout(timer);
+  }, [keepAliveEnabled, prefetchArmed, adminDashboardLoading, effectiveRbac]);
+
+  // 先読みを進める: 同時に 2 画面まで、1 つ取り終えたら次へ
+  useEffect(() => {
+    if (!prefetchArmed || !keepAliveEnabled) return;
+    if (prefetchPendingRef.current.size >= PREFETCH_CONCURRENCY) return;
+    const next = PREFETCH_ORDER.find((view) => view !== currentView && !keptViews.includes(view) && isViewAllowed(view));
+    if (!next) return;
+    prefetchPendingRef.current.add(next);
+    setKeptViews((prev) => (prev.includes(next) ? prev : [...prev, next]));
+    window.setTimeout(() => handleKeptViewLoaded(next), PREFETCH_READY_TIMEOUT_MS);
+  }, [prefetchArmed, prefetchTick, keptViews, currentView, keepAliveEnabled]);
+
   // docs/246 View-as-role: ロール一覧の遅延ロード（プレビューバーの初回操作時）。
   const loadPreviewRoles = () => {
     if (previewRoles !== null || previewRolesLoading) return;
@@ -2319,6 +2440,8 @@ const App: React.FC = () => {
     setPendingAnnualFeeAction(null);
     setAnnualFeeHasUnsavedChanges(false);
     if (!action) return;
+    // 未保存の変更を破棄した年会費の画面は残さない（次に開いたときは取り直した内容から・TRD §1.3.2）
+    setKeptViews((prev) => prev.filter((view) => view !== 'annual-fee-manage'));
     if (action.type === 'view') {
       setCurrentView(action.view);
       return;
@@ -3358,6 +3481,11 @@ const App: React.FC = () => {
         {adminDashboardError && (
           <div className="text-sm text-red-600 bg-red-50 border border-red-200 rounded p-3">{adminDashboardError}</div>
         )}
+        {keptViewRefreshFailed.admin && (
+          <div role="status" className="text-sm text-amber-800 bg-amber-50 border border-amber-200 rounded p-3">
+            最新の内容を確認できませんでした（前の内容を表示中）。「再読み込み」か、ブラウザの再読み込みで取り直してください。
+          </div>
+        )}
         <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-4">
           <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-5">
             <p className="text-xs text-emerald-700 font-medium mb-1">{d.fiscalYearLabel} 対象会員数</p>
@@ -3393,6 +3521,126 @@ const App: React.FC = () => {
         {renderTrainingSummary()}
       </div>
     );
+  };
+
+  // TRD §1.3.2: 残す画面の中身（権限の判定は今までと同じ）。view ごとに 1 度組み立て、隠しても消さない
+  const renderKeepAliveView = (view: View): React.ReactNode => {
+    // 会員 split には管理画面を入れない（ビルド時の定数で閉じ、以降の管理用コンポーネントを会員バンドルから落とす）
+    if (import.meta.env.VITE_APP === 'member') return null;
+    if (view === 'change-requests') {
+      if (userRole !== 'ADMIN') {
+        return <div className="text-red-500 p-4">この機能は管理者専用です。</div>;
+      }
+      return <ChangeRequestConsole />;
+    }
+
+    if (view === 'annual-fee-manage') {
+      if (userRole !== 'ADMIN' || !['MASTER', 'ADMIN'].includes(adminPermissionLevel || '')) {
+        return <div className="text-red-500 p-4">管理者ページへのアクセス権限がありません。</div>;
+      }
+      return <AnnualFeeManagement onChanged={refreshAllData} onDirtyChange={setAnnualFeeHasUnsavedChanges} onOpenMember={(memberId) => { void openMemberDetail(memberId); }} adminPermissionLevel={adminPermissionLevel} />;
+    }
+
+    if (view === 'payment-history') {
+      if (userRole !== 'ADMIN' || !['MASTER', 'ADMIN'].includes(adminPermissionLevel || '')) {
+        return <div className="text-red-500 p-4">管理者ページへのアクセス権限がありません。</div>;
+      }
+      return <PaymentHistoryConsole api={api} initialClaim={paymentInitialClaim} onInitialClaimConsumed={() => setPaymentInitialClaim(null)} />;
+    }
+
+    if (view === 'claim-management') {
+      if (userRole !== 'ADMIN' || !['MASTER', 'ADMIN'].includes(adminPermissionLevel || '')) {
+        return <div className="text-red-500 p-4">管理者ページへのアクセス権限がありません。</div>;
+      }
+      return (
+        <ClaimManagementConsole
+          api={api}
+          // 2026-10-13: 請求を支払い登録へ渡す。以前は請求IDを捨てており、支払っても請求が
+          // 「承認済み」のまま残った（二重払いの恐れ）。
+          onOpenPaymentConsole={(claim) => { setPaymentInitialClaim(claim); setCurrentView('payment-history'); }}
+        />
+      );
+    }
+
+    if (view === 'roster-export') {
+      if (userRole !== 'ADMIN' || !['MASTER', 'ADMIN'].includes(adminPermissionLevel || '')) {
+        return <div className="text-red-500 p-4">管理者ページへのアクセス権限がありません。</div>;
+      }
+      // v372 S1: 新 Visual Designer 採用。旧 RosterExport は S5 で削除予定（コード保持）。
+      return <RosterDesigner api={api} />;
+    }
+
+    if (view === 'mailing-list-export') {
+      if (userRole !== 'ADMIN' || !['MASTER', 'ADMIN'].includes(adminPermissionLevel || '')) {
+        return <div className="text-red-500 p-4">管理者ページへのアクセス権限がありません。</div>;
+      }
+      return <MailingListExport api={api} />;
+    }
+
+    if (view === 'officer-management') {
+      if (userRole !== 'ADMIN' || !['MASTER', 'ADMIN'].includes(adminPermissionLevel || '')) {
+        return <div className="text-red-500 p-4">管理者ページへのアクセス権限がありません。</div>;
+      }
+      return <OfficerManagement api={api} />;
+    }
+
+    if (view === 'bulk-mail') {
+      if (userRole !== 'ADMIN' || !['MASTER', 'ADMIN'].includes(adminPermissionLevel || '')) {
+        return <div className="text-red-500 p-4">管理者ページへのアクセス権限がありません。</div>;
+      }
+      const bulkMailSettings = {
+        defaultBusinessStaffLimit: defaultBusinessStaffLimit,
+        trainingHistoryLookbackMonths: trainingHistoryLookbackMonths,
+        annualFeePaymentGuidance: annualFeePaymentGuidance,
+        annualFeeTransferAccount: annualFeeTransferAccount,
+        bulkMailAutoAttachFolderId: bulkMailAutoAttachFolderIdInput,
+        emailLogViewerRole: emailLogViewerRoleInput,
+        // 一括メールの警告は、設定画面と同じ単一の配信状態を使う。
+        mailDeliveryState: mailDeliveryStateInput,
+        mailRedirectAllowlist: mailRedirectAllowlistInput,
+      };
+      return (
+        <BulkMailSender
+          api={api}
+          settings={bulkMailSettings}
+          adminPermissionLevel={adminPermissionLevel}
+          onOpenMailSettings={() => handleViewChange('admin-settings')}
+        />
+      );
+    }
+
+    // v374.1: 公式LINE投稿依頼
+    if (view === 'line-post') {
+      // v376.45: メニュー単位 RBAC に整合（isMaster or allowedMenus に line-post / legacy MASTER・ADMIN）
+      const lineAllowed = effectiveRbac
+        ? canUseLinePost(effectiveRbac)
+        : ['MASTER', 'ADMIN'].includes(adminPermissionLevel || '');
+      if (userRole !== 'ADMIN' || !lineAllowed) {
+        return <div className="text-red-500 p-4">管理者ページへのアクセス権限がありません。</div>;
+      }
+      const canManageLine = effectiveRbac
+        ? canManageLinePost(effectiveRbac)
+        : ['MASTER', 'ADMIN'].includes(adminPermissionLevel || '');
+      return <LinePostConsole api={api} trainings={trainings} canManage={canManageLine} />;
+    }
+
+    if (view === 'member-delete') {
+      if (userRole !== 'ADMIN' || adminPermissionLevel !== 'MASTER') {
+        return <div className="text-red-500 p-4">この機能はMASTER権限専用です。</div>;
+      }
+      return <MemberDeleteConsole />;
+    }
+
+    // v376.68: 汎用データエクスポート（CSV）。既定は MASTER のみで、
+    // 事務局へ渡す場合は MASTER が 権限管理 から data-export メニューを付与する。
+    if (view === 'data-export') {
+      if (userRole !== 'ADMIN' || !isViewAllowed('data-export')) {
+        return <div className="text-red-500 p-4">この機能を利用する権限がありません。</div>;
+      }
+      return <DataExportConsole />;
+    }
+
+    return null;
   };
 
   const renderContent = () => {
@@ -6124,11 +6372,9 @@ const App: React.FC = () => {
       return renderSystemPermissionPage();
     }
 
-    if (currentView === 'annual-fee-manage') {
-      if (userRole !== 'ADMIN' || !['MASTER', 'ADMIN'].includes(adminPermissionLevel || '')) {
-        return <div className="text-red-500 p-4">管理者ページへのアクセス権限がありません。</div>;
-      }
-      return <AnnualFeeManagement onChanged={refreshAllData} onDirtyChange={setAnnualFeeHasUnsavedChanges} onOpenMember={(memberId) => { void openMemberDetail(memberId); }} adminPermissionLevel={adminPermissionLevel} />;
+    // TRD §1.3.2: 残す画面は renderKeepAliveView で描き、ここでは印だけを返す（描画の場所で隠した画面と一緒に出す）
+    if (isKeepAliveView(currentView)) {
+      return KEEP_ALIVE_SLOT;
     }
 
     if (currentView === 'training-manage') {
@@ -6169,113 +6415,7 @@ const App: React.FC = () => {
       );
     }
 
-    if (currentView === 'bulk-mail') {
-      if (userRole !== 'ADMIN' || !['MASTER', 'ADMIN'].includes(adminPermissionLevel || '')) {
-        return <div className="text-red-500 p-4">管理者ページへのアクセス権限がありません。</div>;
-      }
-      const bulkMailSettings = {
-        defaultBusinessStaffLimit: defaultBusinessStaffLimit,
-        trainingHistoryLookbackMonths: trainingHistoryLookbackMonths,
-        annualFeePaymentGuidance: annualFeePaymentGuidance,
-        annualFeeTransferAccount: annualFeeTransferAccount,
-        bulkMailAutoAttachFolderId: bulkMailAutoAttachFolderIdInput,
-        emailLogViewerRole: emailLogViewerRoleInput,
-        // 一括メールの警告は、設定画面と同じ単一の配信状態を使う。
-        mailDeliveryState: mailDeliveryStateInput,
-        mailRedirectAllowlist: mailRedirectAllowlistInput,
-      };
-      return (
-        <BulkMailSender
-          api={api}
-          settings={bulkMailSettings}
-          adminPermissionLevel={adminPermissionLevel}
-          onOpenMailSettings={() => handleViewChange('admin-settings')}
-        />
-      );
-    }
-
-    if (currentView === 'roster-export') {
-      if (userRole !== 'ADMIN' || !['MASTER', 'ADMIN'].includes(adminPermissionLevel || '')) {
-        return <div className="text-red-500 p-4">管理者ページへのアクセス権限がありません。</div>;
-      }
-      // v372 S1: 新 Visual Designer 採用。旧 RosterExport は S5 で削除予定（コード保持）。
-      return <RosterDesigner api={api} />;
-    }
-
     // v373.6 (S5): roster-export-legacy view 撤去（旧 RosterExport 削除に伴う）
-
-    if (currentView === 'mailing-list-export') {
-      if (userRole !== 'ADMIN' || !['MASTER', 'ADMIN'].includes(adminPermissionLevel || '')) {
-        return <div className="text-red-500 p-4">管理者ページへのアクセス権限がありません。</div>;
-      }
-      return <MailingListExport api={api} />;
-    }
-
-    // v374.1: 公式LINE投稿依頼
-    if (currentView === 'line-post') {
-      // v376.45: メニュー単位 RBAC に整合（isMaster or allowedMenus に line-post / legacy MASTER・ADMIN）
-      const lineAllowed = effectiveRbac
-        ? canUseLinePost(effectiveRbac)
-        : ['MASTER', 'ADMIN'].includes(adminPermissionLevel || '');
-      if (userRole !== 'ADMIN' || !lineAllowed) {
-        return <div className="text-red-500 p-4">管理者ページへのアクセス権限がありません。</div>;
-      }
-      const canManageLine = effectiveRbac
-        ? canManageLinePost(effectiveRbac)
-        : ['MASTER', 'ADMIN'].includes(adminPermissionLevel || '');
-      return <LinePostConsole api={api} trainings={trainings} canManage={canManageLine} />;
-    }
-
-    if (currentView === 'officer-management') {
-      if (userRole !== 'ADMIN' || !['MASTER', 'ADMIN'].includes(adminPermissionLevel || '')) {
-        return <div className="text-red-500 p-4">管理者ページへのアクセス権限がありません。</div>;
-      }
-      return <OfficerManagement api={api} />;
-    }
-
-    if (currentView === 'payment-history') {
-      if (userRole !== 'ADMIN' || !['MASTER', 'ADMIN'].includes(adminPermissionLevel || '')) {
-        return <div className="text-red-500 p-4">管理者ページへのアクセス権限がありません。</div>;
-      }
-      return <PaymentHistoryConsole api={api} initialClaim={paymentInitialClaim} onInitialClaimConsumed={() => setPaymentInitialClaim(null)} />;
-    }
-
-    if (currentView === 'claim-management') {
-      if (userRole !== 'ADMIN' || !['MASTER', 'ADMIN'].includes(adminPermissionLevel || '')) {
-        return <div className="text-red-500 p-4">管理者ページへのアクセス権限がありません。</div>;
-      }
-      return (
-        <ClaimManagementConsole
-          api={api}
-          // 2026-10-13: 請求を支払い登録へ渡す。以前は請求IDを捨てており、支払っても請求が
-          // 「承認済み」のまま残った（二重払いの恐れ）。
-          onOpenPaymentConsole={(claim) => { setPaymentInitialClaim(claim); setCurrentView('payment-history'); }}
-        />
-      );
-    }
-
-    if (currentView === 'member-delete') {
-      if (userRole !== 'ADMIN' || adminPermissionLevel !== 'MASTER') {
-        return <div className="text-red-500 p-4">この機能はMASTER権限専用です。</div>;
-      }
-      return <MemberDeleteConsole />;
-    }
-
-    // v376.68: 汎用データエクスポート（CSV）。既定は MASTER のみで、
-    // 事務局へ渡す場合は MASTER が 権限管理 から data-export メニューを付与する。
-    if (currentView === 'data-export') {
-      if (userRole !== 'ADMIN' || !isViewAllowed('data-export')) {
-        return <div className="text-red-500 p-4">この機能を利用する権限がありません。</div>;
-      }
-      return <DataExportConsole />;
-    }
-
-    if (currentView === 'change-requests') {
-      if (userRole !== 'ADMIN') {
-        return <div className="text-red-500 p-4">この機能は管理者専用です。</div>;
-      }
-      return <ChangeRequestConsole />;
-    }
 
     return renderMemberView();
   };
@@ -6428,7 +6568,35 @@ const App: React.FC = () => {
             <span className="font-medium text-slate-600">{BREADCRUMB_MAP[currentView].label}</span>
           </nav>
         )}
-        <div className="max-w-6xl mx-auto">{renderContent()}</div>
+        {(() => {
+          const content = renderContent();
+          const showKept = content === KEEP_ALIVE_SLOT;
+          // 描画のときに今の画面も足す（状態をそろえるのを待たずに 1 回目から出す）
+          const views = keepAliveEnabled && import.meta.env.VITE_APP !== 'member'
+            ? (isKeepAliveView(currentView) && !keptViews.includes(currentView) ? [...keptViews, currentView] : keptViews)
+            : [];
+          return (
+            <div className="max-w-6xl mx-auto">
+              {showKept ? null : content}
+              {showKept && keptViewRefreshFailed[currentView] && (
+                <div role="status" className="mb-4 text-sm text-amber-800 bg-amber-50 border border-amber-200 rounded p-3">
+                  最新の内容を確認できませんでした（前の内容を表示中）。画面の再読み込みボタンか、ブラウザの再読み込みで取り直してください。
+                </div>
+              )}
+              {views.map((view) => (
+                <KeptViewFrame
+                  key={`${view}:${previewRoleId ?? ''}`}
+                  view={view}
+                  active={showKept && view === currentView}
+                  onLoaded={handleKeptViewLoaded}
+                  onRefreshResult={handleKeptViewRefreshResult}
+                >
+                  {renderKeepAliveView(view)}
+                </KeptViewFrame>
+              ))}
+            </div>
+          );
+        })()}
         {/* v363.2: 会員詳細モーダル（新タブ方式は GAS DOMAIN 認証で動かないため dialog 方式に変更） */}
         {memberDetailModalOpen && (() => {
           const targetMember = selectedMemberForDetailId

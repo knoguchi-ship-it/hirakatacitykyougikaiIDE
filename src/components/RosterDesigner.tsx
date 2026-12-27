@@ -38,6 +38,7 @@ import {
   evaluateFormula,
   type FormulaScope,
 } from '../lib/formulaEval';
+import { useRefreshOnReturn, useViewActive } from '../shared/viewKeepAlive';
 
 // v372.2 (S1.6): タブ式 2 ステップ + 統合フィールド + 折りたたみ + バッジ + 動的絞り込み
 // S2 で drag-drop, S3 で計算式, S4 で PDF, S5 で Excel
@@ -570,10 +571,12 @@ const RosterDesigner: React.FC<RosterDesignerProps> = ({ api }) => {
     setCollapsedGroups(next);
   }, [working.outputUnit, dictionary]);
 
-  // データロード
-  const loadData = useCallback(async () => {
-    setLoadingData(true);
-    setLoadError(null);
+  // データロード。silent: 戻ったときの裏の取り直し（TRD §1.3.2）。読込の表示を出さず、選択も消さない。失敗は呼び出し元へ投げる
+  const loadRows = useCallback(async (silent: boolean) => {
+    if (!silent) {
+      setLoadingData(true);
+      setLoadError(null);
+    }
     try {
       const data = await api.getRosterDesignerData({
         memberTypes: filterTypes,
@@ -583,16 +586,22 @@ const RosterDesigner: React.FC<RosterDesignerProps> = ({ api }) => {
       });
       setRows(data.rows);
       setAvailableYears(data.years.length > 0 ? data.years : [currentFY]);
-      setSelectedIds(null);
-      setExcludedIds(new Set());
+      if (!silent) {
+        setSelectedIds(null);
+        setExcludedIds(new Set());
+      }
     } catch (e) {
+      if (silent) throw e;
       setLoadError(e instanceof Error ? e.message : 'データの読み込みに失敗しました。');
     } finally {
-      setLoadingData(false);
+      if (!silent) setLoadingData(false);
     }
   }, [api, filterTypes, filterStatus, filterYear, currentFY, working.outputUnit]);
+  const loadData = useCallback(() => loadRows(false), [loadRows]);
+  const { notifyLoaded } = useRefreshOnReturn(() => loadRows(true));
+  const viewActive = useViewActive();
 
-  useEffect(() => { void loadData(); }, [loadData]);
+  useEffect(() => { void loadData().finally(notifyLoaded); }, [loadData, notifyLoaded]);
 
   // --- 列フィルタ評価 ---
   const dictByKey = useMemo(() => {
@@ -1853,7 +1862,8 @@ const RosterDesigner: React.FC<RosterDesignerProps> = ({ api }) => {
           </section>
 
           {/* v373.2 (S4 修正): React Portal で body 直下に印刷 DOM を配置 — 通常フロー配置で自動ページ分割 */}
-          {typeof document !== 'undefined' && createPortal(
+          {/* 隠れているとき（keep-alive）は印刷の DOM を出さない。ほかの画面の印刷に混ざらない（TRD §1.3.2） */}
+          {viewActive && typeof document !== 'undefined' && createPortal(
             <div className="roster-print-portal">
               <style dangerouslySetInnerHTML={{ __html: buildPrintStyleCss(working.layout) }} />
               <div className="roster-print-root" aria-hidden="true">

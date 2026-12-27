@@ -13,6 +13,7 @@ import {
   MailingListTargetsResult,
 } from '../shared/types';
 import { matchesSearchQuery } from '../utils/search';
+import { useRefreshOnReturn } from '../shared/viewKeepAlive';
 
 interface MailingListExportProps {
   api: ApiClient;
@@ -98,7 +99,15 @@ const MailingListExport: React.FC<MailingListExportProps> = ({ api }) => {
     },
   ];
 
-  const loadTargets = useCallback(async () => {
+  // silent: 戻ったときの裏の取り直し（TRD §1.3.2）。読込の表示を出さず、絞り込み・選択は残す（消えた対象だけ選択から外す）。失敗は呼び出し元へ投げる
+  const fetchTargets = useCallback(async (silent: boolean) => {
+    if (silent) {
+      const data = await api.getMailingListTargets({ filterType, year });
+      setTargetsData(data);
+      const present = new Set(data.targets.map((t) => t.targetKey));
+      setSelectedKeys((prev) => new Set([...prev].filter((k) => present.has(k))));
+      return;
+    }
     setLoadingTargets(true);
     setTargetsError(null);
     setResult(null);
@@ -119,10 +128,12 @@ const MailingListExport: React.FC<MailingListExportProps> = ({ api }) => {
       setLoadingTargets(false);
     }
   }, [api, filterType, year]);
+  const loadTargets = useCallback(() => fetchTargets(false), [fetchTargets]);
+  const { notifyLoaded } = useRefreshOnReturn(() => fetchTargets(true));
 
   useEffect(() => {
-    void loadTargets();
-  }, [loadTargets]);
+    void loadTargets().finally(notifyLoaded);
+  }, [loadTargets, notifyLoaded]);
 
   const targets = targetsData?.targets || [];
 
