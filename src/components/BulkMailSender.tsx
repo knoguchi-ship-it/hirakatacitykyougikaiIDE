@@ -14,6 +14,7 @@ import { useSubmitGuard } from '../shared/useSubmitGuard';
 import type { EmailTemplate } from '../types';
 import { matchesSearchQuery } from '../utils/search';
 import { resolveMailDeliveryState } from '../shared/mailDeliveryState';
+import { useRefreshOnReturn } from '../shared/viewKeepAlive';
 
 interface BulkMailSenderProps {
   api: ApiClient;
@@ -134,6 +135,9 @@ const BulkMailSender: React.FC<BulkMailSenderProps> = ({ api, settings, adminPer
     [effectiveTargets]
   );
 
+  // 先読み（TRD §1.3.2）: 送信元と書式を取り終えたら知らせ、次の画面の先読みへ進める。宛先は開いてから読む画面なので、戻ったときの取り直しは無い
+  const { notifyLoaded } = useRefreshOnReturn(() => undefined);
+
   // ── エイリアス取得（コンポーネント初期化時） ────────────────
   useEffect(() => {
     api.getAdminEmailAliases()
@@ -156,7 +160,8 @@ const BulkMailSender: React.FC<BulkMailSenderProps> = ({ api, settings, adminPer
         setTemplates(loaded);
         setTemplateLoadState('loaded');
       })
-      .catch(() => { if (active) setTemplateLoadState('error'); });
+      .catch(() => { if (active) setTemplateLoadState('error'); })
+      .finally(notifyLoaded);
     return () => { active = false; };
   }, [api, templateLoadAttempt]);
 

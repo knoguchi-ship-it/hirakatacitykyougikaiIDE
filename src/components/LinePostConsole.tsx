@@ -141,7 +141,8 @@ const LinePostConsole: React.FC<LinePostConsoleProps> = ({ api, trainings, canMa
     if (!window.confirm('この依頼を削除しますか？削除すると画面からは元に戻せません。')) return;
     try {
       await api.deleteLinePostRequest(id);
-      // 保存の後は読込の表示を出さず、表示はそのまま裏で取り直す（docs/341 §9 C6）
+      // 消した行はすぐ一覧から外し、表示はそのまま裏で取り直す（docs/341 §9 C6・ステージング実測で、外さないと 7 秒残った）
+      setItems((prev) => prev.filter((item) => item.id !== id));
       void refreshSilently();
       setDetailItem(null);
     } catch (e) {

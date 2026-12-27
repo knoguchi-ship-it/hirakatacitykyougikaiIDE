@@ -231,6 +231,10 @@ test('配線: 保存の後は読込の表示つきで一覧を取り直さない
   assert.ok(!pay.includes('await load();') && pay.includes('onDeleted={() => void refreshSilently()}'));
   const line = read('src/components/LinePostConsole.tsx');
   assert.ok(!line.includes('await loadList();'));
+  assert.ok(line.includes('setItems((prev) => prev.filter((item) => item.id !== id));'), 'LINE: 消した行をすぐ外していない');
+  // 一括メールは初めの読込の終わりを知らせる（知らせないと先読みが 20 秒止まった・ステージング実測）
+  const bulk = read('src/components/BulkMailSender.tsx');
+  assert.ok(bulk.includes('.finally(notifyLoaded);'));
   const off = read('src/components/OfficerManagement.tsx');
   assert.ok(off.includes('onRefresh={refreshAfterWrite}') && !off.includes('onRefresh={load}'));
   const fee = read('src/components/AnnualFeeManagement.tsx');
