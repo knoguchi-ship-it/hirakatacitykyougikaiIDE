@@ -61,14 +61,18 @@ const OfficerManagement: React.FC<OfficerManagementProps> = ({ api }) => {
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
 
+  const { notifyLoaded, refreshSilently, beginRequest } = useRefreshOnReturn(() => loadData(true));
   // silent: 戻ったときの裏の取り直し（TRD §1.3.2）。読込の表示を出さず、失敗は呼び出し元へ投げる
   const loadData = useCallback(async (silent: boolean) => {
+    const isLatest = beginRequest();
     if (!silent) {
       setLoading(true);
       setLoadError(null);
     }
     try {
       const o = await api.getOfficerManagementData();
+      // 後から始めた読み込みがあれば、この結果は画面に入れない（docs/341 §9 C2）
+      if (!isLatest()) return;
       setOfficerData(o);
     } catch (e: any) {
       if (silent) throw e;
@@ -78,9 +82,9 @@ const OfficerManagement: React.FC<OfficerManagementProps> = ({ api }) => {
     }
   }, [api]);
   const load = useCallback(() => loadData(false), [loadData]);
-  const { notifyLoaded } = useRefreshOnReturn(() => loadData(true));
 
   useEffect(() => { void load().finally(notifyLoaded); }, [load, notifyLoaded]);
+  const refreshAfterWrite = useCallback(async () => { void refreshSilently(); }, [refreshSilently]);
 
   if (loading) {
     return <div className="mx-auto max-w-5xl p-6 text-center text-sm text-slate-500">読み込み中…</div>;
@@ -126,7 +130,8 @@ const OfficerManagement: React.FC<OfficerManagementProps> = ({ api }) => {
         <OfficerListTab
           officerData={officerData}
           api={api}
-          onRefresh={load}
+          // 書き込みの後は読込の表示を出さず、表示はそのまま裏で取り直す（docs/341 §9 C6）
+          onRefresh={refreshAfterWrite}
         />
       )}
       {tab === 'bankAccounts' && (

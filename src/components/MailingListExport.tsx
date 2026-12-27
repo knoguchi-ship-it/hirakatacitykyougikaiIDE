@@ -99,10 +99,14 @@ const MailingListExport: React.FC<MailingListExportProps> = ({ api }) => {
     },
   ];
 
+  const { notifyLoaded, refreshSilently, beginRequest } = useRefreshOnReturn(() => fetchTargets(true));
   // silent: 戻ったときの裏の取り直し（TRD §1.3.2）。読込の表示を出さず、絞り込み・選択は残す（消えた対象だけ選択から外す）。失敗は呼び出し元へ投げる
   const fetchTargets = useCallback(async (silent: boolean) => {
+    const isLatest = beginRequest();
     if (silent) {
       const data = await api.getMailingListTargets({ filterType, year });
+      // 後から始めた読み込みがあれば、この結果は画面に入れない（docs/341 §9 C2）
+      if (!isLatest()) return;
       setTargetsData(data);
       const present = new Set(data.targets.map((t) => t.targetKey));
       setSelectedKeys((prev) => new Set([...prev].filter((k) => present.has(k))));
@@ -116,6 +120,8 @@ const MailingListExport: React.FC<MailingListExportProps> = ({ api }) => {
     setColumnFilters(INITIAL_COLUMN_FILTERS);
     try {
       const data = await api.getMailingListTargets({ filterType, year });
+      // 後から始めた読み込みがあれば、この結果は画面に入れない（docs/341 §9 C2）
+      if (!isLatest()) return;
       setTargetsData(data);
       setYear(data.selectedYear);
       setFeeConditions([{ year: data.selectedYear, status: '' }]);
@@ -129,7 +135,6 @@ const MailingListExport: React.FC<MailingListExportProps> = ({ api }) => {
     }
   }, [api, filterType, year]);
   const loadTargets = useCallback(() => fetchTargets(false), [fetchTargets]);
-  const { notifyLoaded } = useRefreshOnReturn(() => fetchTargets(true));
 
   useEffect(() => {
     void loadTargets().finally(notifyLoaded);

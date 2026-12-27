@@ -3,8 +3,8 @@ import { memberTypeLabel as sharedMemberTypeLabel } from './shared/memberTypes.m
 import { setMemberTypeMaster, getMemberTypeMaster, useMemberTypeMaster } from './shared/memberTypeMaster';
 import { masterLabel, setMasterOptions, useMasterOptions } from './shared/masterOptions';
 import { takeAdminBoot, refreshNoticeAgeMinutes } from './utils/adminBoot';
-import { KeepAliveHostContext, type KeepAliveHost } from './shared/viewKeepAlive';
-import { getDataGeneration, shouldRevalidateOnReturn, type ViewDataStamp } from './shared/dataGeneration';
+import { KeepAliveHostContext, type KeepAliveHost, type KeepAliveRefreshState } from './shared/viewKeepAlive';
+import { getDataGeneration, getWritesInFlight, msSinceLastApiFailure, PREFETCH_PAUSE_AFTER_FAILURE_MS, shouldRevalidateOnReturn, subscribeApiActivity, waitForWritesIdle, type ViewDataStamp } from './shared/dataGeneration';
 import { computeTenureYears } from './shared/memberTenure';
 import Sidebar from './components/Sidebar';
 import RolePreviewBar from './components/RolePreviewBar';
@@ -373,35 +373,41 @@ const isKeepAliveView = (view: string): view is View => (KEEP_ALIVE_VIEWS as rea
 // 先読み（docs/341 §3.3）: 最初の画面が出て手が空いたら、許可された画面を隠したまま組み立てる。遅い画面から。
 // データ管理は開いてから検索する画面なので先読みしない。問題が出たら PREFETCH_ENABLED を false にしてリリースする。
 const PREFETCH_ENABLED = true;
+// 3 つの web アプリはデプロイした人として実行するので、同時実行の上限（1 人 30 本）は利用者全員と定期実行の合計。1 画面ずつ取る（docs/341 §9 C5）
 const PREFETCH_ORDER: readonly View[] = [
   'payment-history', 'claim-management', 'change-requests', 'annual-fee-manage', 'officer-management',
   'mailing-list-export', 'roster-export', 'line-post', 'bulk-mail', 'data-export',
 ];
-const PREFETCH_CONCURRENCY = 2;
+const PREFETCH_CONCURRENCY = 1;
 // 初めての読込の終わりを知らせない画面（一括メールなど）で先読みが止まらないための上限
 const PREFETCH_READY_TIMEOUT_MS = 20 * 1000;
 // renderContent が「残した画面を出す」ことを示す印（同じものかどうかで比べる）
 const KEEP_ALIVE_SLOT = <React.Fragment />;
 const stampNow = (): ViewDataStamp => ({ generation: getDataGeneration(), at: Date.now() });
 
-const KeptViewFrame: React.FC<{
+interface KeptViewFrameProps {
   view: string;
   active: boolean;
   onLoaded: (view: string) => void;
-  onRefreshResult: (view: string, ok: boolean) => void;
+  onRefreshState: (view: string, state: KeepAliveRefreshState) => void;
   children: React.ReactNode;
-}> = ({ view, active, onLoaded, onRefreshResult, children }) => {
+}
+const KeptViewFrameInner: React.FC<KeptViewFrameProps> = ({ view, active, onLoaded, onRefreshState, children }) => {
   const host = useMemo<KeepAliveHost>(() => ({
     active,
     onLoaded: () => onLoaded(view),
-    onRefreshResult: (ok: boolean) => onRefreshResult(view, ok),
-  }), [active, view, onLoaded, onRefreshResult]);
+    onRefreshState: (state: KeepAliveRefreshState) => onRefreshState(view, state),
+  }), [active, view, onLoaded, onRefreshState]);
   return (
     <div hidden={!active} data-keep-alive-view={view}>
       <KeepAliveHostContext.Provider value={host}>{children}</KeepAliveHostContext.Provider>
     </div>
   );
 };
+/** 隠れている間は、親（App）の描き直しで描き直さない（docs/341 §9 C3）。表示に戻るときに最新の props で描く */
+const keptViewFramePropsEqual = (prev: KeptViewFrameProps, next: KeptViewFrameProps): boolean =>
+  !prev.active && !next.active && prev.view === next.view;
+const KeptViewFrame = React.memo(KeptViewFrameInner, keptViewFramePropsEqual);
 
 const App: React.FC = () => {
   // ラベルと入力欄を結び付ける id（見えているラベルだけでは支援技術に伝わらない）
@@ -1316,8 +1322,8 @@ const App: React.FC = () => {
       // エラーはこちらの呼び出しで表に出す。
       const prefetched = adminInitPrefetchRef.current;
       adminInitPrefetchRef.current = null;
-      // TRD §1.3.2: 戻ってきたとき（表示するデータがある）は、取ってから書き込みがあったか 60 秒を超えたときだけ、
-      // 表示はそのまま裏で取り直す。読込の表示は初めての読込だけ。
+      // TRD §1.3.2: 戻ってきたとき（表示するデータがある）は、表示はそのまま裏で取り直す（前の取り直しから 10 秒以内で
+      // 書き込みが無ければ省く）。読込の表示は初めての読込だけ。書き込みが走っていれば終わるまで待つ。
       const returning = !prefetched && adminDashboardDataRef.current !== null;
       if (returning && adminInitStampRef.current && !shouldRevalidateOnReturn(adminInitStampRef.current, stampNow())) return;
       adminInitStampRef.current = stampNow();
@@ -1327,14 +1333,17 @@ const App: React.FC = () => {
           if (!returning) {
             setAdminDashboardLoading(true);
             setAdminDashboardError(null);
+          } else {
+            await waitForWritesIdle();
+            setKeptViewRefreshState('admin', 'refreshing');
           }
           const { dashboard, settings } = (prefetched && await prefetched) || await callWithConnectionRetry(() => api.getAdminInitData());
           setAdminDashboardData(dashboard);
           applySystemSettings(settings);
-          if (returning) setKeptViewRefreshFailed('admin', false);
+          if (returning) setKeptViewRefreshState('admin', 'ok');
         } catch (error) {
           console.error('Admin init failed:', error);
-          if (returning) setKeptViewRefreshFailed('admin', true);
+          if (returning) setKeptViewRefreshState('admin', 'failed');
           else setAdminDashboardError(error instanceof Error ? error.message : '管理コンソールの読み込みに失敗しました。');
         } finally {
           if (!returning) setAdminDashboardLoading(false);
@@ -2315,9 +2324,10 @@ const App: React.FC = () => {
   // ── TRD §1.3.2・docs/341: 開いた画面を残す（keep-alive）・戻ったら裏で取り直す・先読み ──────────────
   const keepAliveEnabled = isAdminShell && isAuthenticated && userRole === 'ADMIN';
   const [keptViews, setKeptViews] = useState<View[]>([]);
-  const [keptViewRefreshFailed, setKeptViewRefreshFailedState] = useState<Record<string, boolean>>({});
-  const setKeptViewRefreshFailed = useCallback((view: string, failed: boolean) => {
-    setKeptViewRefreshFailedState((prev) => (Boolean(prev[view]) === failed ? prev : { ...prev, [view]: failed }));
+  // 裏の取り直しの状態（画面ごと）。'refreshing' は「最新の内容に更新しています…」、'failed' は「確認できませんでした」を出す
+  const [keptViewRefreshStates, setKeptViewRefreshStates] = useState<Record<string, KeepAliveRefreshState>>({});
+  const setKeptViewRefreshState = useCallback((view: string, state: KeepAliveRefreshState) => {
+    setKeptViewRefreshStates((prev) => (prev[view] === state ? prev : { ...prev, [view]: state }));
   }, []);
   const prefetchPendingRef = useRef<Set<string>>(new Set());
   const [prefetchArmed, setPrefetchArmed] = useState(false);
@@ -2325,9 +2335,8 @@ const App: React.FC = () => {
   const handleKeptViewLoaded = useCallback((view: string) => {
     if (prefetchPendingRef.current.delete(view)) setPrefetchTick((t) => t + 1);
   }, []);
-  const handleKeptViewRefreshResult = useCallback((view: string, ok: boolean) => {
-    setKeptViewRefreshFailed(view, !ok);
-  }, [setKeptViewRefreshFailed]);
+  // 先読みは、書き込みが終わったとき・失敗から時間がたったときにも進め直す（C4）
+  useEffect(() => subscribeApiActivity(() => setPrefetchTick((t) => t + 1)), []);
 
   // 開いた画面を残す（組み立ては描画のときに足すので、ここは状態をそろえるだけ）
   useEffect(() => {
@@ -2338,7 +2347,7 @@ const App: React.FC = () => {
   // ロール視点プレビューのロールを替えた・ログアウトしたら、残した画面と先読みをすべて捨てる（R4）
   useEffect(() => {
     setKeptViews([]);
-    setKeptViewRefreshFailedState({});
+    setKeptViewRefreshStates({});
     prefetchPendingRef.current = new Set();
     setPrefetchArmed(false);
   }, [previewRoleId, keepAliveEnabled]);
@@ -2366,10 +2375,16 @@ const App: React.FC = () => {
     loadTrainingManagementData().catch(() => undefined);
   }, [prefetchArmed, keepAliveEnabled, trainingManagementLoaded]);
 
-  // 先読みを進める: 同時に 2 画面まで、1 つ取り終えたら次へ
+  // 先読みを進める: 1 画面ずつ、取り終えたら次へ。書き込みの最中と、失敗から 60 秒の間は始めない（C4・C5）
   useEffect(() => {
     if (!prefetchArmed || !keepAliveEnabled) return;
     if (prefetchPendingRef.current.size >= PREFETCH_CONCURRENCY) return;
+    if (getWritesInFlight() > 0) return;
+    const sinceFailure = msSinceLastApiFailure();
+    if (sinceFailure < PREFETCH_PAUSE_AFTER_FAILURE_MS) {
+      const timer = window.setTimeout(() => setPrefetchTick((t) => t + 1), PREFETCH_PAUSE_AFTER_FAILURE_MS - sinceFailure + 50);
+      return () => window.clearTimeout(timer);
+    }
     const next = PREFETCH_ORDER.find((view) => view !== currentView && !keptViews.includes(view) && isViewAllowed(view));
     if (!next) return;
     prefetchPendingRef.current.add(next);
@@ -3494,7 +3509,10 @@ const App: React.FC = () => {
         {adminDashboardError && (
           <div className="text-sm text-red-600 bg-red-50 border border-red-200 rounded p-3">{adminDashboardError}</div>
         )}
-        {keptViewRefreshFailed.admin && (
+        {keptViewRefreshStates.admin === 'refreshing' && (
+          <p role="status" className="text-xs text-slate-500">最新の内容に更新しています…</p>
+        )}
+        {keptViewRefreshStates.admin === 'failed' && (
           <div role="status" className="text-sm text-amber-800 bg-amber-50 border border-amber-200 rounded p-3">
             最新の内容を確認できませんでした（前の内容を表示中）。「再読み込み」か、ブラウザの再読み込みで取り直してください。
           </div>
@@ -6591,7 +6609,10 @@ const App: React.FC = () => {
           return (
             <div className="max-w-6xl mx-auto">
               {showKept ? null : content}
-              {showKept && keptViewRefreshFailed[currentView] && (
+              {showKept && keptViewRefreshStates[currentView] === 'refreshing' && (
+                <p role="status" className="mb-2 text-xs text-slate-500">最新の内容に更新しています…</p>
+              )}
+              {showKept && keptViewRefreshStates[currentView] === 'failed' && (
                 <div role="status" className="mb-4 text-sm text-amber-800 bg-amber-50 border border-amber-200 rounded p-3">
                   最新の内容を確認できませんでした（前の内容を表示中）。画面の再読み込みボタンか、ブラウザの再読み込みで取り直してください。
                 </div>
@@ -6602,7 +6623,7 @@ const App: React.FC = () => {
                   view={view}
                   active={showKept && view === currentView}
                   onLoaded={handleKeptViewLoaded}
-                  onRefreshResult={handleKeptViewRefreshResult}
+                  onRefreshState={setKeptViewRefreshState}
                 >
                   {renderKeepAliveView(view)}
                 </KeptViewFrame>

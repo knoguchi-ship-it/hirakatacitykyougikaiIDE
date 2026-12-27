@@ -102,7 +102,7 @@ test('★会員種別の移行も同じ GasTransportError を使う（部品は 
 test('★公開・会員の共通 API 呼び出しは、通信の失敗を GasTransportError にする', () => {
   const src = fs.readFileSync('src/shared/api-base.ts', 'utf8');
   assert.match(src, /import \{ GasTransportError \} from '\.\/operationOutcome(\.ts)?'/);
-  assert.match(src, /withFailureHandler\(\(err: Error\) => reject\(new GasTransportError\(/);
+  assert.match(src, /withFailureHandler\(\(err: Error\) => (?:\{\s*endAction\(false\);\s*)?reject\(new GasTransportError\(/);
 });
 
 test('★React の画面は useSubmitGuard（createSubmitGuard を包む）を使える', () => {

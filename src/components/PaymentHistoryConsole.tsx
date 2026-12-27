@@ -115,8 +115,10 @@ const PaymentHistoryConsole: React.FC<PaymentHistoryConsoleProps> = ({ api, init
     onInitialClaimConsumed?.();
   }, [initialClaim, onInitialClaimConsumed]);
 
+  const { notifyLoaded, refreshSilently, beginRequest } = useRefreshOnReturn(() => loadData(true));
   // silent: 戻ったときの裏の取り直し（TRD §1.3.2）。読込の表示を出さず、失敗は呼び出し元へ投げる
   const loadData = useCallback(async (silent: boolean) => {
+    const isLatest = beginRequest();
     if (!silent) {
       setLoading(true);
       setLoadError(null);
@@ -127,6 +129,8 @@ const PaymentHistoryConsole: React.FC<PaymentHistoryConsoleProps> = ({ api, init
         api.getOfficerManagementData(),
         api.getPaymentHistory(),
       ]);
+      // 後から始めた読み込みがあれば、この結果は画面に入れない（docs/341 §9 C2）
+      if (!isLatest()) return;
       setMasterData(m);
       setOfficerData(o);
       setPayments(p);
@@ -138,7 +142,6 @@ const PaymentHistoryConsole: React.FC<PaymentHistoryConsoleProps> = ({ api, init
     }
   }, [api]);
   const load = useCallback(() => loadData(false), [loadData]);
-  const { notifyLoaded } = useRefreshOnReturn(() => loadData(true));
 
   useEffect(() => { void load().finally(notifyLoaded); }, [load, notifyLoaded]);
 
@@ -264,7 +267,8 @@ const PaymentHistoryConsole: React.FC<PaymentHistoryConsoleProps> = ({ api, init
           onSaved={async () => {
             setFormVisible(false);
             setFormClaim(null);
-            await load();
+            // 保存の後は読込の表示を出さず、表示はそのまま裏で取り直す（docs/341 §9 C6）
+            void refreshSilently();
           }}
           onCancel={() => { setFormVisible(false); setFormClaim(null); }}
         />
@@ -310,7 +314,7 @@ const PaymentHistoryConsole: React.FC<PaymentHistoryConsoleProps> = ({ api, init
                   roleMap={roleMap}
                   orgMap={orgMap}
                   api={api}
-                  onDeleted={() => void load()}
+                  onDeleted={() => void refreshSilently()}
                 />
               ))}
             </tbody>

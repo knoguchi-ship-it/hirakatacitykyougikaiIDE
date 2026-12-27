@@ -22,7 +22,7 @@ import { callGcpApi, withPreviewRole } from '../shared/api-base';
 import { GasTransportError, convertWithOutcomeCheck } from '../shared/memberConversionOutcome';
 import { createOperationIdKeeper, createOperationIdsByAction, submitWithOutcomeCheck, type OperationLookup } from '../shared/operationOutcome';
 import { setMasterOptions } from '../shared/masterOptions';
-import { noteActionSucceeded } from '../shared/dataGeneration';
+import { beginApiAction } from '../shared/dataGeneration';
 import type { LinePostNotification } from '../shared/linePostNotice';
 import { AdminDashboardData, AdminPermissionData, AnnualFeeAdminData, AnnualFeeAdminRecord, RoleDefinition, MenuRegistryEntry } from '../types';
 
@@ -787,6 +787,7 @@ class GasApiClient implements ApiClient {
         reject(new Error(GAS_RUNTIME_REQUIRED_MESSAGE));
         return;
       }
+      const endAction = beginApiAction('updateSystemSettings');
       google.script.run
         .withSuccessHandler((result: string) => {
           try {
@@ -794,15 +795,22 @@ class GasApiClient implements ApiClient {
             if (parsed.success) {
               // マスタの選択肢・名称はここで受け取り、画面は masterOptions から引く
               setMasterOptions(parsed.data?.masters);
-              noteActionSucceeded('updateSystemSettings');
+              endAction(true);
               resolve(parsed.data || { defaultBusinessStaffLimit: 10, trainingHistoryLookbackMonths: 18, annualFeePaymentGuidance: '' });
             }
-            else reject(new Error(parsed.error || 'API Error'));
+            else {
+              endAction(false);
+              reject(new Error(parsed.error || 'API Error'));
+            }
           } catch {
+            endAction(false);
             reject(new Error('Failed to parse response from GAS'));
           }
         })
-        .withFailureHandler((error: Error) => reject(error))
+        .withFailureHandler((error: Error) => {
+          endAction(false);
+          reject(error);
+        })
         .processApiRequest('updateSystemSettings', withPreviewRole(JSON.stringify(settings)));
     });
   }
@@ -1128,22 +1136,30 @@ class GasApiClient implements ApiClient {
         reject(new Error(GAS_RUNTIME_REQUIRED_MESSAGE));
         return;
       }
+      // 書き込みは走っている間数え（先読み・裏の取り直しを待たせる）、成功したらデータの世代を進める（TRD §1.3.2）
+      const endAction = beginApiAction(action);
       google.script.run
         .withSuccessHandler((result: string) => {
           try {
             const parsed = JSON.parse(result);
             if (parsed.success) {
-              // 書き込みの成功はデータの世代を進める（残した画面が戻ったときに取り直す・TRD §1.3.2）
-              noteActionSucceeded(action);
+              endAction(true);
               resolve(parsed.data);
             }
-            else reject(new Error(parsed.error || 'API Error'));
+            else {
+              endAction(false);
+              reject(new Error(parsed.error || 'API Error'));
+            }
           } catch {
+            endAction(false);
             reject(new Error('Failed to parse response from GAS'));
           }
         })
         // 通信の失敗（答えが返らない）はサーバーの答え（success:false）と区別する（移行の結果不明の判定・docs/316 §6）
-        .withFailureHandler((error: Error) => reject(new GasTransportError(error && error.message ? error.message : String(error))))
+        .withFailureHandler((error: Error) => {
+          endAction(false);
+          reject(new GasTransportError(error && error.message ? error.message : String(error)));
+        })
         .processApiRequest(action, withPreviewRole(payload === null ? null : JSON.stringify(payload)));
     });
   }

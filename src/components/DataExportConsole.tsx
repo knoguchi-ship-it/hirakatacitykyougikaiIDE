@@ -29,14 +29,18 @@ const DataExportConsole: React.FC = () => {
   const [includeDeleted, setIncludeDeleted] = useState(false);
   const [keyword, setKeyword] = useState('');
 
+  const { notifyLoaded, refreshSilently, beginRequest } = useRefreshOnReturn(() => loadInner(true));
   // silent: 戻ったときの裏の取り直し（TRD §1.3.2）。読込の表示を出さず、失敗は呼び出し元へ投げる
   const loadInner = useCallback(async (silent: boolean) => {
+    const isLatest = beginRequest();
     if (!silent) {
       setLoading(true);
       setError(null);
     }
     try {
       const res = await api.listExportableTables();
+      // 後から始めた読み込みがあれば、この結果は画面に入れない（docs/341 §9 C2）
+      if (!isLatest()) return;
       setTables(Array.isArray(res.tables) ? res.tables : []);
       setMaxRows(Number(res.maxRows || 0));
     } catch (e) {
@@ -47,7 +51,6 @@ const DataExportConsole: React.FC = () => {
     }
   }, []);
   const load = useCallback(() => loadInner(false), [loadInner]);
-  const { notifyLoaded } = useRefreshOnReturn(() => loadInner(true));
 
   useEffect(() => { void load().finally(notifyLoaded); }, [load, notifyLoaded]);
 

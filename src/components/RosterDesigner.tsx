@@ -571,8 +571,10 @@ const RosterDesigner: React.FC<RosterDesignerProps> = ({ api }) => {
     setCollapsedGroups(next);
   }, [working.outputUnit, dictionary]);
 
+  const { notifyLoaded, refreshSilently, beginRequest } = useRefreshOnReturn(() => loadRows(true));
   // データロード。silent: 戻ったときの裏の取り直し（TRD §1.3.2）。読込の表示を出さず、選択も消さない。失敗は呼び出し元へ投げる
   const loadRows = useCallback(async (silent: boolean) => {
+    const isLatest = beginRequest();
     if (!silent) {
       setLoadingData(true);
       setLoadError(null);
@@ -584,6 +586,8 @@ const RosterDesigner: React.FC<RosterDesignerProps> = ({ api }) => {
         year: filterYear,
         outputUnit: working.outputUnit ?? 'MEMBER',
       });
+      // 後から始めた読み込みがあれば、この結果は画面に入れない（docs/341 §9 C2）
+      if (!isLatest()) return;
       setRows(data.rows);
       setAvailableYears(data.years.length > 0 ? data.years : [currentFY]);
       if (!silent) {
@@ -598,7 +602,6 @@ const RosterDesigner: React.FC<RosterDesignerProps> = ({ api }) => {
     }
   }, [api, filterTypes, filterStatus, filterYear, currentFY, working.outputUnit]);
   const loadData = useCallback(() => loadRows(false), [loadRows]);
-  const { notifyLoaded } = useRefreshOnReturn(() => loadRows(true));
   const viewActive = useViewActive();
 
   useEffect(() => { void loadData().finally(notifyLoaded); }, [loadData, notifyLoaded]);

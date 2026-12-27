@@ -123,8 +123,10 @@ const ClaimManagementConsole: React.FC<ClaimManagementConsoleProps> = ({ api, on
   const approvingId = pending && pending.startsWith('approve:') ? pending.slice('approve:'.length) : null;
   const deletingId = pending && pending.startsWith('delete:') ? pending.slice('delete:'.length) : null;
 
+  const { notifyLoaded, refreshSilently, beginRequest } = useRefreshOnReturn(() => loadData(true));
   // silent: 戻ったときの裏の取り直し（TRD §1.3.2）。読込の表示を出さず、失敗は呼び出し元へ投げる
   const loadData = useCallback(async (silent: boolean) => {
+    const isLatest = beginRequest();
     if (!silent) {
       setLoading(true);
       setLoadError(null);
@@ -134,6 +136,8 @@ const ClaimManagementConsole: React.FC<ClaimManagementConsoleProps> = ({ api, on
         api.getOfficerMasterData(),
         api.getClaims(),
       ]);
+      // 後から始めた読み込みがあれば、この結果は画面に入れない（docs/341 §9 C2）
+      if (!isLatest()) return;
       setMasterData(m);
       setClaims(c);
     } catch (e: any) {
@@ -144,7 +148,6 @@ const ClaimManagementConsole: React.FC<ClaimManagementConsoleProps> = ({ api, on
     }
   }, [api]);
   const load = useCallback(() => loadData(false), [loadData]);
-  const { notifyLoaded } = useRefreshOnReturn(() => loadData(true));
 
   useEffect(() => { void load().finally(notifyLoaded); }, [load, notifyLoaded]);
 

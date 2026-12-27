@@ -283,15 +283,24 @@ const AnnualFeeManagement: React.FC<Props> = ({ onChanged, onDirtyChange, onOpen
     return () => clearTimeout(timer);
   }, [error, failedKeys]);
 
+  const { notifyLoaded, beginRequest } = useRefreshOnReturn(() => {
+    // 未保存の変更があるときは取り直さない（入力を消さない）
+    if (hasUnsavedChangesRef.current) return undefined;
+    return load(selectedYearRef.current, { silent: true });
+  });
+
   // silent: 戻ったときの裏の取り直し（TRD §1.3.2）。読込の表示を出さず、失敗は呼び出し元へ投げる
   const load = useCallback(async (year?: number, options: { silent?: boolean } = {}) => {
     const silent = options.silent === true;
+    const isLatest = beginRequest();
     if (!silent) {
       setLoading(true);
       setError(null);
     }
     try {
       const next = await api.getAnnualFeeAdminData(year);
+      // 後から始めた読み込みがあれば、この結果は画面に入れない（docs/341 §9 C2）
+      if (!isLatest()) return;
       const normalized: AnnualFeeAdminData = {
         ...next,
         summary: normalizeSummary(next.summary),
@@ -309,12 +318,6 @@ const AnnualFeeManagement: React.FC<Props> = ({ onChanged, onDirtyChange, onOpen
       if (!silent) setLoading(false);
     }
   }, []);
-
-  const { notifyLoaded } = useRefreshOnReturn(() => {
-    // 未保存の変更があるときは取り直さない（入力を消さない）
-    if (hasUnsavedChangesRef.current) return undefined;
-    return load(selectedYearRef.current, { silent: true });
-  });
 
   useEffect(() => {
     void load().finally(notifyLoaded);
@@ -577,7 +580,10 @@ const AnnualFeeManagement: React.FC<Props> = ({ onChanged, onDirtyChange, onOpen
       setSuccess(null);
       try {
         const result = await api.saveAnnualFeeRecordsBatch(validPayloads);
-        await load(selectedYear);
+        // 保存の後は読込の表示を出さずに取り直す（docs/341 §9 C6）。入力の基準を新しくするため、終わってからボタンを戻す
+        await load(selectedYear, { silent: true }).catch(() => {
+          setError('保存は済みました。最新の内容を読み込めなかったので、画面を再読み込みしてください。');
+        });
         if (onChanged) {
           void Promise.resolve(onChanged()).catch((refreshError) => {
             console.error('Failed to refresh dashboard data after annual fee batch save:', refreshError);

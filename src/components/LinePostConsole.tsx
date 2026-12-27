@@ -63,8 +63,10 @@ const LinePostConsole: React.FC<LinePostConsoleProps> = ({ api, trainings, canMa
   // 状態の変更・削除の送信中は、一覧の操作ボタンをまとめて止める（二重押しは同期的な印で弾く・UI/UX §7・TRD §3.3 W4）
   const { busy, run } = useSubmitGuard();
 
+  const { notifyLoaded, refreshSilently, beginRequest } = useRefreshOnReturn(() => loadListInner(true));
   // silent: 戻ったときの裏の取り直し（TRD §1.3.2）。読込の表示を出さず、失敗は呼び出し元へ投げる
   const loadListInner = useCallback(async (silent: boolean) => {
+    const isLatest = beginRequest();
     if (!silent) {
       setLoading(true);
       setError(null);
@@ -76,6 +78,8 @@ const LinePostConsole: React.FC<LinePostConsoleProps> = ({ api, trainings, canMa
         keyword,
         limit: 200,
       });
+      // 後から始めた読み込みがあれば、この結果は画面に入れない（docs/341 §9 C2）
+      if (!isLatest()) return;
       setItems(r.items);
       setHasMore(r.hasMore === true);
     } catch (e) {
@@ -86,7 +90,6 @@ const LinePostConsole: React.FC<LinePostConsoleProps> = ({ api, trainings, canMa
     }
   }, [api, statusFilter, targetTypeFilter, keyword]);
   const loadList = useCallback(() => loadListInner(false), [loadListInner]);
-  const { notifyLoaded } = useRefreshOnReturn(() => loadListInner(true));
 
   useEffect(() => { void loadList().finally(notifyLoaded); }, [loadList, notifyLoaded]);
 
@@ -123,7 +126,8 @@ const LinePostConsole: React.FC<LinePostConsoleProps> = ({ api, trainings, canMa
     if (!window.confirm(`「${labels[action]}」を実行しますか？`)) return;
     try {
       const res = await api.transitionLinePostRequest({ id, action });
-      await loadList();
+      // 保存の後は読込の表示を出さず、表示はそのまま裏で取り直す（docs/341 §9 C6）
+      void refreshSilently();
       setDetailItem(null);
       const notNotified = linePostNotNotifiedMessage(res?.notification);
       if (notNotified) alert(notNotified);
@@ -137,7 +141,8 @@ const LinePostConsole: React.FC<LinePostConsoleProps> = ({ api, trainings, canMa
     if (!window.confirm('この依頼を削除しますか？削除すると画面からは元に戻せません。')) return;
     try {
       await api.deleteLinePostRequest(id);
-      await loadList();
+      // 保存の後は読込の表示を出さず、表示はそのまま裏で取り直す（docs/341 §9 C6）
+      void refreshSilently();
       setDetailItem(null);
     } catch (e) {
       alert(e instanceof Error ? e.message : '削除に失敗しました');
@@ -374,7 +379,7 @@ const LinePostConsole: React.FC<LinePostConsoleProps> = ({ api, trainings, canMa
           trainings={trainings}
           initial={editorInitial}
           onClose={() => setEditorInitial(null)}
-          onSaved={async () => { setEditorInitial(null); await loadList(); }}
+          onSaved={async () => { setEditorInitial(null); void refreshSilently(); }}
         />
       )}
     </div>

@@ -64,7 +64,7 @@ test('操作IDはサーバーが受け付ける形（英数字とハイフン・
 
 test('API クライアント: 通信の失敗を GasTransportError にし、移行は結果確認つきの部品を通す', () => {
   const api = fs.readFileSync(new URL('../src/services/api.ts', import.meta.url), 'utf8');
-  assert.match(api, /withFailureHandler\(\(error: Error\) => reject\(new GasTransportError\(/);
+  assert.match(api, /withFailureHandler\(\(error: Error\) => (?:\{\s*endAction\(false\);\s*)?reject\(new GasTransportError\(/);
   const start = api.indexOf('async convertMemberType(');
   const body = api.slice(start, api.indexOf('\n  }\n', start));
   assert.match(body, /convertWithOutcomeCheck\(payload/);

@@ -8,7 +8,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import type { AppRuntimeConfig } from '../services/api';
 import { GasTransportError } from './operationOutcome.ts';
-import { noteActionSucceeded } from './dataGeneration.ts';
+import { beginApiAction } from './dataGeneration.ts';
 
 declare const google: any;
 
@@ -88,23 +88,29 @@ export function callApi<T>(action: string, payload?: unknown): Promise<T> {
       reject(new Error(GAS_RUNTIME_REQUIRED_MESSAGE));
       return;
     }
+    // 書き込みは走っている間数え（先読み・裏の取り直しを待たせる）、成功したらデータの世代を進める（TRD §1.3.2）
+    const endAction = beginApiAction(action);
     google.script.run
       .withSuccessHandler((result: string) => {
         try {
           const parsed = JSON.parse(result);
           if (parsed.success) {
-            // 書き込みの成功はデータの世代を進める（残した画面が戻ったときに取り直す・TRD §1.3.2）
-            noteActionSucceeded(action);
+            endAction(true);
             resolve(parsed.data as T);
           } else {
+            endAction(false);
             reject(new Error(parsed.error || 'API error'));
           }
         } catch (e) {
+          endAction(false);
           reject(e);
         }
       })
       // 通信の失敗はサーバーの答えと区別する（送り直さずに操作ID で照会するため・データ・IF §15.3）
-      .withFailureHandler((err: Error) => reject(new GasTransportError(err && err.message ? err.message : String(err))))
+      .withFailureHandler((err: Error) => {
+        endAction(false);
+        reject(new GasTransportError(err && err.message ? err.message : String(err)));
+      })
       .processApiRequest(action, withPreviewRole(JSON.stringify(payload ?? {})));
   });
 }

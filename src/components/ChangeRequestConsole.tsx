@@ -282,8 +282,10 @@ const ChangeRequestConsole: React.FC = () => {
   // 変更内容を一度でも開いた申請。開かずに承認させない（中身を見ずに承認する事故を防ぐ）。
   const [viewed, setViewed] = useState<Set<string>>(new Set());
 
+  const { notifyLoaded, refreshSilently, beginRequest } = useRefreshOnReturn(() => loadData(true));
   // silent: 戻ったときの裏の取り直し（TRD §1.3.2）。読込の表示を出さず、失敗は呼び出し元へ投げる
   const loadData = useCallback(async (silent: boolean) => {
+    const isLatest = beginRequest();
     if (!silent) {
       setLoading(true);
       setLoadError(null);
@@ -292,6 +294,8 @@ const ChangeRequestConsole: React.FC = () => {
       const payload: Record<string, string> = {};
       if (statusFilter) payload.status = statusFilter;
       const data = await callApi<ChangeRequest[]>('getAdminChangeRequests', payload);
+      // 後から始めた読み込みがあれば、この結果は画面に入れない（docs/341 §9 C2）
+      if (!isLatest()) return;
       setRequests(data ?? []);
     } catch (e) {
       if (silent) throw e;
@@ -301,7 +305,6 @@ const ChangeRequestConsole: React.FC = () => {
     }
   }, [statusFilter]);
   const load = useCallback(() => loadData(false), [loadData]);
-  const { notifyLoaded } = useRefreshOnReturn(() => loadData(true));
 
   useEffect(() => { void load().finally(notifyLoaded); }, [load, notifyLoaded]);
 
@@ -332,8 +335,9 @@ const ChangeRequestConsole: React.FC = () => {
         setActionError(prev => ({ ...prev, [req.requestId]: result.error || '承認に失敗しました' }));
         return;
       }
-      // v376.6: 承認結果 JSON 表示は廃止（alert で完了通知済）。busy 解除は finally のみで、
-      //         API 完了→load 開始の隙間で再押下されないよう load 完了まで保持する。
+      // v376.6: 承認結果 JSON 表示は廃止（alert で完了通知済）。busy 解除は finally のみ。
+      // docs/341 §9 C6: 一覧の取り直しは待たない。先にこの申請を「承認済み」に直して（再押下できない）、裏で取り直す。
+      setRequests(prev => prev.map(r => (r.requestId === req.requestId ? { ...r, status: 'APPROVED' } : r)));
       const warnings: string[] = Array.isArray(result?.warnings) ? result.warnings : [];
       if (warnings.length > 0) {
         setApprovalNotice({ requestId: req.requestId, warnings, memberMailHeld: !!result?.memberMailHeld });
@@ -346,7 +350,7 @@ const ChangeRequestConsole: React.FC = () => {
         ].filter(Boolean);
         window.alert([`承認処理が完了しました。\n申請ID: ${req.requestId}`, ...followUps].join('\n'));
       }
-      await load();
+      void refreshSilently();
     } catch (e) {
       setActionError(prev => ({ ...prev, [req.requestId]: e instanceof Error ? e.message : '承認に失敗しました' }));
     } finally {
@@ -370,8 +374,9 @@ const ChangeRequestConsole: React.FC = () => {
           lookup: (operationId) => callApi<OperationLookup<RejectResult>>('getOperationResult', { operationId }),
         },
       );
-      // v376.6: 送信中の印は run が終わるまで外れない（API→load の隙間での再押下を防止）
-      await load();
+      // docs/341 §9 C6: 一覧の取り直しは待たない。先にこの申請を「却下」に直して（再押下できない）、裏で取り直す
+      setRequests(prev => prev.map(r => (r.requestId === req.requestId ? { ...r, status: 'REJECTED' } : r)));
+      void refreshSilently();
     } catch (e) {
       setActionError(prev => ({ ...prev, [req.requestId]: e instanceof Error ? e.message : '却下に失敗しました' }));
     } finally {
