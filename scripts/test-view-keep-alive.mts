@@ -104,6 +104,16 @@ test('配線: 残す画面は renderKeepAliveView の 1 か所で描き、render
   }
 });
 
+test('配線: 残す画面を開いても、会員・研修の全件（fetchAllData）を取りに行かない（骨組みで覆わない）', () => {
+  const guard = app.indexOf("if (userRole === 'ADMIN' && isKeepAliveView(currentView)) {\n      return;\n    }");
+  assert.ok(guard > 0, '早期 return が無い');
+  const fallthrough = app.indexOf("loadAppData({ includeAdminSettings: userRole === 'ADMIN', force: true }).catch(() => undefined);", guard);
+  assert.ok(fallthrough > guard, '全件の読込より前で返していない');
+  // 公式 LINE は研修の一覧が要るので、その分岐は早期 return より前
+  const line = app.indexOf("if (userRole === 'ADMIN' && currentView === 'line-post') {");
+  assert.ok(line > 0 && line < guard);
+});
+
 test('配線: 先読みは残す画面の中だけ・同時に 2 画面まで・データ管理は先読みしない', () => {
   const keep = listOf('KEEP_ALIVE_VIEWS');
   const order = listOf('PREFETCH_ORDER');

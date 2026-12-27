@@ -1374,6 +1374,12 @@ const App: React.FC = () => {
       return;
     }
 
+    // TRD §1.3.2: 残す画面はデータを自分で取る。会員・研修の全件（fetchAllData）は要らない。
+    // 以前はここを素通りして全件を取り、読込中の骨組みで画面全体を覆っていた（2026-12-27 ステージングで実測・初回 3.4 秒）
+    if (userRole === 'ADMIN' && isKeepAliveView(currentView)) {
+      return;
+    }
+
     if (userRole === 'ADMIN' && currentView === 'system-permissions') {
       // TRD §1.3.2: 取ってあれば、書き込みがあったか 60 秒を超えたときだけ取り直す（表示は前のまま）
       if (adminPermissionData && permissionStampRef.current && !shouldRevalidateOnReturn(permissionStampRef.current, stampNow())) return;
