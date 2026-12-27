@@ -2359,6 +2359,13 @@ const App: React.FC = () => {
     return () => window.clearTimeout(timer);
   }, [keepAliveEnabled, prefetchArmed, adminDashboardLoading, effectiveRbac]);
 
+  // 研修管理（データは App の状態）も、先読みを始めたら 1 回だけ取っておく（2026-12-27 ステージング実測: 初回 1.3 秒）
+  useEffect(() => {
+    if (!prefetchArmed || !keepAliveEnabled || trainingManagementLoaded || !isViewAllowed('training-manage')) return;
+    trainingManageStampRef.current = stampNow();
+    loadTrainingManagementData().catch(() => undefined);
+  }, [prefetchArmed, keepAliveEnabled, trainingManagementLoaded]);
+
   // 先読みを進める: 同時に 2 画面まで、1 つ取り終えたら次へ
   useEffect(() => {
     if (!prefetchArmed || !keepAliveEnabled) return;

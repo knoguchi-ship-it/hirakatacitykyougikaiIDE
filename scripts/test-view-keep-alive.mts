@@ -121,6 +121,8 @@ test('配線: 先読みは残す画面の中だけ・同時に 2 画面まで・
   for (const view of order) assert.ok(keep.includes(view), `${view} は残す画面でない`);
   assert.ok(!order.includes('member-delete'));
   assert.match(app, /const PREFETCH_CONCURRENCY = 2;/);
+  // 研修管理（App の状態）も先読みする
+  assert.match(app, /if \(!prefetchArmed \|\| !keepAliveEnabled \|\| trainingManagementLoaded \|\| !isViewAllowed\('training-manage'\)\) return;/);
   // 許可されたメニューだけ
   assert.ok(app.includes('PREFETCH_ORDER.find((view) => view !== currentView && !keptViews.includes(view) && isViewAllowed(view))'));
 });
